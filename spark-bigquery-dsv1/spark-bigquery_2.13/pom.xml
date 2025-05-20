@@ -22,18 +22,6 @@
     </license>
   </licenses>
   <dependencies>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>spark-3.2-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
-      <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>spark-3.3-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
-      <version>${project.version}</version>
-    </dependency>
     <!-- Spark 3.2.0 pulls in unshaded orc-core/orc-mapreduce 1.6.11 compiled against protobuf 2.5,
          which clashes with protobuf-java 4.x on the unshaded integration test classpath
          (in production, com.google.protobuf is relocated in the shaded distributable jar).
