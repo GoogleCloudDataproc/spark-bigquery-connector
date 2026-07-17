@@ -97,16 +97,19 @@ public class ArrowInputPartitionContext implements InputPartitionContext<Columna
         new ReadRowsHelper(bigQueryReadClientFactory, readRowsRequests, options);
     tracer.startStream();
     Iterator<ReadRowsResponse> readRowsResponses = readRowsHelper.readRows();
-
-    return new ArrowColumnBatchPartitionReaderContext(
-        readRowsResponses,
-        serializedArrowSchema,
-        readRowsHelper,
-        selectedFields,
-        tracer,
-        userProvidedSchema.toJavaUtil(),
-        options.numBackgroundThreads(),
-        responseCompressionCodec);
+    // This line doesn't have the option to turn off timestamp rebasing, so pass the value that
+    // matches its behavior. The factory signature stays the same as in 0.45.0 and later.
+    return PartitionReaderFactory.get()
+        .createReaderContext(
+            readRowsResponses,
+            serializedArrowSchema,
+            readRowsHelper,
+            selectedFields,
+            tracer,
+            userProvidedSchema.toJavaUtil(),
+            options.numBackgroundThreads(),
+            responseCompressionCodec,
+            /* enableTimestampRebase= */ true);
   }
 
   @Override

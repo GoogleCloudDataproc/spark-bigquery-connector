@@ -2,6 +2,9 @@
 
 ## Next
 
+* PR #1500: Added `PartitionReaderFactory`, a JVM-wide hook to customize how the DSv2
+  connector creates the reader context for each partition (backported from 0.45.0).
+
 ## 0.42.5 - 2026-12-08
 
 * PR #1367: Query Pushdown is no longer supported.
