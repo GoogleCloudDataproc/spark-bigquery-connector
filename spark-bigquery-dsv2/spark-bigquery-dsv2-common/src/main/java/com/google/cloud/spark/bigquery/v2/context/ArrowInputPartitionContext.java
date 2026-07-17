@@ -24,6 +24,7 @@ import com.google.cloud.bigquery.connector.common.ReadRowsHelper;
 import com.google.cloud.bigquery.connector.common.ReadSessionResponse;
 import com.google.cloud.bigquery.storage.v1.ReadRowsRequest;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
+import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
 import com.google.cloud.spark.bigquery.metrics.SparkBigQueryReadSessionMetrics;
 import com.google.cloud.spark.bigquery.metrics.SparkMetricsSource;
 import com.google.common.base.Joiner;
@@ -93,15 +94,20 @@ public class ArrowInputPartitionContext implements InputPartitionContext<Columna
         new ReadRowsHelper(bigQueryReadClientFactory, readRowsRequests, options);
     tracer.startStream();
     Iterator<ReadRowsResponse> readRowsResponses = readRowsHelper.readRows();
-
-    return new ArrowColumnBatchPartitionReaderContext(
-        readRowsResponses,
-        serializedArrowSchema,
-        readRowsHelper,
-        selectedFields,
-        tracer,
-        userProvidedSchema.toJavaUtil(),
-        options.numBackgroundThreads());
+    // This line doesn't request compressed responses or have the option to turn off timestamp
+    // rebasing, so pass the values that match its behavior. The factory signature stays the same as
+    // in 0.45.0 and later.
+    return PartitionReaderFactory.get()
+        .createReaderContext(
+            readRowsResponses,
+            serializedArrowSchema,
+            readRowsHelper,
+            selectedFields,
+            tracer,
+            userProvidedSchema.toJavaUtil(),
+            options.numBackgroundThreads(),
+            ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED,
+            /* enableTimestampRebase= */ true);
   }
 
   @Override
