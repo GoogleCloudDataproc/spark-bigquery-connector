@@ -813,6 +813,24 @@ public class BigQueryClientTest {
   }
 
   @Test
+  public void dynamicOverwrite_directWriteFallsBackForUnpartitionedDestination() {
+    TableId temporaryTableId = TableId.of("project", "dataset", "temporary");
+    Job overwriteJob = mock(Job.class);
+    BigQueryClient client = mock(BigQueryClient.class, CALLS_REAL_METHODS);
+    doReturn(tableInfo(null, null, ImmutableList.of())).when(client).getTable(TABLE_ID);
+    doReturn(overwriteJob)
+        .when(client)
+        .overwriteDestinationWithTemporary(temporaryTableId, TABLE_ID);
+
+    Job result =
+        client.overwriteDestinationWithTemporaryDynamicPartitons(temporaryTableId, TABLE_ID);
+
+    assertThat(result).isSameInstanceAs(overwriteJob);
+    verify(client).getTable(TABLE_ID);
+    verify(client).overwriteDestinationWithTemporary(temporaryTableId, TABLE_ID);
+  }
+
+  @Test
   public void dynamicOverwrite_revalidatesDestinationLayout() {
     TableInfo destination =
         tableInfo(
