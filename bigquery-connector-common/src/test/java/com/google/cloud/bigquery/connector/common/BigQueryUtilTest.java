@@ -1045,6 +1045,34 @@ public class BigQueryUtilTest {
   }
 
   @Test
+  public void testAdjustField_nullableRecord_allowRelaxation() {
+    Field field =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    field = field.toBuilder().setMode(Mode.NULLABLE).build();
+    Field existingField =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    existingField = existingField.toBuilder().setMode(Mode.REQUIRED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, true);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.NULLABLE);
+  }
+
+  @Test
+  public void testAdjustField_nullableRecord_dontAllowRelaxation() {
+    Field field =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    field = field.toBuilder().setMode(Mode.NULLABLE).build();
+    Field existingField =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    existingField = existingField.toBuilder().setMode(Mode.REQUIRED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, false);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.REQUIRED);
+  }
+
+  @Test
   public void testAdjustField_numeric_to_bigNumeric() {
     Field field = Field.of("f", LegacySQLTypeName.NUMERIC);
     field = field.toBuilder().setMode(Mode.NULLABLE).build();
