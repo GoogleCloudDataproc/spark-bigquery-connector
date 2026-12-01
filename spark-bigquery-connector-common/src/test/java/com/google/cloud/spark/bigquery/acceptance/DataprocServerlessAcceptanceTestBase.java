@@ -76,12 +76,12 @@ public class DataprocServerlessAcceptanceTestBase {
     TimedRetryAlgorithm timedRetryAlgorithm =
         OperationTimedPollAlgorithm.create(
             RetrySettings.newBuilder()
-                .setInitialRetryDelayDuration(Duration.ofMillis(5000L))
+                .setInitialRetryDelayDuration(Duration.ofSeconds(5))
                 .setRetryDelayMultiplier(1.0)
-                .setMaxRetryDelayDuration(Duration.ofMillis(45000L))
-                .setInitialRpcTimeoutDuration(Duration.ZERO)
+                .setMaxRetryDelayDuration(Duration.ofSeconds(5))
+                .setInitialRpcTimeoutDuration(Duration.ofSeconds(30))
                 .setRpcTimeoutMultiplier(1.0)
-                .setMaxRpcTimeoutDuration(totalTimeout)
+                .setMaxRpcTimeoutDuration(Duration.ofSeconds(30))
                 .setTotalTimeoutDuration(totalTimeout)
                 .build());
     batchControllerSettingsBuilder
