@@ -2,6 +2,9 @@
 
 ## Next
 
+* PR #1579: With `allowFieldRelaxation`, an indirect write now relaxes a `REQUIRED` RECORD column
+  to `NULLABLE` when the DataFrame column is nullable, as it already does for other column types.
+
 ## 0.46.2 - 2026-11-20
 
 * PR #1548: The `spark-4.0-bigquery`, `spark-4.1-bigquery` and `spark-4.2-bigquery` jars now
