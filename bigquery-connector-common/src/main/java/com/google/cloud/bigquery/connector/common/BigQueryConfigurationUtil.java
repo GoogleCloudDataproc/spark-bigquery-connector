@@ -124,6 +124,9 @@ public class BigQueryConfigurationUtil {
   }
 
   private static boolean startsWithIgnoreCase(String value, String prefix) {
+    if (value == null || prefix == null) {
+      return false;
+    }
     return value.regionMatches(true, 0, prefix, 0, prefix.length());
   }
 
