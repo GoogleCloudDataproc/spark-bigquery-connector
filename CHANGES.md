@@ -2,7 +2,7 @@
 
 ## Next
 
-* `gcpImpersonationServiceAccountForUser.<user>` and
+* PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
   `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
   configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
   cooperative multi-tenancy scope of connector impersonation.
