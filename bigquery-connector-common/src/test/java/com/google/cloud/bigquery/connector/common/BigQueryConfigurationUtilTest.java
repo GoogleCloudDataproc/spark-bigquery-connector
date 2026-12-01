@@ -19,7 +19,9 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.bigquery.TableId;
+import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableMap;
+import java.util.Map;
 import org.junit.Test;
 
 public class BigQueryConfigurationUtilTest {
@@ -120,5 +122,83 @@ public class BigQueryConfigurationUtilTest {
           BigQueryConfigurationUtil.parseSimpleTableId(
               EMPTY_GLOBAL_OPTIONS, ImmutableMap.of("table", "table"));
         });
+  }
+
+  @Test
+  public void testGetMapEntriesWithPrefix_caseInsensitivePrefix() {
+    ImmutableMap<String, String> map =
+        ImmutableMap.of(
+            "gcpImpersonationServiceAccountForUser.Alice", "alice@example.iam.gserviceaccount.com",
+            "gcpimpersonationserviceaccountforuser.bob", "bob@example.iam.gserviceaccount.com",
+            "otherOption", "ignored");
+
+    Map<String, String> result =
+        BigQueryConfigurationUtil.getMapEntriesWithPrefix(
+            map, "gcpImpersonationServiceAccountForUser.");
+
+    assertThat(result)
+        .containsExactly(
+            "gcpImpersonationServiceAccountForUser.Alice", "alice@example.iam.gserviceaccount.com",
+            "gcpimpersonationserviceaccountforuser.bob", "bob@example.iam.gserviceaccount.com");
+  }
+
+  @Test
+  public void testGetAnyOptionsWithPrefix_optionsOverrideCamelCaseGlobalOptions() {
+    ImmutableMap<String, String> globalOptions =
+        ImmutableMap.of(
+            "gcpImpersonationServiceAccountForUser.Alice",
+            "alice@example.iam.gserviceaccount.com",
+            "gcpImpersonationServiceAccountForUser.bob",
+            "bob-global@example.iam.gserviceaccount.com",
+            "gcpimpersonationserviceaccountforuser.carol",
+            "carol-global@example.iam.gserviceaccount.com");
+    ImmutableMap<String, String> options =
+        ImmutableMap.of(
+            "gcpimpersonationserviceaccountforuser.bob",
+            "bob-option@example.iam.gserviceaccount.com",
+            "gcpImpersonationServiceAccountForUser.carol",
+            "carol-option@example.iam.gserviceaccount.com");
+
+    Optional<Map<String, String>> result =
+        BigQueryConfigurationUtil.getAnyOptionsWithPrefix(
+            globalOptions, options, "gcpImpersonationServiceAccountForUser.");
+
+    assertThat(result)
+        .hasValue(
+            ImmutableMap.of(
+                "gcpImpersonationServiceAccountForUser.Alice",
+                "alice@example.iam.gserviceaccount.com",
+                "gcpImpersonationServiceAccountForUser.bob",
+                "bob-option@example.iam.gserviceaccount.com",
+                "gcpImpersonationServiceAccountForUser.carol",
+                "carol-option@example.iam.gserviceaccount.com"));
+  }
+
+  @Test
+  public void testRemovePrefixFromMapKeys_caseInsensitivePrefixPreservesSuffixCase() {
+    Optional<Map<String, String>> map =
+        Optional.of(
+            ImmutableMap.of(
+                "gcpImpersonationServiceAccountForUser.Alice",
+                "alice@example.iam.gserviceaccount.com",
+                "gcpimpersonationserviceaccountforuser.bob",
+                "bob@example.iam.gserviceaccount.com",
+                "otherOption",
+                "unchanged"));
+
+    Optional<Map<String, String>> result =
+        BigQueryConfigurationUtil.removePrefixFromMapKeys(
+            map, "gcpImpersonationServiceAccountForUser.");
+
+    assertThat(result)
+        .hasValue(
+            ImmutableMap.of(
+                "Alice", "alice@example.iam.gserviceaccount.com",
+                "bob", "bob@example.iam.gserviceaccount.com",
+                "otherOption", "unchanged"));
+    assertThat(
+            BigQueryConfigurationUtil.removePrefixFromMapKeys(
+                Optional.absent(), "gcpImpersonationServiceAccountForUser."))
+        .hasValue(ImmutableMap.of());
   }
 }
