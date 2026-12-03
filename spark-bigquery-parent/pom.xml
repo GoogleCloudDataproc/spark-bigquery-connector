@@ -909,7 +909,7 @@
                         <extensions>true</extensions>
                         <configuration>
                             <serverId>ossrh</serverId>
-                            <nexusUrl>https://oss.sonatype.org/</nexusUrl>
+                            <nexusUrl>https://ossrh-staging-api.central.sonatype.com</nexusUrl>
                             <autoReleaseAfterClose>false</autoReleaseAfterClose>
                             <skipRemoteStaging>${nexus.remote.skip}</skipRemoteStaging>
                         </configuration>
