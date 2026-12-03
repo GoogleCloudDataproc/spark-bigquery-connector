@@ -34,7 +34,6 @@ import com.google.cloud.spark.bigquery.ReadRowsResponseToInternalRowIteratorConv
 import com.google.cloud.spark.bigquery.SchemaConverters;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.cloud.spark.bigquery.SparkFilterUtils;
-import com.google.cloud.spark.bigquery.direct.BigQueryRDDFactory;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -86,7 +85,6 @@ public class BigQueryDataSourceReaderContext {
   private final ReadSessionCreator readSessionCreator;
   private final SparkBigQueryConfig options;
   private final SQLContext sqlContext;
-  private final BigQueryRDDFactory bigQueryRDDFactory;
   private final Optional<String> globalFilter;
   private final String applicationId;
   private Optional<StructType> schema;
@@ -131,8 +129,6 @@ public class BigQueryDataSourceReaderContext {
     this.applicationId = applicationId;
     this.options = options;
     this.sqlContext = sqlContext;
-    this.bigQueryRDDFactory =
-        new BigQueryRDDFactory(bigQueryClient, bigQueryReadClientFactory, options, sqlContext);
   }
 
   public StructType readSchema() {
@@ -320,9 +316,5 @@ public class BigQueryDataSourceReaderContext {
 
   public String getFullTableName() {
     return BigQueryUtil.friendlyTableName(tableId);
-  }
-
-  public BigQueryRDDFactory getBigQueryRddFactory() {
-    return this.bigQueryRDDFactory;
   }
 }
