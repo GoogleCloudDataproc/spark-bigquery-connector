@@ -78,9 +78,9 @@ public class BigQueryConfigurationUtil {
 
   public static Map<String, String> getMapEntriesWithPrefix(
       Map<String, String> map, String prefix) {
-    Map<String, String> result = new HashMap();
+    Map<String, String> result = new HashMap<>();
     for (Map.Entry<String, String> entry : map.entrySet()) {
-      if (entry.getKey().startsWith(prefix)) {
+      if (startsWithIgnoreCase(entry.getKey(), prefix)) {
         result.put(entry.getKey(), entry.getValue());
       }
     }
@@ -94,7 +94,9 @@ public class BigQueryConfigurationUtil {
       for (Map.Entry<String, String> entry : map.get().entrySet()) {
         String originalKey = entry.getKey();
         String modifiedKey =
-            originalKey.startsWith(prefix) ? originalKey.substring(prefix.length()) : originalKey;
+            startsWithIgnoreCase(originalKey, prefix)
+                ? originalKey.substring(prefix.length())
+                : originalKey;
         modifiedMap.put(modifiedKey, entry.getValue());
       }
     }
@@ -103,10 +105,29 @@ public class BigQueryConfigurationUtil {
 
   public static com.google.common.base.Optional<Map<String, String>> getAnyOptionsWithPrefix(
       ImmutableMap<String, String> globalOptions, Map<String, String> options, String prefix) {
-    Map<String, String> result = getMapEntriesWithPrefix(globalOptions, prefix);
-    Map<String, String> prefixOptions = getMapEntriesWithPrefix(options, prefix);
-    result.putAll(prefixOptions);
+    Map<String, String> result = new HashMap<>();
+    putEntriesWithNormalizedPrefix(result, globalOptions, prefix);
+    putEntriesWithNormalizedPrefix(result, options, prefix);
     return com.google.common.base.Optional.of(result);
+  }
+
+  private static void putEntriesWithNormalizedPrefix(
+      Map<String, String> target, Map<String, String> source, String prefix) {
+    for (Map.Entry<String, String> entry : source.entrySet()) {
+      String key = entry.getKey();
+      if (startsWithIgnoreCase(key, prefix)) {
+        // Normalize only the matched prefix so options deterministically override globalOptions
+        // regardless of prefix casing while preserving suffix case.
+        target.put(prefix + key.substring(prefix.length()), entry.getValue());
+      }
+    }
+  }
+
+  private static boolean startsWithIgnoreCase(String value, String prefix) {
+    if (value == null || prefix == null) {
+      return false;
+    }
+    return value.regionMatches(true, 0, prefix, 0, prefix.length());
   }
 
   public static com.google.common.base.Optional<String> getAnyOption(

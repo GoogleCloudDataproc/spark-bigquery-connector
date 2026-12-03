@@ -1507,11 +1507,11 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
 * Service account impersonation can be configured for a specific username and a group name, or
   for all users by default using below properties:
 
-  - `gcpImpersonationServiceAccountForUser_<USER_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForUser.<USER_NAME>` (not set by default)
 
     The service account impersonation for a specific user.
 
-  - `gcpImpersonationServiceAccountForGroup_<GROUP_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForGroup.<GROUP_NAME>` (not set by default)
 
     The service account impersonation for a specific group.
 
@@ -1525,6 +1525,12 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
   If more than one property is set then the service account associated with the username will take
   precedence over the service account associated with the group name for a matching user and group,
   which in turn will take precedence over default service account impersonation.
+
+  **Note:** Connector-level service account impersonation is intended for cooperative multi-tenant
+  environments where workloads are trusted. Because Spark jobs run in the same JVM as the connector
+  and can override connector options, do not rely on these properties as a security boundary
+  against untrusted code. For untrusted multi-tenant clusters on Dataproc, use
+  [Dataproc Secure Multi-tenancy](https://docs.cloud.google.com/managed-spark/docs/concepts/iam/sa-multi-tenancy).
 
 * For a simpler application, where access token refresh is not required, another alternative is to pass the access token
   as the `gcpAccessToken` configuration option. You can get the access token by running
