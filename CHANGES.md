@@ -1,5 +1,7 @@
 # Release Notes
 
+## Next
+
 ## 0.36.6 - 2026-12-04
 
 * PR #1367: Query Pushdown is no longer supported.
