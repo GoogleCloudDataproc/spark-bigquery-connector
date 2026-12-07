@@ -28,6 +28,13 @@ unset MAVEN_OPTS
 readonly BUILD_OPTS='-Xss1g -Xmx20g -XX:MaxMetaspaceSize=10g -XX:ReservedCodeCacheSize=2g -Dsun.zip.disableMemoryMapping=true -DtrimStackTrace=false'
 readonly MVN="./mvnw -B -e -s /workspace/cloudbuild/gcp-settings.xml -Dmaven.repo.local=/workspace/.repository"
 readonly STEP=$1
+# Integration tests hit the live BigQuery API and occasionally fail on transient backend
+# errors. Rerun failing tests up to 2 times; tests that pass on rerun are reported as
+# "flaky" in the failsafe summary instead of failing the build.
+# Integration test steps that run concurrently share /workspace and run failsafe on the same
+# modules. Failsafe deletes its temporary directory (target/surefire by default) when a run
+# completes, so each step uses its own directory to avoid removing it from under another step.
+readonly IT_OPTS="-Dfailsafe.rerunFailingTestsCount=2 -DtempDir=surefire-${STEP}"
 
 cd /workspace
 
@@ -50,37 +57,37 @@ case $STEP in
 
   # Run integration tests
   integrationtest-2.12)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv1_2.12
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv1_2.12
     ;;
 
   # Run integration tests
   integrationtest-2.13)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv1_2.13
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv1_2.13
     ;;
 
   # Run integration tests
   integrationtest-3.1)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv2_3.1
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv2_3.1
     ;;
 
   # Run integration tests
   integrationtest-3.2)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv2_3.2
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv2_3.2
     ;;
 
   # Run integration tests
   integrationtest-3.3)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv2_3.3
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv2_3.3
     ;;
 
   # Run integration tests
   integrationtest-3.4)
-    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv2_3.4
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv2_3.4
     ;;
 
   integrationtest-3.5)
-      $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate -Pcoverage,integration,dsv2_3.5
-      ;;
+    $MVN failsafe:integration-test failsafe:verify jacoco:report jacoco:report-aggregate ${IT_OPTS} -Pcoverage,integration,dsv2_3.5
+    ;;
 
   upload-it-to-codecov)
     checkenv
