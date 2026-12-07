@@ -117,6 +117,7 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getClusteredFields()).isEqualTo(Optional.empty());
     assertThat(config.getCreateDisposition()).isEqualTo(Optional.empty());
     assertThat(config.getLoadSchemaUpdateOptions()).isEqualTo(ImmutableList.of());
+    assertThat(config.getLoadJobReservation()).isEmpty();
     assertThat(config.getMaxReadRowsRetries()).isEqualTo(3);
     assertThat(config.isUseAvroLogicalTypes()).isFalse();
     assertThat(config.getDecimalTargetTypes()).isEmpty();
@@ -517,6 +518,42 @@ public class SparkBigQueryConfigTest {
         .isEqualTo("bqhe");
     assertThat(config.toReadSessionCreatorConfig().getRequestEncodedBase().get()).isEqualTo("ec");
     assertThat(config.getWriteMethod()).isEqualTo(SparkBigQueryConfig.WriteMethod.DIRECT);
+  }
+
+  @Test
+  public void testLoadJobReservationFromOptions() {
+    String reservation = "projects/admin-project/locations/europe-west3/reservations/load";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "loadJobReservation", reservation),
+            ImmutableMap.of("spark.datasource.bigquery.loadJobReservation", "other-reservation"),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+
+    assertThat(config.getLoadJobReservation()).hasValue(reservation);
+  }
+
+  @Test
+  public void testLoadJobReservationFromGlobalOptions() {
+    String reservation = "projects/admin-project/locations/europe-west3/reservations/load";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            ImmutableMap.of("spark.datasource.bigquery.loadJobReservation", reservation),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+
+    assertThat(config.getLoadJobReservation()).hasValue(reservation);
   }
 
   @Test

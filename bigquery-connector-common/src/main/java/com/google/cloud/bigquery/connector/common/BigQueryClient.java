@@ -996,6 +996,8 @@ public class BigQueryClient {
       jobConfiguration.setSchemaUpdateOptions(options.getLoadSchemaUpdateOptions());
     }
 
+    options.getLoadJobReservation().ifPresent(jobConfiguration::setReservation);
+
     options
         .getKmsKeyName()
         .ifPresent(
@@ -1156,6 +1158,10 @@ public class BigQueryClient {
     List<String> getDecimalTargetTypes();
 
     List<JobInfo.SchemaUpdateOption> getLoadSchemaUpdateOptions();
+
+    default Optional<String> getLoadJobReservation() {
+      return Optional.empty();
+    }
 
     boolean getEnableModeCheckForSchemaFields();
 

@@ -246,6 +246,7 @@ public class SparkBigQueryConfig
   boolean useAvroLogicalTypes = false;
   List<String> decimalTargetTypes = Collections.emptyList();
   List<JobInfo.SchemaUpdateOption> loadSchemaUpdateOptions = Collections.emptyList();
+  private com.google.common.base.Optional<String> loadJobReservation = empty();
   int maxReadRowsRetries = 3;
   boolean pushAllFilters = true;
   boolean enableModeCheckForSchemaFields = true;
@@ -508,6 +509,7 @@ public class SparkBigQueryConfig
         getAnyOption(globalOptions, options, WRITE_METHOD_PARAM)
             .transform(WriteMethod::from)
             .or(writeMethodDefault);
+    config.loadJobReservation = getAnyOption(globalOptions, options, "loadJobReservation");
     config.writeAtLeastOnce =
         getAnyBooleanOption(globalOptions, options, WRITE_AT_LEAST_ONCE_OPTION, false);
 
@@ -1129,6 +1131,11 @@ public class SparkBigQueryConfig
 
   public ImmutableList<JobInfo.SchemaUpdateOption> getLoadSchemaUpdateOptions() {
     return ImmutableList.copyOf(loadSchemaUpdateOptions);
+  }
+
+  @Override
+  public Optional<String> getLoadJobReservation() {
+    return loadJobReservation.toJavaUtil();
   }
 
   public int getMaxReadRowsRetries() {
