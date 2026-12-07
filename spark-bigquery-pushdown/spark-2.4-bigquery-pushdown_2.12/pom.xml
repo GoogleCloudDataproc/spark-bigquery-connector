@@ -14,6 +14,7 @@
 
   <properties>
     <scala.binary.version>2.12</scala.binary.version>
+    <scala.compiler.version>2.12.18</scala.compiler.version>
     <spark.version>2.4.0</spark.version>
   </properties>
 

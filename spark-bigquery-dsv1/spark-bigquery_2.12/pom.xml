@@ -12,6 +12,7 @@
   <name>BigQuery DataSource v1 for Scala 2.12</name>
   <properties>
     <scala.binary.version>2.12</scala.binary.version>
+    <scala.compiler.version>2.12.18</scala.compiler.version>
     <spark.version>2.4.0</spark.version>
   </properties>
   <licenses>
@@ -34,9 +35,12 @@
       </artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!-- OpenLineage 1.55.0 dropped Spark 2.4 support; keep 1.32.0 for Spark 2.4 test scope only. -->
     <dependency>
       <groupId>io.openlineage</groupId>
       <artifactId>openlineage-spark_${scala.binary.version}</artifactId>
+      <version>1.32.0</version>
+      <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>${project.groupId}</groupId>
