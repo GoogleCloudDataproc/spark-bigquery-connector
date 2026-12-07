@@ -14,6 +14,7 @@
   <packaging>pom</packaging>
   <properties>
     <scala.binary.version>2.11</scala.binary.version>
+    <scala.compiler.version>${scala.binary.version}</scala.compiler.version>
     <spark.version>2.4.0</spark.version>
   </properties>
   <licenses>
@@ -123,7 +124,7 @@
           </execution>
         </executions>
         <configuration>
-          <scalaVersion>${scala.binary.version}</scalaVersion>
+          <scalaVersion>${scala.compiler.version}</scalaVersion>
         </configuration>
       </plugin>
       <!-- enable scalatest -->

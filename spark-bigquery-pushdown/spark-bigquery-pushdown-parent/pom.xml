@@ -21,6 +21,7 @@
     <toolchain.jdk.version>[1.8,9)</toolchain.jdk.version>
     <scala.binary.version>2.12</scala.binary.version>
     <scala.version>2.12.18</scala.version>
+    <scala.compiler.version>${scala.binary.version}</scala.compiler.version>
     <spark.version>3.1.0</spark.version>
   </properties>
   <licenses>
@@ -113,7 +114,7 @@
           </execution>
         </executions>
         <configuration>
-          <scalaVersion>${scala.binary.version}</scalaVersion>
+          <scalaVersion>${scala.compiler.version}</scalaVersion>
         </configuration>
       </plugin>
       <!-- enable scalatest -->
