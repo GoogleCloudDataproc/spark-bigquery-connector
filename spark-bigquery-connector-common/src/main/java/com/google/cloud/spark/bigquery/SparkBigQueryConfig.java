@@ -1135,7 +1135,7 @@ public class SparkBigQueryConfig
 
   @Override
   public Optional<String> getLoadJobReservation() {
-    return loadJobReservation.toJavaUtil();
+    return loadJobReservation != null ? loadJobReservation.toJavaUtil() : Optional.empty();
   }
 
   public int getMaxReadRowsRetries() {

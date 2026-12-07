@@ -37,9 +37,12 @@ import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
@@ -536,6 +539,25 @@ public class SparkBigQueryConfigTest {
             true);
 
     assertThat(config.getLoadJobReservation()).hasValue(reservation);
+  }
+
+  @Test
+  public void testLoadJobReservationAfterDeserializingNullField() throws Exception {
+    SparkBigQueryConfig config = new SparkBigQueryConfig();
+    // A field absent from an older serialized config is initialized to null.
+    Field reservationField = SparkBigQueryConfig.class.getDeclaredField("loadJobReservation");
+    reservationField.setAccessible(true);
+    reservationField.set(config, null);
+
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+      output.writeObject(config);
+    }
+    try (ObjectInputStream input =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      SparkBigQueryConfig deserializedConfig = (SparkBigQueryConfig) input.readObject();
+      assertThat(deserializedConfig.getLoadJobReservation()).isEmpty();
+    }
   }
 
   @Test
