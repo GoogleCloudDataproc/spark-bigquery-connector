@@ -57,6 +57,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   private final int channelPoolSize;
   private final Optional<Integer> flowControlWindowBytes;
   private final QueryJobConfiguration.Priority queryJobPriority;
+  private final Optional<String> queryJobReservation;
   private final long bigQueryJobTimeoutInMinutes;
 
   BigQueryClientFactoryConfig(BigQueryConfig bigQueryConfig, long bigQueryJobTimeoutInMinutes) {
@@ -94,6 +95,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
     this.channelPoolSize = bigQueryConfig.getChannelPoolSize();
     this.flowControlWindowBytes = bigQueryConfig.getFlowControlWindowBytes();
     this.queryJobPriority = bigQueryConfig.getQueryJobPriority();
+    this.queryJobReservation = bigQueryConfig.getQueryJobReservation();
     this.bigQueryJobTimeoutInMinutes = bigQueryJobTimeoutInMinutes;
   }
 
@@ -245,6 +247,11 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   @Override
   public Priority getQueryJobPriority() {
     return queryJobPriority;
+  }
+
+  @Override
+  public Optional<String> getQueryJobReservation() {
+    return queryJobReservation;
   }
 
   public long getBigQueryJobTimeoutInMinutes() {

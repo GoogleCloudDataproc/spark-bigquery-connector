@@ -141,6 +141,7 @@ public class BigQueryClientModule implements com.google.inject.Module {
         destinationTableCache,
         bigQueryJobLabels,
         config.getQueryJobPriority(),
+        config.getQueryJobReservation(),
         Optional.of(jobCompletionListener),
         config.getBigQueryJobTimeoutInMinutes());
   }

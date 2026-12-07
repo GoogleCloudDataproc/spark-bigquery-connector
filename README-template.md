@@ -960,6 +960,21 @@ word-break:break-word
      <td>Read/Write</td>
    </tr>
   <tr>
+     <td><code>queryJobReservation</code></td>
+     <td>The BigQuery reservation used by query jobs submitted by the connector. This includes
+         query and view materialization, and write paths that issue a query, such as overwriting
+         an existing table, overwriting touched partitions, and appending from a temporary table.
+         Specify the full resource name:
+         <code>projects/{project}/locations/{location}/reservations/{reservation}</code>.
+         Set it as a read or write option or as
+         <code>spark.datasource.bigquery.queryJobReservation</code>.
+         <br/>(Optional. When unset, BigQuery reservation assignment rules apply.)
+         <br/><i>For indirect writes that submit both a load and a query, use
+         <code>loadJobReservation</code> to configure the load separately.</i>
+     </td>
+     <td>Read/Write</td>
+  </tr>
+  <tr>
      <td><code>destinationTableKmsKeyName</code>
      </td>
      <td>Describes the Cloud KMS encryption key that will be used to protect destination BigQuery
