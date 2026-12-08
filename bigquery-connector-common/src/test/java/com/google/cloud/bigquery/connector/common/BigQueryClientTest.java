@@ -16,20 +16,33 @@
 package com.google.cloud.bigquery.connector.common;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.NoCredentials;
+import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.QueryJobConfiguration;
+import com.google.cloud.bigquery.QueryJobConfiguration.Priority;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.ViewDefinition;
 import com.google.cloud.http.HttpTransportOptions;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ImmutableMap;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Consumer;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class BigQueryClientTest {
 
@@ -113,5 +126,167 @@ public class BigQueryClientTest {
     assertThat(
             BigQueryClient.createTableSizeSql(view, Optional.of("x > 1"), OptionalLong.of(1234L)))
         .doesNotContain("FOR SYSTEM_TIME");
+  }
+
+  private static final String QUERY = "SELECT * FROM `p.d.v`";
+
+  private static void materializeQuery(BigQueryClient client) {
+    client.materializeQueryToTable(QUERY, 60, QueryParameterHelper.none(), Optional.empty());
+  }
+
+  private static void materializeQueryWithLabels(BigQueryClient client) {
+    client.materializeQueryToTable(
+        QUERY, 60, ImmutableMap.of("label", "value"), QueryParameterHelper.none());
+  }
+
+  private static void materializeView(BigQueryClient client) {
+    client.materializeViewToTable(QUERY, 60);
+  }
+
+  private static BigQueryClient createClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      boolean alwaysUseAnonymousMaterializationDataset) {
+    when(bigQuery.getOptions())
+        .thenReturn(
+            BigQueryOptions.newBuilder()
+                .setProjectId("test-project")
+                .setCredentials(NoCredentials.getInstance())
+                .build());
+    return new BigQueryClient(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        alwaysUseAnonymousMaterializationDataset,
+        CacheBuilder.newBuilder().build(),
+        ImmutableMap.of(),
+        Priority.INTERACTIVE,
+        Optional.empty(),
+        60);
+  }
+
+  /** Returns the destination table of the materialization job, or null for an anonymous table. */
+  private static TableId materializationDestinationTable(
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      boolean alwaysUseAnonymousMaterializationDataset,
+      Consumer<BigQueryClient> materialization) {
+    BigQuery bigQuery = mock(BigQuery.class);
+    // Fail the job submission, since these tests only check the submitted job configuration.
+    when(bigQuery.create(any(JobInfo.class))).thenThrow(new IllegalStateException("submitted"));
+    BigQueryClient client =
+        createClient(
+            bigQuery,
+            materializationProject,
+            materializationDataset,
+            alwaysUseAnonymousMaterializationDataset);
+
+    assertThrows(BigQueryConnectorException.class, () -> materialization.accept(client));
+
+    ArgumentCaptor<JobInfo> jobInfo = ArgumentCaptor.forClass(JobInfo.class);
+    verify(bigQuery).create(jobInfo.capture());
+    QueryJobConfiguration configuration = jobInfo.getValue().getConfiguration();
+    assertThat(configuration.getQuery()).isEqualTo(QUERY);
+    return configuration.getDestinationTable();
+  }
+
+  @Test
+  public void testQueryMaterializationWithoutMaterializationDatasetUsesAnonymousTable() {
+    assertThat(
+            materializationDestinationTable(
+                Optional.of("mp"), Optional.empty(), false, BigQueryClientTest::materializeQuery))
+        .isNull();
+  }
+
+  @Test
+  public void testQueryMaterializationUsesMaterializationDataset() {
+    TableId tableId =
+        materializationDestinationTable(
+            Optional.empty(), Optional.of("md"), false, BigQueryClientTest::materializeQuery);
+
+    assertThat(tableId.getProject()).isNull();
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
+  }
+
+  @Test
+  public void testQueryMaterializationUsesMaterializationProjectAndDataset() {
+    TableId tableId =
+        materializationDestinationTable(
+            Optional.of("mp"),
+            Optional.of("md"),
+            false,
+            BigQueryClientTest::materializeQueryWithLabels);
+
+    assertThat(tableId.getProject()).isEqualTo("mp");
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
+  }
+
+  @Test
+  public void testQueryMaterializationWithAlwaysUseAnonymousMaterializationDataset() {
+    assertThat(
+            materializationDestinationTable(
+                Optional.of("mp"), Optional.of("md"), true, BigQueryClientTest::materializeQuery))
+        .isNull();
+    assertThat(
+            materializationDestinationTable(
+                Optional.of("mp"),
+                Optional.of("md"),
+                true,
+                BigQueryClientTest::materializeQueryWithLabels))
+        .isNull();
+  }
+
+  @Test
+  public void testViewMaterializationWithoutMaterializationDatasetUsesAnonymousTable() {
+    assertThat(
+            materializationDestinationTable(
+                Optional.of("mp"), Optional.empty(), false, BigQueryClientTest::materializeView))
+        .isNull();
+  }
+
+  @Test
+  public void testViewMaterializationUsesMaterializationDatasetInClientProject() {
+    TableId tableId =
+        materializationDestinationTable(
+            Optional.empty(), Optional.of("md"), false, BigQueryClientTest::materializeView);
+
+    // A table ID without a project is created in the BigQuery client's project, not the view's.
+    assertThat(tableId.getProject()).isNull();
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
+  }
+
+  @Test
+  public void testViewMaterializationUsesMaterializationProjectAndDataset() {
+    TableId tableId =
+        materializationDestinationTable(
+            Optional.of("mp"), Optional.of("md"), false, BigQueryClientTest::materializeView);
+
+    assertThat(tableId.getProject()).isEqualTo("mp");
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
+  }
+
+  @Test
+  public void testViewMaterializationWithAlwaysUseAnonymousMaterializationDataset() {
+    assertThat(
+            materializationDestinationTable(
+                Optional.of("mp"), Optional.of("md"), true, BigQueryClientTest::materializeView))
+        .isNull();
+  }
+
+  @Test
+  public void testTempTableIdForWritesIgnoresAlwaysUseAnonymousMaterializationDataset() {
+    BigQueryClient client =
+        createClient(mock(BigQuery.class), Optional.of("mp"), Optional.of("md"), true);
+
+    TableId tempTableId = client.createTempTableId(TableId.of("p", "d", "t"));
+
+    assertThat(tempTableId.getProject()).isEqualTo("mp");
+    assertThat(tempTableId.getDataset()).isEqualTo("md");
+    assertThat(tempTableId.getTable()).matches("t\\d+");
   }
 }

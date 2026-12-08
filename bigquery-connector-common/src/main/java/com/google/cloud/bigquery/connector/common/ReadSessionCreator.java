@@ -273,7 +273,7 @@ public class ReadSessionCreator {
               table.getTableId(), requiredColumns, filters, config.getSnapshotTimeMillis());
       log.debug("querySql is {}", querySql);
       return bigQueryClient.materializeViewToTable(
-          querySql, table.getTableId(), config.getMaterializationExpirationTimeInMinutes());
+          querySql, config.getMaterializationExpirationTimeInMinutes());
     } else {
       // not regular table or a view
       throw new BigQueryConnectorException(

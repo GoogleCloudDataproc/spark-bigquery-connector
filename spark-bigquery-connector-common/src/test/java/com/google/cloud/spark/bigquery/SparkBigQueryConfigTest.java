@@ -963,6 +963,68 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getMaterializationProject()).isEqualTo(Optional.empty());
   }
 
+  private SparkBigQueryConfig configFrom(
+      Map<String, String> options, ImmutableMap<String, String> globalOptions) {
+    return SparkBigQueryConfig.from(
+        asDataSourceOptionsMap(options),
+        globalOptions,
+        new Configuration(),
+        emptyMap, // customDefaults
+        1,
+        new SQLConf(),
+        sparkVersion,
+        /* schema */ Optional.empty(),
+        /* tableIsMandatory */ true);
+  }
+
+  @Test
+  public void testAlwaysUseAnonymousMaterializationDatasetDefault() {
+    SparkBigQueryConfig config =
+        configFrom(withParameter("materializationDataset", "md"), defaultGlobalOptions);
+
+    assertThat(config.isAlwaysUseAnonymousMaterializationDataset()).isFalse();
+    assertThat(config.getMaterializationDataset()).hasValue("md");
+  }
+
+  @Test
+  public void testAlwaysUseAnonymousMaterializationDatasetFromOption() {
+    SparkBigQueryConfig config =
+        configFrom(
+            withParameters(
+                "materializationDataset", "md", "alwaysUseAnonymousMaterializationDataset", "true"),
+            defaultGlobalOptions);
+
+    assertThat(config.isAlwaysUseAnonymousMaterializationDataset()).isTrue();
+    // The materialization options are kept, since writes still use them.
+    assertThat(config.getMaterializationDataset()).hasValue("md");
+  }
+
+  @Test
+  public void testAlwaysUseAnonymousMaterializationDatasetFromSparkConf() {
+    SparkBigQueryConfig config =
+        configFrom(
+            withParameter("materializationDataset", "md"),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.alwaysUseAnonymousMaterializationDataset", "true"));
+
+    assertThat(config.isAlwaysUseAnonymousMaterializationDataset()).isTrue();
+  }
+
+  @Test
+  public void testAlwaysUseAnonymousMaterializationDatasetOptionOverridesSparkConf() {
+    SparkBigQueryConfig config =
+        configFrom(
+            withParameters(
+                "materializationDataset",
+                "md",
+                "alwaysUseAnonymousMaterializationDataset",
+                "false"),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.alwaysUseAnonymousMaterializationDataset", "true"));
+
+    assertThat(config.isAlwaysUseAnonymousMaterializationDataset()).isFalse();
+  }
+
   @Test
   public void testMaxParallelismOnlyNewConfigExist() {
     SparkBigQueryConfig config =
