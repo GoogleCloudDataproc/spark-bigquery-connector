@@ -143,7 +143,9 @@ Using the standard `--jars` or `--packages` (or alternatively, the `spark.jars`/
 To use another version than the built-in one, please do one of the following:
 
 * For Dataproc clusters, using image 2.1 and above, add the following flag on cluster creation to upgrade the version `--metadata SPARK_BQ_CONNECTOR_VERSION=0.46.2`, or `--metadata SPARK_BQ_CONNECTOR_URL=gs://spark-lib/bigquery/spark-3.3-bigquery-0.46.2.jar` to create the cluster with a different jar. The URL can point to any valid connector JAR for the cluster's Spark version.
-* For Dataproc serverless batches, add the following property on batch creation to upgrade the version: `--properties dataproc.sparkBqConnector.version=0.46.2`, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.3-bigquery-0.46.2.jar` to create the batch with a different jar. The URL can point to any valid connector JAR for the runtime's Spark version.
+* For Dataproc serverless batches:
+  * **Runtime 2.3 and earlier:** Pass `--properties dataproc.sparkBqConnector.version=0.46.2` on batch creation to upgrade the version, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.5-bigquery-0.46.2.jar` to use a specific JAR for the runtime's Spark version.
+  * **Runtime 3.0 and later:** Remove the bundled connector with `--properties dataproc.artifacts.remove=spark-bigquery-connector` and pass your connector JAR with `--jars` (or `--properties spark.jars=...`), for example `--jars gs://spark-lib/bigquery/spark-4.0-bigquery-0.46.2.jar`. Use a JAR that matches the runtime's Spark version. On runtime 4.0, replacing the connector works with the default engine, but currently fails with `NoClassDefFoundError` on the native engine (Lightning Engine native runtime).
 
 ## Hello World Example
 
