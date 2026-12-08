@@ -25,15 +25,9 @@
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>spark-2.4-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
+      <artifactId>spark-bigquery-scala-212-support</artifactId>
       <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>spark-3.1-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
-      <version>${project.version}</version>
+      <scope>compile</scope>
     </dependency>
     <!-- OpenLineage 1.55.0 dropped Spark 2.4 support; keep 1.32.0 for Spark 2.4 test scope only. -->
     <dependency>
@@ -41,18 +35,6 @@
       <artifactId>openlineage-spark_${scala.binary.version}</artifactId>
       <version>1.32.0</version>
       <scope>test</scope>
-    </dependency>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>spark-3.2-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
-      <version>${project.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>${project.groupId}</groupId>
-      <artifactId>spark-3.3-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
-      <version>${project.version}</version>
     </dependency>
   </dependencies>
   <build>
