@@ -24,9 +24,9 @@
   <dependencies>
     <dependency>
       <groupId>${project.groupId}</groupId>
-      <artifactId>spark-2.4-bigquery-pushdown_${scala.binary.version}
-      </artifactId>
+      <artifactId>spark-bigquery-scala-212-support</artifactId>
       <version>${project.version}</version>
+      <scope>compile</scope>
     </dependency>
   </dependencies>
   <build>

@@ -2,6 +2,7 @@
 
 ## Next
 
+* PR #1367: Query Pushdown is no longer supported.
 * Avro has been upgraded to version 1.11.5
 * BigQuery API has been upgraded to version 2.69.0
 * BigQuery Storage API has been upgraded to version 3.30.0
