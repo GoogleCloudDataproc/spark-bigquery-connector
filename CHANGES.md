@@ -2,6 +2,9 @@
 
 ## Next
 
+* PR #TBD: Added `ArrowInputPartitionContext.createPartitionReaderContext(PartitionReaderFactory)`
+  so callers such as Gluten can choose the reader-context factory per scan instead of relying on
+  the JVM-wide `PartitionReaderFactory` registration.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
   `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
   configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
