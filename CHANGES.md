@@ -2,7 +2,7 @@
 
 ## Next
 
-* PR #TBD: Added `ArrowInputPartitionContext.createPartitionReaderContext(PartitionReaderFactory)`
+* PR #1591: Added `ArrowInputPartitionContext.createPartitionReaderContext(PartitionReaderFactory)`
   so callers such as Gluten can choose the reader-context factory per scan instead of relying on
   the JVM-wide `PartitionReaderFactory` registration.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
