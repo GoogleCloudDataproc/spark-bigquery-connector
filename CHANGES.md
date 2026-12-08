@@ -4,6 +4,9 @@
 
 * PR #1500: Added `PartitionReaderFactory`, a JVM-wide hook to customize how the DSv2
   connector creates the reader context for each partition (backported from 0.45.0).
+* PR #1591: Added `ArrowInputPartitionContext.createPartitionReaderContext(PartitionReaderFactory)`
+  so callers can choose the reader-context factory per scan instead of relying on the JVM-wide
+  `PartitionReaderFactory` registration.
 
 ## 0.36.6 - 2026-12-04
 
