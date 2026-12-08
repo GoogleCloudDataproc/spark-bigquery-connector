@@ -156,8 +156,7 @@ public class ArrowInputPartitionContextTest {
   public void testCreatePartitionReaderContextRejectsNullFactory() {
     NullPointerException e =
         assertThrows(
-            NullPointerException.class,
-            () -> newContext().createPartitionReaderContext((PartitionReaderFactory) null));
+            NullPointerException.class, () -> newContext().createPartitionReaderContext(null));
     assertThat(e).hasMessageThat().isEqualTo("factory");
   }
 
