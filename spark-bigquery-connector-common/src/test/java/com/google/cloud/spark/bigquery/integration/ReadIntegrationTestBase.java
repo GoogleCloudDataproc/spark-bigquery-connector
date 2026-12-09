@@ -537,7 +537,8 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
         // The listener also sees jobs of earlier reads on the shared SparkContext, and row count
         // queries read the view without materializing it.
         if (!configuration.getQuery().contains(random)
-            || configuration.getQuery().contains("COUNT(")) {
+            || configuration.getQuery().contains("COUNT(")
+            || configuration.getDestinationTable() == null) {
           continue;
         }
         JsonObject destination = new JsonObject();
