@@ -171,7 +171,7 @@ public class SparkBigQueryUtil {
    */
   public static Optional<IntermediateDataCleaner> createIntermediateDataCleaner(
       SparkBigQueryConfig config, Path gcsPath, Configuration conf) {
-    if (config.getPersistentGcsBucket().isPresent() && config.getPersistentGcsPath().isPresent()) {
+    if (config.getPersistentGcsBucket().isPresent()) {
       return Optional.empty();
     }
     return config.getTemporaryGcsBucket().map(unused -> new IntermediateDataCleaner(gcsPath, conf));
