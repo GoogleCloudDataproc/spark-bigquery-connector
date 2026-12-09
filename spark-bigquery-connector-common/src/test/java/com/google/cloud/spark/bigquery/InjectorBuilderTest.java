@@ -16,10 +16,14 @@
 package com.google.cloud.spark.bigquery;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.bigquery.connector.common.UserAgentProvider;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Injector;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.StructType;
 import org.junit.Test;
@@ -79,5 +83,54 @@ public class InjectorBuilderTest {
     UserAgentProvider userAgentProvider = injector.getInstance(UserAgentProvider.class);
     assertThat(userAgentProvider.getConnectorInfo()).contains("v2");
     assertThat(userAgentProvider.getConnectorInfo()).contains("testUser");
+  }
+
+  @Test
+  public void testRuntimeSessionPolicyOverrideRejectedAndCwe470Blocked() throws Exception {
+    SparkSession spark =
+        SparkSession.builder()
+            .master("local[1]")
+            .appName("security-test")
+            .getOrCreate()
+            .newSession();
+    Path tempDir = Files.createTempDirectory("sbc-security-test");
+    File targetFile = tempDir.resolve("must-not-exist.txt").toFile();
+    try {
+      // CWE-470: FileOutputStream must be rejected before constructor runs (no file created).
+      Injector injector =
+          new InjectorBuilder()
+              .withSpark(spark)
+              .withOptions(
+                  ImmutableMap.of(
+                      "table",
+                      "foo.bar",
+                      "gcpAccessTokenProvider",
+                      "java.io.FileOutputStream",
+                      "gcpAccessTokenProviderConfig",
+                      targetFile.getAbsolutePath()))
+              .build();
+      SparkBigQueryConfig config = injector.getInstance(SparkBigQueryConfig.class);
+      IllegalArgumentException cwe470Error =
+          assertThrows(IllegalArgumentException.class, config::createCredentials);
+      assertThat(cwe470Error).hasMessageThat().contains("does not implement");
+      assertThat(targetFile.exists()).isFalse();
+
+      // Policy options cannot be set via runtime spark.conf().set(...) / SQL SET.
+      spark.conf().set("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false");
+      try {
+        Injector policyInjector =
+            new InjectorBuilder()
+                .withSpark(spark)
+                .withOptions(ImmutableMap.of("table", "foo.bar"))
+                .build();
+        assertThrows(
+            RuntimeException.class, () -> policyInjector.getInstance(SparkBigQueryConfig.class));
+      } finally {
+        spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
+      }
+    } finally {
+      targetFile.delete();
+      Files.deleteIfExists(tempDir);
+    }
   }
 }

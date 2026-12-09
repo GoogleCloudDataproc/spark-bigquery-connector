@@ -28,6 +28,7 @@ import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.gson.stream.MalformedJsonException;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -325,6 +326,100 @@ public class BigQueryCredentialsSupplierTest {
     assertThat(provider).isInstanceOf(FileCredentialsAccessTokenProvider.class);
     assertThat(((FileCredentialsAccessTokenProvider) provider).getCredentialsPath())
         .isEqualTo("/dummy/credentials/path.json");
+  }
+
+  public static class DummyAccessTokenProvider implements AccessTokenProvider {
+    @Override
+    public AccessToken getAccessToken() {
+      return new AccessToken("dummy-token", null);
+    }
+  }
+
+  @Test
+  public void testAccessTokenProviderAllowlistEnforcement() {
+    // Empty allowlist (Optional.of(emptySet)) denies both explicit and implicit fallback providers.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BigQueryCredentialsSupplier(
+                Optional.empty(),
+                Optional.of("/dummy/credentials/path.json"),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                null,
+                null,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of())));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BigQueryCredentialsSupplier(
+                Optional.of(DummyAccessTokenProvider.class.getName()),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                null,
+                null,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of())));
+
+    // Allowlisting only DummyAccessTokenProvider permits it and blocks
+    // FileCredentialsAccessTokenProvider.
+    Credentials allowed =
+        new BigQueryCredentialsSupplier(
+                Optional.of(DummyAccessTokenProvider.class.getName()),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                null,
+                null,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of(DummyAccessTokenProvider.class.getName())))
+            .getCredentials();
+    assertThat(((AccessTokenProviderCredentials) allowed).getAccessTokenProvider())
+        .isInstanceOf(DummyAccessTokenProvider.class);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BigQueryCredentialsSupplier(
+                Optional.empty(),
+                Optional.of("/dummy/credentials/path.json"),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                null,
+                null,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of(DummyAccessTokenProvider.class.getName()))));
   }
 
   @Test

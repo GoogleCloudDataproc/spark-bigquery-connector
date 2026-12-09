@@ -1141,6 +1141,61 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
   }
 
   @SuppressWarnings("resource")
+  protected static JsonObject readRejectsNonAccessTokenProviderAndPolicyOverridesApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder(
+                "readRejectsNonAccessTokenProviderAndPolicyOverridesApp")
+            .getOrCreate()
+            .newSession();
+    java.nio.file.Path tempDir = java.nio.file.Files.createTempDirectory("sbc-it-cwe470");
+    java.io.File targetFile = tempDir.resolve("should-not-be-created.txt").toFile();
+    try {
+      RuntimeException cwe470Error =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option("gcpAccessTokenProvider", "java.io.FileOutputStream")
+                      .option("gcpAccessTokenProviderConfig", targetFile.getAbsolutePath())
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      assertThat(targetFile.exists()).isFalse();
+
+      assertThrows(
+          RuntimeException.class,
+          () ->
+              spark
+                  .read()
+                  .format("bigquery")
+                  .option(
+                      "gcpAccessTokenProviderAllowlist",
+                      DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
+                  .load(TestConstants.SHAKESPEARE_TABLE)
+                  .count());
+
+      spark.conf().set("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false");
+      try {
+        assertThrows(
+            RuntimeException.class,
+            () -> spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE).count());
+      } finally {
+        spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
+      }
+
+      JsonObject result = new JsonObject();
+      result.addProperty("status", "success");
+      result.addProperty("errorMessage", String.valueOf(cwe470Error.getMessage()));
+      return result;
+    } finally {
+      targetFile.delete();
+      java.nio.file.Files.deleteIfExists(tempDir);
+    }
+  }
+
+  @SuppressWarnings("resource")
   protected static JsonObject readNumRowsBeforePruningMetricApp(
       String testDataset, String testTable, Map<String, String> parameters) throws Exception {
     SparkSession spark =
@@ -1969,6 +2024,17 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
       assertThat(result.get("count").getAsLong())
           .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
     }
+  }
+
+  @Test
+  public void testRejectsNonAccessTokenProviderAndPolicyOverrides() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readRejectsNonAccessTokenProviderAndPolicyOverridesApp,
+            "",
+            "",
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
   }
 
   @Test

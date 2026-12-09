@@ -1549,6 +1549,27 @@ other JVM language such as Scala or Kotlin. The jar containing the implementatio
 
 **Notice:** Only one of the above options should be provided.
 
+#### Multi-Tenant Security Hardening
+
+On shared multi-tenant SQL servers (such as Spark Thrift Server, Apache Kyuubi, or Spark Connect),
+administrators can lock down credential file and custom `AccessTokenProvider` options using static
+Spark configuration (`spark-defaults.conf` or `spark-submit --conf`). These policy properties are
+read exclusively from static `SparkConf` and cannot be set or modified via per-query `OPTIONS`,
+table properties, or runtime `SET` / `spark.conf.set`:
+
+* `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
+  to `true`, rejects `credentialsFile`, `gcpAccessTokenProvider`, and
+  `gcpAccessTokenProviderConfig` in per-query options, table properties, and runtime `SQLConf`
+  (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
+  configuration for `google.cloud.auth.service.account.json.keyfile`).
+* `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
+  comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
+  permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`
+  implementation is allowed. When explicitly set to an empty string (`""`), all
+  `AccessTokenProvider` implementations (including `FileCredentialsAccessTokenProvider`) are
+  disallowed. On multi-tenant servers with SQL `ADD JAR` enabled, install allowlisted provider
+  classes on the cluster classpath or restrict `ADD JAR`.
+
 ### How do I connect to GCP/BigQuery via Proxy?
 
 To connect to a forward proxy and to authenticate the user credentials, configure the following options.

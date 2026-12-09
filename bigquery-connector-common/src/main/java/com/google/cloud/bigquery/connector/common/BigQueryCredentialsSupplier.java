@@ -26,6 +26,7 @@ import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -63,7 +64,45 @@ public class BigQueryCredentialsSupplier {
       Optional<URI> proxyUri,
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
+    this(
+        accessTokenProviderFQCN,
+        accessTokenProviderConfig,
+        accessToken,
+        credentialsKey,
+        credentialsFile,
+        loggedInUserName,
+        loggedInUserGroups,
+        impersonationServiceAccountsForUsers,
+        impersonationServiceAccountsForGroups,
+        impersonationServiceAccount,
+        credentialsScopes,
+        proxyUri,
+        proxyUsername,
+        proxyPassword,
+        Optional.empty());
+  }
+
+  public BigQueryCredentialsSupplier(
+      Optional<String> accessTokenProviderFQCN,
+      Optional<String> accessTokenProviderConfig,
+      Optional<String> accessToken,
+      Optional<String> credentialsKey,
+      Optional<String> credentialsFile,
+      String loggedInUserName,
+      Set<String> loggedInUserGroups,
+      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
+      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
+      Optional<String> impersonationServiceAccount,
+      Optional<ImmutableList<String>> credentialsScopes,
+      Optional<URI> proxyUri,
+      Optional<String> proxyUsername,
+      Optional<String> proxyPassword,
+      Optional<Set<String>> allowedAccessTokenProviders) {
     GoogleCredentials credentials;
+    Optional<Set<String>> effectiveAllowlist =
+        allowedAccessTokenProviders == null
+            ? Optional.empty()
+            : allowedAccessTokenProviders.map(ImmutableSet::copyOf);
     Optional<String> effectiveAccessTokenProviderFQCN =
         accessTokenProviderFQCN.isPresent()
             ? accessTokenProviderFQCN
@@ -71,18 +110,30 @@ public class BigQueryCredentialsSupplier {
                 ? Optional.of(FileCredentialsAccessTokenProvider.class.getName())
                 : Optional.empty());
     if (effectiveAccessTokenProviderFQCN.isPresent()) {
+      String providerFQCN = effectiveAccessTokenProviderFQCN.get();
       AccessTokenProvider accessTokenProvider =
-          accessTokenProviderConfig
+          effectiveAllowlist
               .map(
-                  config ->
-                      createVerifiedInstance(
-                          effectiveAccessTokenProviderFQCN.get(),
-                          AccessTokenProvider.class,
-                          config))
+                  allowlist ->
+                      accessTokenProviderConfig
+                          .map(
+                              config ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, allowlist, config))
+                          .orElseGet(
+                              () ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, allowlist)))
               .orElseGet(
                   () ->
-                      createVerifiedInstance(
-                          effectiveAccessTokenProviderFQCN.get(), AccessTokenProvider.class));
+                      accessTokenProviderConfig
+                          .map(
+                              config ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, config))
+                          .orElseGet(
+                              () ->
+                                  createVerifiedInstance(providerFQCN, AccessTokenProvider.class)));
       credentials = new AccessTokenProviderCredentials(verifySerialization(accessTokenProvider));
     } else if (accessToken.isPresent()) {
       credentials = createCredentialsFromAccessToken(accessToken.get());
@@ -192,14 +243,14 @@ public class BigQueryCredentialsSupplier {
       Optional<URI> proxyUri,
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
-    try {
+    try (FileInputStream fis = new FileInputStream(file)) {
       if (proxyUri.isPresent()) {
         HttpTransportFactory httpTransportFactory =
             BigQueryProxyTransporterBuilder.createHttpTransportFactory(
                 proxyUri, proxyUsername, proxyPassword);
-        return GoogleCredentials.fromStream(new FileInputStream(file), httpTransportFactory);
+        return GoogleCredentials.fromStream(fis, httpTransportFactory);
       } else {
-        return GoogleCredentials.fromStream(new FileInputStream(file));
+        return GoogleCredentials.fromStream(fis);
       }
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to create Credentials from file", e);

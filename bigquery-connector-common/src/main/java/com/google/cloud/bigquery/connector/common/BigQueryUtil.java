@@ -64,7 +64,8 @@ import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
-import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,10 +75,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
-import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -770,33 +771,75 @@ public class BigQueryUtil {
     return (value == null || value.length() == 0) ? Optional.empty() : Optional.of(value);
   }
 
+  private static final Pattern VALID_CLASS_NAME_PATTERN =
+      Pattern.compile("^[a-zA-Z_$][a-zA-Z0-9_$]*(\\.[a-zA-Z_$][a-zA-Z0-9_$]*)*$");
+
+  public static boolean isValidClassName(@Nullable String className) {
+    return className != null && VALID_CLASS_NAME_PATTERN.matcher(className).matches();
+  }
+
   /**
-   * Create an instance of the given class name, and verify that it is an instance of the required
-   * class
+   * Create an instance of the given class name, verifying that it implements {@code requiredClass}
+   * before initializing or instantiating it.
    */
   public static <T> T createVerifiedInstance(
       String fullyQualifiedClassName, Class<T> requiredClass, Object... constructorArgs) {
+    return createVerifiedInstanceInternal(fullyQualifiedClassName, requiredClass, constructorArgs);
+  }
+
+  /**
+   * Create an instance of the given class name, verifying exact membership in {@code
+   * allowedClassNames} before loading the class and verifying that it implements {@code
+   * requiredClass} before initializing or instantiating it.
+   */
+  public static <T> T createVerifiedInstance(
+      String fullyQualifiedClassName,
+      Class<T> requiredClass,
+      Set<String> allowedClassNames,
+      Object... constructorArgs) {
+    Preconditions.checkNotNull(requiredClass, "requiredClass must not be null");
+    Preconditions.checkArgument(
+        isValidClassName(fullyQualifiedClassName),
+        "Invalid class name [%s] for %s",
+        fullyQualifiedClassName,
+        requiredClass.getCanonicalName());
+    if (allowedClassNames == null || !allowedClassNames.contains(fullyQualifiedClassName)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Class [%s] is not permitted by the configured allowlist for %s",
+              fullyQualifiedClassName, requiredClass.getCanonicalName()));
+    }
+    return createVerifiedInstanceInternal(fullyQualifiedClassName, requiredClass, constructorArgs);
+  }
+
+  private static <T> T createVerifiedInstanceInternal(
+      String fullyQualifiedClassName, Class<T> requiredClass, Object... constructorArgs) {
+    Preconditions.checkNotNull(requiredClass, "requiredClass must not be null");
+    Object[] args = constructorArgs == null ? new Object[0] : constructorArgs;
+    Class<?>[] argTypes = new Class<?>[args.length];
+    for (int i = 0; i < args.length; i++) {
+      Preconditions.checkArgument(
+          args[i] != null, "Constructor argument at index %s must not be null", i);
+      argTypes[i] = args[i].getClass();
+    }
     try {
       Class<?> clazz = loadClass(fullyQualifiedClassName);
-      Object result =
-          clazz
-              .getDeclaredConstructor(
-                  Arrays.stream(constructorArgs)
-                      .map(Object::getClass)
-                      .toArray((IntFunction<Class<?>[]>) Class[]::new))
-              .newInstance(constructorArgs);
-      if (!requiredClass.isInstance(result)) {
+      if (!requiredClass.isAssignableFrom(clazz)) {
+        String actualName =
+            clazz.getCanonicalName() != null ? clazz.getCanonicalName() : clazz.getName();
         throw new IllegalArgumentException(
             String.format(
-                "% does not implement %s",
-                clazz.getCanonicalName(), requiredClass.getCanonicalName()));
+                "%s does not implement %s", actualName, requiredClass.getCanonicalName()));
       }
-      return (T) result;
-    } catch (ClassNotFoundException
-        | InstantiationException
-        | IllegalAccessException
-        | InvocationTargetException
-        | NoSuchMethodException e) {
+      if (clazz.isInterface() || Modifier.isAbstract(clazz.getModifiers())) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Class [%s] cannot be instantiated because it is abstract or an interface",
+                fullyQualifiedClassName));
+      }
+      Constructor<?> constructor = clazz.getConstructor(argTypes);
+      return requiredClass.cast(constructor.newInstance(args));
+    } catch (ReflectiveOperationException e) {
       throw new IllegalArgumentException(
           String.format(
               "Could not instantiate class [%s], implementing %s",
@@ -806,29 +849,36 @@ public class BigQueryUtil {
   }
 
   /**
-   * Loads a class by name, trying the thread context class loader first and then the connector's
-   * own class loader. User-supplied classes may come from the jars added to the application (for
-   * example with spark-submit's --jars), which only the context class loader can see when the
-   * connector itself is on the cluster's classpath.
+   * Loads a class by name without initializing it ({@code initialize = false}), trying the
+   * connector's own class loader first and then the thread context class loader. Trying the
+   * connector's class loader first prevents a child-first context class loader (such as SQL ADD
+   * JAR) from shadowing connector or cluster-installed classes, while the context class loader
+   * fallback allows user-supplied classes from application jars (such as spark-submit's --jars).
    */
   @VisibleForTesting
   static Class<?> loadClass(String fullyQualifiedClassName) throws ClassNotFoundException {
+    Preconditions.checkArgument(
+        isValidClassName(fullyQualifiedClassName),
+        "Invalid class name: [%s]",
+        fullyQualifiedClassName);
+    try {
+      return Class.forName(fullyQualifiedClassName, false, BigQueryUtil.class.getClassLoader());
+    } catch (ClassNotFoundException e) {
+      // Fall back to the thread context class loader below.
+    }
     ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
     if (contextClassLoader != null) {
-      try {
-        return Class.forName(fullyQualifiedClassName, true, contextClassLoader);
-      } catch (ClassNotFoundException e) {
-        // Fall back to the connector's class loader below.
-      }
+      return Class.forName(fullyQualifiedClassName, false, contextClassLoader);
     }
-    return Class.forName(fullyQualifiedClassName);
+    throw new ClassNotFoundException(fullyQualifiedClassName);
   }
 
   /**
    * An ObjectInputStream that resolves classes like {@link #loadClass(String)}. The default
    * ObjectInputStream resolves classes with the class loader of the closest caller on the stack,
    * which is the connector's, so it can't deserialize instances of user-supplied classes such as a
-   * custom AccessTokenProvider.
+   * custom AccessTokenProvider. Trying {@code super.resolveClass} first prevents a child-first
+   * context class loader from shadowing connector or cluster-installed classes.
    */
   private static class ContextClassLoaderObjectInputStream extends ObjectInputStream {
 
@@ -839,15 +889,15 @@ public class BigQueryUtil {
     @Override
     protected Class<?> resolveClass(ObjectStreamClass desc)
         throws IOException, ClassNotFoundException {
-      ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
-      if (contextClassLoader != null) {
-        try {
+      try {
+        return super.resolveClass(desc);
+      } catch (ClassNotFoundException e) {
+        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+        if (contextClassLoader != null) {
           return Class.forName(desc.getName(), false, contextClassLoader);
-        } catch (ClassNotFoundException e) {
-          // Fall back to the default resolution, which also handles primitive types.
         }
+        throw e;
       }
-      return super.resolveClass(desc);
     }
   }
 

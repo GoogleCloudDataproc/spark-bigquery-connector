@@ -37,6 +37,7 @@ import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
@@ -1611,5 +1612,296 @@ public class SparkBigQueryConfigTest {
 
     assertThat(config.getCatalogProjectId()).hasValue("my-catalog-project");
     assertThat(config.getCatalogLocation()).hasValue("EU");
+  }
+
+  @Test
+  public void testAccessTokenProviderAllowlistParsingAndSerializability() throws IOException {
+    // Unset -> Optional.empty() (unrestricted by default)
+    SparkBigQueryConfig defaultConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            ImmutableMap.of(),
+            ImmutableMap.of(),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(defaultConfig.getAllowedAccessTokenProviders()).isEmpty();
+
+    // Explicitly empty -> Optional.of(emptySet) (deny all)
+    ImmutableMap<String, String> emptyAllowlistConf =
+        ImmutableMap.of("spark.datasource.bigquery.gcpAccessTokenProviderAllowlist", "   ");
+    SparkBigQueryConfig denyAllConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            emptyAllowlistConf,
+            emptyAllowlistConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(denyAllConfig.getAllowedAccessTokenProviders()).hasValue(ImmutableSet.of());
+
+    // Populated CSV with nested class
+    ImmutableMap<String, String> allowlistConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.gcpAccessTokenProviderAllowlist",
+            " com.example.ProviderA , com.example.Outer$InnerProvider ");
+    SparkBigQueryConfig allowlistConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            allowlistConf,
+            allowlistConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(allowlistConfig.getAllowedAccessTokenProviders())
+        .hasValue(ImmutableSet.of("com.example.ProviderA", "com.example.Outer$InnerProvider"));
+
+    // Must remain Serializable when allowlist is populated
+    new ObjectOutputStream(new ByteArrayOutputStream()).writeObject(allowlistConfig);
+  }
+
+  @Test
+  public void testAccessTokenProviderAllowlistRejectsWildcardsAndInvalidNames() {
+    for (String badValue : Arrays.asList("*", "com.example.*", "[Ljava.lang.String;")) {
+      ImmutableMap<String, String> badConf =
+          ImmutableMap.of("spark.datasource.bigquery.gcpAccessTokenProviderAllowlist", badValue);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  defaultOptions,
+                  badConf,
+                  badConf,
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+    }
+  }
+
+  @Test
+  public void testPolicyOptionsRejectedInOptionsAndRuntimeSessionConf() {
+    for (String key :
+        Arrays.asList(
+            "gcpAccessTokenProviderAllowlist",
+            "GCPACCESSTOKENPROVIDERALLOWLIST",
+            "spark.datasource.bigquery.gcpAccessTokenProviderAllowlist",
+            "restrictCredentialOptionsToStaticConf",
+            "RESTRICTCREDENTIALOPTIONSTOSTATICCONF",
+            "spark.datasource.bigquery.restrictCredentialOptionsToStaticConf")) {
+      // Rejected in per-query options even in default mode
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  withParameter(key, "com.example.Provider"),
+                  ImmutableMap.of(),
+                  ImmutableMap.of(),
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+
+      // Rejected when added at runtime in sessionConf (not in staticSparkConf)
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  defaultOptions,
+                  ImmutableMap.of(),
+                  ImmutableMap.of(key, "true"),
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+    }
+
+    // Rejected when modified/blanked in sessionConf relative to staticSparkConf
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            SparkBigQueryConfig.from(
+                defaultOptions,
+                ImmutableMap.of(
+                    "spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "true"),
+                ImmutableMap.of(
+                    "spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false"),
+                new Configuration(),
+                ImmutableMap.of(),
+                DEFAULT_PARALLELISM,
+                new SQLConf(),
+                SPARK_VERSION,
+                Optional.empty(),
+                true,
+                Optional.empty()));
+  }
+
+  @Test
+  public void testRestrictedModeBlocksCredentialOptionsInOptionsAndSessionConf() {
+    ImmutableMap<String, String> staticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictCredentialOptionsToStaticConf",
+            "true",
+            "spark.datasource.bigquery.credentialsFile",
+            "/etc/admin/key.json");
+
+    // Inherited unchanged in sessionConf -> allowed, uses static value
+    SparkBigQueryConfig validConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            staticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(validConfig.getCredentialsFile()).hasValue("/etc/admin/key.json");
+
+    // RESET (absent from sessionConf) still preserves static value
+    SparkBigQueryConfig afterResetConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            ImmutableMap.of(),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(afterResetConfig.getCredentialsFile()).hasValue("/etc/admin/key.json");
+
+    // Rejected in per-query options across keys, casings, and empty strings
+    for (String key :
+        Arrays.asList(
+            "credentialsFile",
+            "CREDENTIALSFILE",
+            "spark.datasource.bigquery.credentialsFile",
+            "gcpAccessTokenProvider",
+            "GCPACCESSTOKENPROVIDER",
+            "gcpAccessTokenProviderConfig",
+            "google.cloud.auth.service.account.json.keyfile")) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  withParameter(key, "/tmp/evil.json"),
+                  staticConf,
+                  staticConf,
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  withParameter(key, ""),
+                  staticConf,
+                  staticConf,
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+    }
+
+    // Rejected in runtime sessionConf (modification, blanking, new key, spark.hadoop.*)
+    for (Map.Entry<String, String> override :
+        ImmutableMap.of(
+                "spark.datasource.bigquery.credentialsFile",
+                "/tmp/evil.json",
+                "credentialsFile",
+                "",
+                "gcpAccessTokenProvider",
+                "java.io.FileOutputStream",
+                "spark.datasource.bigquery.gcpAccessTokenProviderConfig",
+                "/etc/secret.json",
+                "spark.hadoop.google.cloud.auth.service.account.json.keyfile",
+                "/etc/secret.json")
+            .entrySet()) {
+      Map<String, String> tamperedSession = new HashMap<>(staticConf);
+      tamperedSession.put(override.getKey(), override.getValue());
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              SparkBigQueryConfig.from(
+                  defaultOptions,
+                  staticConf,
+                  ImmutableMap.copyOf(tamperedSession),
+                  new Configuration(),
+                  ImmutableMap.of(),
+                  DEFAULT_PARALLELISM,
+                  new SQLConf(),
+                  SPARK_VERSION,
+                  Optional.empty(),
+                  true,
+                  Optional.empty()));
+    }
+  }
+
+  @Test
+  public void testDefaultModePreservesBackwardsCompatibilityForCredentialOptions() {
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(
+                withParameters(
+                    "gcpAccessTokenProvider",
+                    "com.example.CustomProvider",
+                    "gcpAccessTokenProviderConfig",
+                    "/path/to/wif.json")),
+            ImmutableMap.of(),
+            ImmutableMap.of("credentialsFile", "/path/to/session-key.json"),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(config.getAccessTokenProviderFQCN()).hasValue("com.example.CustomProvider");
+    assertThat(config.getAccessTokenProviderConfig()).hasValue("/path/to/wif.json");
+    assertThat(config.getCredentialsFile()).hasValue("/path/to/session-key.json");
   }
 }
