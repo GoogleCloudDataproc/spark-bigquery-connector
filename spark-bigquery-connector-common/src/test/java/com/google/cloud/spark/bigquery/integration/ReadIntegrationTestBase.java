@@ -1176,6 +1176,8 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
                   .load(TestConstants.SHAKESPEARE_TABLE)
                   .count());
 
+      Option<SparkSession> previousActive = SparkSession.getActiveSession();
+      SparkSession.setActiveSession(spark);
       spark.conf().set("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false");
       try {
         assertThrows(
@@ -1183,6 +1185,11 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             () -> spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE).count());
       } finally {
         spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
+        if (previousActive.isDefined()) {
+          SparkSession.setActiveSession(previousActive.get());
+        } else {
+          SparkSession.clearActiveSession();
+        }
       }
 
       JsonObject result = new JsonObject();
