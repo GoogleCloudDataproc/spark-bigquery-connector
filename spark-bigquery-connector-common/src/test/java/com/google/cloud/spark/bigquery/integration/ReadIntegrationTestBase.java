@@ -30,6 +30,7 @@ import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.connector.common.integration.DefaultCredentialsDelegateAccessTokenProvider;
 import com.google.cloud.spark.bigquery.acceptance.AcceptanceTestUtils;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonArray;
@@ -1162,27 +1163,33 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
                       .option("gcpAccessTokenProviderConfig", targetFile.getAbsolutePath())
                       .load(TestConstants.SHAKESPEARE_TABLE)
                       .count());
+      String cwe470Message = assertCauseChainContains(cwe470Error, "does not implement");
       assertThat(targetFile.exists()).isFalse();
 
-      assertThrows(
-          RuntimeException.class,
-          () ->
-              spark
-                  .read()
-                  .format("bigquery")
-                  .option(
-                      "gcpAccessTokenProviderAllowlist",
-                      DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
-                  .load(TestConstants.SHAKESPEARE_TABLE)
-                  .count());
+      RuntimeException allowlistOptionError =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option(
+                          "gcpAccessTokenProviderAllowlist",
+                          DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      assertCauseChainContains(allowlistOptionError, "cannot be set via per-query options");
 
       Option<SparkSession> previousActive = SparkSession.getActiveSession();
       SparkSession.setActiveSession(spark);
       spark.conf().set("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false");
       try {
-        assertThrows(
-            RuntimeException.class,
-            () -> spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE).count());
+        RuntimeException runtimeSessionError =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE).count());
+        assertCauseChainContains(runtimeSessionError, "cannot be set or modified at runtime");
       } finally {
         spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
         if (previousActive.isDefined()) {
@@ -1194,12 +1201,28 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
 
       JsonObject result = new JsonObject();
       result.addProperty("status", "success");
-      result.addProperty("errorMessage", String.valueOf(cwe470Error.getMessage()));
+      result.addProperty("errorMessage", cwe470Message);
       return result;
     } finally {
       targetFile.delete();
       java.nio.file.Files.deleteIfExists(tempDir);
     }
+  }
+
+  private static String assertCauseChainContains(Throwable thrown, String expectedSubstring) {
+    List<String> messages =
+        Throwables.getCausalChain(thrown).stream()
+            .map(Throwable::getMessage)
+            .filter(msg -> msg != null)
+            .collect(Collectors.toList());
+    Optional<String> matched =
+        messages.stream().filter(msg -> msg.contains(expectedSubstring)).findFirst();
+    assertWithMessage(
+            "Expected causal chain to contain '%s', actual messages: %s",
+            expectedSubstring, messages)
+        .that(matched.isPresent())
+        .isTrue();
+    return matched.get();
   }
 
   @SuppressWarnings("resource")
@@ -2042,6 +2065,7 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             "",
             ImmutableMap.of());
     assertThat(result.get("status").getAsString()).isEqualTo("success");
+    assertThat(result.get("errorMessage").getAsString()).contains("does not implement");
   }
 
   @Test

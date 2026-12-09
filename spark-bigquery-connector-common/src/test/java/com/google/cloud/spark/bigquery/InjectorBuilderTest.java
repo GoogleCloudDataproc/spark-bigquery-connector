@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.cloud.bigquery.connector.common.UserAgentProvider;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Injector;
 import java.io.File;
@@ -123,8 +124,17 @@ public class InjectorBuilderTest {
                 .withSpark(spark)
                 .withOptions(ImmutableMap.of("table", "foo.bar"))
                 .build();
-        assertThrows(
-            RuntimeException.class, () -> policyInjector.getInstance(SparkBigQueryConfig.class));
+        RuntimeException policyError =
+            assertThrows(
+                RuntimeException.class,
+                () -> policyInjector.getInstance(SparkBigQueryConfig.class));
+        assertThat(
+                Throwables.getCausalChain(policyError).stream()
+                    .map(Throwable::getMessage)
+                    .filter(
+                        msg -> msg != null && msg.contains("cannot be set or modified at runtime"))
+                    .findFirst())
+            .isPresent();
       } finally {
         spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
       }

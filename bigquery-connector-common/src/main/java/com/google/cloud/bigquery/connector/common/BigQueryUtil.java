@@ -856,10 +856,11 @@ public class BigQueryUtil {
             String.format(
                 "%s does not implement %s", actualName, requiredClass.getCanonicalName()));
       }
-      if (clazz.isInterface() || Modifier.isAbstract(clazz.getModifiers())) {
+      int modifiers = clazz.getModifiers();
+      if (!Modifier.isPublic(modifiers) || clazz.isInterface() || Modifier.isAbstract(modifiers)) {
         throw new IllegalArgumentException(
             String.format(
-                "Class [%s] cannot be instantiated because it is abstract or an interface",
+                "Class [%s] cannot be instantiated because it is not a public concrete class",
                 fullyQualifiedClassName));
       }
       Constructor<?> constructor = clazz.getConstructor(argTypes);

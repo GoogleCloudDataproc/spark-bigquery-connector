@@ -1558,10 +1558,13 @@ read exclusively from static `SparkConf` and cannot be set or modified via per-q
 table properties, or runtime `SET` / `spark.conf.set`:
 
 * `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
-  to `true`, rejects `credentialsFile`, `gcpAccessTokenProvider`, and
-  `gcpAccessTokenProviderConfig` in per-query options, table properties, and runtime `SQLConf`
+  to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
+  and `gcpAccessTokenProviderConfig` in per-query options, table properties, and runtime `SQLConf`
   (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
-  configuration for `google.cloud.auth.service.account.json.keyfile`).
+  configuration for `google.cloud.auth.service.account.json.keyfile`). When enabled,
+  `BigQueryCatalog` credential properties configured under `spark.sql.catalog.<name>.*` are also
+  rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
+  instead. Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
   comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
   permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`

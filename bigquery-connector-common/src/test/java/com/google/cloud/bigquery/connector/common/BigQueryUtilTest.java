@@ -611,6 +611,15 @@ public class BigQueryUtilTest {
     }
   }
 
+  static class PackagePrivateAccessTokenProvider implements AccessTokenProvider {
+    public PackagePrivateAccessTokenProvider() {}
+
+    @Override
+    public AccessToken getAccessToken() {
+      return new AccessToken("token", null);
+    }
+  }
+
   public abstract static class AbstractAccessTokenProvider implements AccessTokenProvider {}
 
   @Test
@@ -704,12 +713,19 @@ public class BigQueryUtilTest {
   }
 
   @Test
-  public void testCreateVerifiedInstanceRejectsNonPublicConstructorAndAbstractTypes() {
+  public void testCreateVerifiedInstanceRejectsNonPublicAndAbstractTypes() {
     assertThrows(
         IllegalArgumentException.class,
         () ->
             BigQueryUtil.createVerifiedInstance(
                 PackagePrivateConstructorProvider.class.getName(), AccessTokenProvider.class));
+    IllegalArgumentException nonPublicException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                BigQueryUtil.createVerifiedInstance(
+                    PackagePrivateAccessTokenProvider.class.getName(), AccessTokenProvider.class));
+    assertThat(nonPublicException).hasMessageThat().contains("not a public concrete class");
     assertThrows(
         IllegalArgumentException.class,
         () ->
