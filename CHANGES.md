@@ -2,6 +2,10 @@
 
 ## Next
 
+* PR #1598: Enforce the `gs://` scheme for `temporaryGcsBucket` and `persistentGcsBucket`,
+  give `persistentGcsBucket` precedence over `temporaryGcsBucket` (and the
+  `fs.gs.system.bucket` default), and skip intermediate GCS data cleanup whenever
+  `persistentGcsBucket` is configured.
 * PR #1568: View materialization queries now place the `FOR SYSTEM_TIME AS OF` clause before
   `WHERE`, so reading a view with both `snapshotTimeMillis` and a pushed-down filter succeeds.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and

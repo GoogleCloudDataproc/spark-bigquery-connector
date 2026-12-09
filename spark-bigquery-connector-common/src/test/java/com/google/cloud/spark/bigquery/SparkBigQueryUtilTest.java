@@ -200,7 +200,7 @@ public class SparkBigQueryUtilTest {
 
   @Test
   public void testGetBucketAndScheme_rejectsInvalidSchemesAndBuckets() {
-    ImmutableList<String> invalidBuckets =
+    ImmutableList<String> nonGcsSchemes =
         ImmutableList.of(
             "file:///etc/passwd",
             "file:/etc/passwd",
@@ -209,22 +209,57 @@ public class SparkBigQueryUtilTest {
             "ftp://example.com/data",
             "s3a://bucket/path",
             "GS://my-bucket",
-            "gs:my-bucket",
-            "gs://",
+            "gs:/my-bucket");
+    for (String bucket : nonGcsSchemes) {
+      IllegalArgumentException e =
+          assertThrows(
+              "Expected IllegalArgumentException for: " + bucket,
+              IllegalArgumentException.class,
+              () -> SparkBigQueryUtil.getBucketAndScheme(bucket));
+      assertThat(e)
+          .hasMessageThat()
+          .isEqualTo("BigQuery can load data only from GCS. Please provide a GCS bucket name");
+    }
+
+    ImmutableList<String> invalidBucketUris =
+        ImmutableList.of(
             "gs:///path",
             "gs://file://evil",
             "gs://user@my-bucket",
             "user@my-bucket",
-            "/local/path",
-            "",
-            "   ");
-    for (String bucket : invalidBuckets) {
-      assertThrows(
-          "Expected IllegalArgumentException for: " + bucket,
-          IllegalArgumentException.class,
-          () -> SparkBigQueryUtil.getBucketAndScheme(bucket));
+            "/local/path");
+    for (String bucket : invalidBucketUris) {
+      IllegalArgumentException e =
+          assertThrows(
+              "Expected IllegalArgumentException for: " + bucket,
+              IllegalArgumentException.class,
+              () -> SparkBigQueryUtil.getBucketAndScheme(bucket));
+      assertThat(e).hasMessageThat().isEqualTo("Invalid GCS bucket URI: " + bucket);
     }
-    assertThrows(IllegalArgumentException.class, () -> SparkBigQueryUtil.getBucketAndScheme(null));
+
+    // Malformed URIs rejected by Hadoop Path's URI validation
+    IllegalArgumentException relativeGsException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SparkBigQueryUtil.getBucketAndScheme("gs:my-bucket"));
+    assertThat(relativeGsException).hasMessageThat().contains("Relative path in absolute URI");
+    IllegalArgumentException emptyAuthorityException =
+        assertThrows(
+            IllegalArgumentException.class, () -> SparkBigQueryUtil.getBucketAndScheme("gs://"));
+    assertThat(emptyAuthorityException).hasMessageThat().contains("gs://");
+
+    for (String bucket : ImmutableList.of("", "   ")) {
+      IllegalArgumentException e =
+          assertThrows(
+              IllegalArgumentException.class, () -> SparkBigQueryUtil.getBucketAndScheme(bucket));
+      assertThat(e).hasMessageThat().isEqualTo("GCS bucket name must not be null or empty");
+    }
+    IllegalArgumentException nullException =
+        assertThrows(
+            IllegalArgumentException.class, () -> SparkBigQueryUtil.getBucketAndScheme(null));
+    assertThat(nullException)
+        .hasMessageThat()
+        .isEqualTo("GCS bucket name must not be null or empty");
   }
 
   @Test
@@ -241,9 +276,13 @@ public class SparkBigQueryUtilTest {
             "3.5.0",
             Optional.empty(),
             true);
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> SparkBigQueryUtil.createGcsPath(tempFileConfig, conf, "app-1"));
+    IllegalArgumentException tempFileException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SparkBigQueryUtil.createGcsPath(tempFileConfig, conf, "app-1"));
+    assertThat(tempFileException)
+        .hasMessageThat()
+        .isEqualTo("BigQuery can load data only from GCS. Please provide a GCS bucket name");
 
     SparkBigQueryConfig persistentHdfsConfig =
         SparkBigQueryConfig.from(
@@ -262,9 +301,13 @@ public class SparkBigQueryUtilTest {
             "3.5.0",
             Optional.empty(),
             true);
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> SparkBigQueryUtil.createGcsPath(persistentHdfsConfig, conf, "app-1"));
+    IllegalArgumentException persistentHdfsException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SparkBigQueryUtil.createGcsPath(persistentHdfsConfig, conf, "app-1"));
+    assertThat(persistentHdfsException)
+        .hasMessageThat()
+        .isEqualTo("BigQuery can load data only from GCS. Please provide a GCS bucket name");
 
     SparkBigQueryConfig strippedUserInfoConfig =
         SparkBigQueryConfig.from(
@@ -277,9 +320,13 @@ public class SparkBigQueryUtilTest {
             "3.5.0",
             Optional.empty(),
             true);
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> SparkBigQueryUtil.createGcsPath(strippedUserInfoConfig, conf, "app-1"));
+    IllegalArgumentException strippedUserInfoException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SparkBigQueryUtil.createGcsPath(strippedUserInfoConfig, conf, "app-1"));
+    assertThat(strippedUserInfoException)
+        .hasMessageThat()
+        .isEqualTo("Invalid GCS bucket URI: user@my-bucket");
   }
 
   @Test
@@ -439,7 +486,7 @@ public class SparkBigQueryUtilTest {
   }
 
   @Test
-  public void testCreateIntermediateDataCleaner_skipsWhenPersistentGcsPathConfigured() {
+  public void testCreateIntermediateDataCleaner_skipsWhenPersistentGcsBucketConfigured() {
     Configuration conf = new Configuration();
     conf.set("fs.gs.system.bucket", "dataproc-system-bucket");
     Path gcsPath = new Path("gs://persistent-bucket/my/path");
