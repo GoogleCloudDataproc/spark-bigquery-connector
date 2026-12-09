@@ -23,6 +23,7 @@ import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.connector.common.BigQueryConfigurationUtil;
 import com.google.cloud.bigquery.connector.common.BigQueryUtil;
+import com.google.cloud.spark.bigquery.write.IntermediateDataCleaner;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -124,6 +125,10 @@ public class SparkBigQueryUtil {
                     "%s/%s",
                     getBucketAndScheme(config.getPersistentGcsBucket().get()),
                     config.getPersistentGcsPath().get()));
+        Preconditions.checkArgument(
+            "gs".equals(gcsPath.toUri().getScheme()),
+            "BigQuery can load data only from GCS. Invalid path: %s",
+            gcsPath);
         FileSystem fs = gcsPath.getFileSystem(conf);
         if (fs.exists(gcsPath)) {
           throw new IllegalArgumentException(
@@ -153,6 +158,10 @@ public class SparkBigQueryUtil {
               String.format(
                   "%s/.spark-bigquery-%s-%s",
                   gcsBucketAndScheme, applicationId, UUID.randomUUID()));
+      Preconditions.checkArgument(
+          "gs".equals(gcsPath.toUri().getScheme()),
+          "BigQuery can load data only from GCS. Invalid path: %s",
+          gcsPath);
       FileSystem fs = gcsPath.getFileSystem(conf);
       needNewPath = fs.exists(gcsPath);
     }
@@ -160,8 +169,49 @@ public class SparkBigQueryUtil {
     return gcsPath;
   }
 
-  private static String getBucketAndScheme(String gcsBucket) {
-    return gcsBucket.contains("://") ? gcsBucket : "gs://" + gcsBucket;
+  /**
+   * Creates an {@link IntermediateDataCleaner} only when {@link #createGcsPath} targets a temporary
+   * GCS bucket, skipping cleanup when {@code persistentGcsBucket} and {@code persistentGcsPath} are
+   * configured.
+   */
+  public static Optional<IntermediateDataCleaner> createIntermediateDataCleaner(
+      SparkBigQueryConfig config, Path gcsPath, Configuration conf) {
+    if (config.getPersistentGcsBucket().isPresent() && config.getPersistentGcsPath().isPresent()) {
+      return Optional.empty();
+    }
+    return config.getTemporaryGcsBucket().map(unused -> new IntermediateDataCleaner(gcsPath, conf));
+  }
+
+  @VisibleForTesting
+  // Allow only gs:// schemes
+  static String getBucketAndScheme(String gcsBucket) {
+    Preconditions.checkArgument(
+        gcsBucket != null && !gcsBucket.trim().isEmpty(),
+        "GCS bucket name must not be null or empty");
+    String trimmed = gcsBucket.trim();
+    if (trimmed.contains("://") && !trimmed.startsWith("gs://")) {
+      throw new IllegalArgumentException(
+          "BigQuery can load data only from GCS. Please provide a GCS bucket name");
+    }
+    Path bucketPath = new Path(trimmed);
+    String scheme = bucketPath.toUri().getScheme();
+    if (scheme != null) {
+      if (!"gs".equals(scheme) || !trimmed.startsWith("gs://")) {
+        throw new IllegalArgumentException(
+            "BigQuery can load data only from GCS. Please provide a GCS bucket name");
+      }
+      String authority = bucketPath.toUri().getAuthority();
+      Preconditions.checkArgument(
+          authority != null
+              && !authority.isEmpty()
+              && !authority.contains(":")
+              && !authority.contains("@"),
+          "Invalid GCS bucket URI: %s",
+          gcsBucket);
+      return trimmed;
+    }
+    Preconditions.checkArgument(!trimmed.startsWith("/"), "Invalid GCS bucket name: %s", gcsBucket);
+    return "gs://" + trimmed;
   }
 
   public static String getJobId(SQLConf sqlConf) {

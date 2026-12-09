@@ -23,13 +23,17 @@ import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TimePartitioning;
+import com.google.cloud.spark.bigquery.write.IntermediateDataCleaner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Optional;
 import java.util.TimeZone;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
 import org.apache.spark.SparkConf;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
@@ -173,5 +177,172 @@ public class SparkBigQueryUtilTest {
     assertThat(
             SparkBigQueryUtil.sparkTimestampToBigQuery(Instant.parse("2016-05-08T00:00:01.010Z")))
         .isEqualTo(1462665601010000L);
+  }
+
+  @Test
+  public void testGetBucketAndScheme_validBuckets() {
+    assertThat(SparkBigQueryUtil.getBucketAndScheme("my-bucket")).isEqualTo("gs://my-bucket");
+    assertThat(SparkBigQueryUtil.getBucketAndScheme("my-bucket/prefix"))
+        .isEqualTo("gs://my-bucket/prefix");
+    assertThat(SparkBigQueryUtil.getBucketAndScheme("gs://my-bucket")).isEqualTo("gs://my-bucket");
+    assertThat(SparkBigQueryUtil.getBucketAndScheme("gs://my-bucket/prefix"))
+        .isEqualTo("gs://my-bucket/prefix");
+  }
+
+  @Test
+  public void testGetBucketAndScheme_rejectsInvalidSchemesAndBuckets() {
+    ImmutableList<String> invalidBuckets =
+        ImmutableList.of(
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "hdfs://namenode:8020/tmp",
+            "hdfs:/tmp",
+            "ftp://example.com/data",
+            "s3a://bucket/path",
+            "GS://my-bucket",
+            "gs:my-bucket",
+            "gs://",
+            "gs:///path",
+            "gs://file://evil",
+            "gs://user@my-bucket",
+            "/local/path",
+            "",
+            "   ");
+    for (String bucket : invalidBuckets) {
+      assertThrows(
+          "Expected IllegalArgumentException for: " + bucket,
+          IllegalArgumentException.class,
+          () -> SparkBigQueryUtil.getBucketAndScheme(bucket));
+    }
+    assertThrows(IllegalArgumentException.class, () -> SparkBigQueryUtil.getBucketAndScheme(null));
+  }
+
+  @Test
+  public void testCreateGcsPath_rejectsNonGcsSchemes() {
+    Configuration conf = new Configuration();
+    SparkBigQueryConfig tempFileConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "temporaryGcsBucket", "file:///tmp/evil"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> SparkBigQueryUtil.createGcsPath(tempFileConfig, conf, "app-1"));
+
+    SparkBigQueryConfig persistentHdfsConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "persistentGcsBucket",
+                "hdfs://namenode:8020/tmp",
+                "persistentGcsPath",
+                "sub/path"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> SparkBigQueryUtil.createGcsPath(persistentHdfsConfig, conf, "app-1"));
+  }
+
+  @Test
+  public void testCreateIntermediateDataCleaner_skipsWhenPersistentGcsPathConfigured() {
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.system.bucket", "dataproc-system-bucket");
+    Path gcsPath = new Path("gs://persistent-bucket/my/path");
+
+    // Both explicit temporaryGcsBucket and persistentGcsBucket + persistentGcsPath
+    SparkBigQueryConfig explicitTempAndPersistentPath =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "temporaryGcsBucket",
+                "temp-bucket",
+                "persistentGcsBucket",
+                "persistent-bucket",
+                "persistentGcsPath",
+                "my/path"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThat(
+            SparkBigQueryUtil.createIntermediateDataCleaner(
+                explicitTempAndPersistentPath, gcsPath, conf))
+        .isEmpty();
+
+    // Dataproc fs.gs.system.bucket default + persistentGcsBucket + persistentGcsPath
+    SparkBigQueryConfig systemBucketAndPersistentPath =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "persistentGcsBucket",
+                "persistent-bucket",
+                "persistentGcsPath",
+                "my/path"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThat(
+            SparkBigQueryUtil.createIntermediateDataCleaner(
+                systemBucketAndPersistentPath, gcsPath, conf))
+        .isEmpty();
+
+    // Dataproc fs.gs.system.bucket default + persistentGcsBucket only
+    SparkBigQueryConfig systemBucketAndPersistentBucketOnly =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "persistentGcsBucket", "persistent-bucket"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThat(
+            SparkBigQueryUtil.createIntermediateDataCleaner(
+                systemBucketAndPersistentBucketOnly, gcsPath, conf))
+        .isEmpty();
+
+    // Temporary bucket only (via Dataproc fs.gs.system.bucket default)
+    SparkBigQueryConfig tempOnlyConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    Optional<IntermediateDataCleaner> cleaner =
+        SparkBigQueryUtil.createIntermediateDataCleaner(
+            tempOnlyConfig, new Path("gs://dataproc-system-bucket/.spark-bigquery-1"), conf);
+    assertThat(cleaner).isPresent();
   }
 }

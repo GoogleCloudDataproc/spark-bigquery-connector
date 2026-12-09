@@ -492,14 +492,17 @@ public class SparkBigQueryConfig
             .transform(Integer::valueOf)
             .orNull();
     config.defaultParallelism = defaultParallelism;
-    config.temporaryGcsBucket =
-        stripPrefix(getAnyOption(globalOptions, options, "temporaryGcsBucket"))
-            .or(
-                com.google.common.base.Optional.fromNullable(
-                    hadoopConfiguration.get(DATAPROC_SYSTEM_BUCKET_CONFIGURATION)));
     config.persistentGcsBucket =
         stripPrefix(getAnyOption(globalOptions, options, "persistentGcsBucket"));
     config.persistentGcsPath = getOption(options, "persistentGcsPath");
+    config.temporaryGcsBucket =
+        stripPrefix(getAnyOption(globalOptions, options, "temporaryGcsBucket"))
+            .or(
+                config.persistentGcsBucket.isPresent()
+                    ? empty()
+                    : stripPrefix(
+                        com.google.common.base.Optional.fromNullable(
+                            hadoopConfiguration.get(DATAPROC_SYSTEM_BUCKET_CONFIGURATION))));
     WriteMethod writeMethodDefault =
         Optional.ofNullable(customDefaults.get(WRITE_METHOD_PARAM))
             .map(WriteMethod::from)

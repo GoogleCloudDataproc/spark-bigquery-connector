@@ -96,12 +96,8 @@ public class BigQueryDataSourceWriterModule implements Module {
             spark.sparkContext().hadoopConfiguration(),
             spark.sparkContext().applicationId());
     Optional<IntermediateDataCleaner> intermediateDataCleaner =
-        tableConfig
-            .getTemporaryGcsBucket()
-            .map(
-                ignored ->
-                    new IntermediateDataCleaner(
-                        gcsPath, spark.sparkContext().hadoopConfiguration()));
+        SparkBigQueryUtil.createIntermediateDataCleaner(
+            tableConfig, gcsPath, spark.sparkContext().hadoopConfiguration());
     // based on pmkc's suggestion at https://git.io/JeWRt
     intermediateDataCleaner.ifPresent(cleaner -> Runtime.getRuntime().addShutdownHook(cleaner));
     return new BigQueryIndirectDataSourceWriterContext(

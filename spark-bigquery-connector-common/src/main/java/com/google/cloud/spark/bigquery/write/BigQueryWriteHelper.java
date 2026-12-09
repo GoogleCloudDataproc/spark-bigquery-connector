@@ -93,7 +93,7 @@ public class BigQueryWriteHelper {
     this.gcsPath =
         SparkBigQueryUtil.createGcsPath(config, conf, sqlContext.sparkContext().applicationId());
     this.createTemporaryPathDeleter =
-        config.getTemporaryGcsBucket().map(unused -> new IntermediateDataCleaner(gcsPath, conf));
+        SparkBigQueryUtil.createIntermediateDataCleaner(config, gcsPath, conf);
 
     Schema schema =
         SchemaConverters.from(SchemaConvertersConfiguration.from(config))
@@ -263,8 +263,11 @@ public class BigQueryWriteHelper {
 
   void cleanTemporaryGcsPathIfNeeded() {
     // TODO(davidrab): add flag to disable the deletion?
-    logger.info("Cleaning temporary GCS path");
-    createTemporaryPathDeleter.ifPresent(IntermediateDataCleaner::deletePath);
+    createTemporaryPathDeleter.ifPresent(
+        cleaner -> {
+          logger.info("Cleaning temporary GCS path");
+          cleaner.deletePath();
+        });
   }
 
   static void verifySaveMode(SaveMode saveMode) {
