@@ -25,12 +25,18 @@ import com.google.cloud.bigquery.storage.v1.BigQueryReadSettings;
 import com.google.cloud.bigquery.storage.v1.ReadRowsRequest;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.common.collect.ImmutableList;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -45,10 +51,14 @@ import org.junit.Test;
 public class StreamCombiningIteratorTest {
 
   private static final String STREAM = "projects/p/locations/us/sessions/s/streams/0";
+  private static final String SESSION = "projects/p/locations/us/sessions/s";
+  private static final Metadata.Key<String> IDENTITY_TOKEN_HEADER =
+      Metadata.Key.of("x-bigquerystorage-api-token", Metadata.ASCII_STRING_MARSHALLER);
   private static final long ROWS_PER_RESPONSE = 10;
   private static final long TIMEOUT_SECONDS = 10;
 
   private final FakeReadService service = new FakeReadService();
+  private final List<String> receivedIdentityTokens = new CopyOnWriteArrayList<>();
   private Server server;
   private BigQueryReadClient client;
   private StreamCombiningIterator iterator;
@@ -56,8 +66,24 @@ public class StreamCombiningIteratorTest {
   @Before
   public void setUp() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
+    ServerInterceptor captureTokenHeader =
+        new ServerInterceptor() {
+          @Override
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+            String token = headers.get(IDENTITY_TOKEN_HEADER);
+            if (token != null) {
+              receivedIdentityTokens.add(token);
+            }
+            return next.startCall(call, headers);
+          }
+        };
     // Default executors, so that callbacks run on other threads as with the Netty transport.
-    server = InProcessServerBuilder.forName(serverName).addService(service).build().start();
+    server =
+        InProcessServerBuilder.forName(serverName)
+            .addService(ServerInterceptors.intercept(service, captureTokenHeader))
+            .build()
+            .start();
 
     InstantiatingGrpcChannelProvider channelProvider =
         BigQueryReadSettings.defaultGrpcTransportProviderBuilder()
@@ -123,6 +149,103 @@ public class StreamCombiningIteratorTest {
 
     assertThat(readAll()).isEqualTo(10);
     assertThat(service.offsets).containsExactly(0L, 3 * ROWS_PER_RESPONSE).inOrder();
+  }
+
+  @Test(timeout = 30_000)
+  public void attachesIdentityTokenForValidStreamOnDefaultAndGoogleEndpoints() {
+    for (Optional<String> endpoint :
+        ImmutableList.of(
+            Optional.<String>empty(),
+            Optional.of("us-bigquerystorage.googleapis.com:443"),
+            Optional.of("US-BIGQUERYSTORAGE.GOOGLEAPIS.COM:443"),
+            Optional.of("bigquerystorage-mypsc.p.googleapis.com:443"))) {
+      receivedIdentityTokens.clear();
+      List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+      service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+      iterator =
+          new StreamCombiningIterator(
+              client,
+              ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM)),
+              /* bufferEntriesPerStream= */ 4,
+              /* numRetries= */ 0,
+              Optional.empty(),
+              endpoint,
+              audience -> {
+                requestedAudiences.add(audience);
+                return Optional.of("vm-token-for-" + audience);
+              });
+
+      assertThat(readAll()).isEqualTo(1);
+      assertThat(requestedAudiences).containsExactly(SESSION);
+      assertThat(receivedIdentityTokens).containsExactly("vm-token-for-" + SESSION);
+    }
+  }
+
+  @Test(timeout = 30_000)
+  public void omitsIdentityTokenForInvalidStreamNames() {
+    for (String invalidStream :
+        ImmutableList.of(
+            "https://target.example.com",
+            "https://target.example.com/streams/0",
+            "projects/p/locations/us/sessions/s",
+            "projects/p/locations/us/sessions/s/streams/0/extra",
+            "projects/p/locations/us/sessions/s with space/streams/0")) {
+      receivedIdentityTokens.clear();
+      List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+      service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+      iterator =
+          new StreamCombiningIterator(
+              client,
+              ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(invalidStream)),
+              /* bufferEntriesPerStream= */ 4,
+              /* numRetries= */ 0,
+              Optional.empty(),
+              Optional.empty(),
+              audience -> {
+                requestedAudiences.add(audience);
+                return Optional.of("vm-token");
+              });
+
+      assertThat(readAll()).isEqualTo(1);
+      assertThat(requestedAudiences).isEmpty();
+      assertThat(receivedIdentityTokens).isEmpty();
+    }
+  }
+
+  @Test(timeout = 30_000)
+  public void omitsIdentityTokenForNonGoogleEndpoints() {
+    for (String customEndpoint :
+        ImmutableList.of(
+            "custom.example.com:443",
+            "googleapis.com.example.com:443",
+            "user@bigquerystorage.googleapis.com:443",
+            "https://bigquerystorage.googleapis.com:443",
+            "bigquerystorage.googleapis.com:0",
+            "bigquerystorage.googleapis.com:70000",
+            " us-bigquerystorage.googleapis.com:443",
+            "us-bigquerystorage.googleapis.com:443 ",
+            "localhost:9999",
+            "")) {
+      receivedIdentityTokens.clear();
+      List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+      service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+      iterator =
+          new StreamCombiningIterator(
+              client,
+              ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM)),
+              /* bufferEntriesPerStream= */ 4,
+              /* numRetries= */ 0,
+              Optional.empty(),
+              Optional.of(customEndpoint),
+              audience -> {
+                requestedAudiences.add(audience);
+                return Optional.of("vm-token");
+              });
+
+      assertThat(readAll()).isEqualTo(1);
+      assertThat(requestedAudiences).isEmpty();
+      assertThat(receivedIdentityTokens).isEmpty();
+    }
   }
 
   private StreamCombiningIterator newIterator(int bufferEntriesPerStream) {

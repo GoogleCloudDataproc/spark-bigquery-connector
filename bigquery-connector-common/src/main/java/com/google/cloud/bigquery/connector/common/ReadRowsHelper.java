@@ -145,7 +145,8 @@ public class ReadRowsHelper implements AutoCloseable {
             requests,
             options.prebufferResponses,
             options.getMaxReadRowsRetries(),
-            channelSelector);
+            channelSelector,
+            options.getEndpoint());
     return incomingStream;
   }
 

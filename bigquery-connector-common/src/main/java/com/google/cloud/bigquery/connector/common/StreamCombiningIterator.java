@@ -29,12 +29,16 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,12 +68,25 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private final Object lock = new Object();
   private final BigQueryReadClient client;
   private final Optional<ReadRowsChannelSelector> channelSelector;
+  private final Optional<String> endpoint;
+  private final Function<String, Optional<String>> identityTokenSupplier;
   Object last;
   volatile boolean cancelled = false;
   private final Collection<Observer> observers;
   private static final long IDENTITY_TOKEN_TTL_IN_MINUTES = 50;
+  private static final long IDENTITY_TOKEN_CACHE_MAX_SIZE = 10_000;
+  private static final Pattern READ_STREAM_NAME_PATTERN =
+      Pattern.compile(
+          "^(projects/[^/\\s]+/locations/[^/\\s]+/sessions/[^/\\s]+)/streams/[^/\\s]+$");
+  // Matches host:port under googleapis.com (including regional and Private Service Connect
+  // endpoints such as *.p.googleapis.com) so VM identity tokens are never sent to third-party
+  // endpoints.
+  private static final Pattern TRUSTED_IDENTITY_TOKEN_ENDPOINT_PATTERN =
+      Pattern.compile(
+          "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+googleapis\\.com:([0-9]{1,5})$");
   private static final LoadingCache<String, Optional<String>> READ_SESSION_TO_IDENTITY_TOKEN_CACHE =
       CacheBuilder.newBuilder()
+          .maximumSize(IDENTITY_TOKEN_CACHE_MAX_SIZE)
           .expireAfterWrite(IDENTITY_TOKEN_TTL_IN_MINUTES, TimeUnit.MINUTES)
           .build(CacheLoader.from(IdentityTokenSupplier::fetchIdentityToken));
 
@@ -98,8 +115,45 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       int bufferEntriesPerStream,
       int numRetries,
       Optional<ReadRowsChannelSelector> channelSelector) {
+    this(
+        client,
+        requests,
+        bufferEntriesPerStream,
+        numRetries,
+        channelSelector,
+        Optional.empty(),
+        StreamCombiningIterator::getCachedIdentityToken);
+  }
+
+  StreamCombiningIterator(
+      BigQueryReadClient client,
+      Collection<ReadRowsRequest.Builder> requests,
+      int bufferEntriesPerStream,
+      int numRetries,
+      Optional<ReadRowsChannelSelector> channelSelector,
+      Optional<String> endpoint) {
+    this(
+        client,
+        requests,
+        bufferEntriesPerStream,
+        numRetries,
+        channelSelector,
+        endpoint,
+        StreamCombiningIterator::getCachedIdentityToken);
+  }
+
+  StreamCombiningIterator(
+      BigQueryReadClient client,
+      Collection<ReadRowsRequest.Builder> requests,
+      int bufferEntriesPerStream,
+      int numRetries,
+      Optional<ReadRowsChannelSelector> channelSelector,
+      Optional<String> endpoint,
+      Function<String, Optional<String>> identityTokenSupplier) {
     this.client = client;
     this.channelSelector = channelSelector;
+    this.endpoint = endpoint;
+    this.identityTokenSupplier = identityTokenSupplier;
     observersLeft = new AtomicInteger(requests.size());
     this.bufferEntriesPerStream = bufferEntriesPerStream;
     Preconditions.checkArgument(
@@ -245,13 +299,37 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     }
   }
 
-  private String parseReadSessionId(String stream) {
-    int streamsIndex = stream.indexOf("/streams");
-    if (streamsIndex != -1) {
-      return stream.substring(0, streamsIndex);
-    } else {
-      log.warn("Stream name {} in invalid format", stream);
-      return stream;
+  static Optional<String> parseReadSessionId(String stream) {
+    if (stream == null) {
+      return Optional.empty();
+    }
+    Matcher matcher = READ_STREAM_NAME_PATTERN.matcher(stream);
+    if (matcher.matches()) {
+      return Optional.of(matcher.group(1));
+    }
+    log.warn("Stream name is not in canonical Read API format; omitting identity token");
+    return Optional.empty();
+  }
+
+  static boolean isTrustedIdentityTokenEndpoint(Optional<String> endpoint) {
+    if (!endpoint.isPresent()) {
+      return true;
+    }
+    String normalized = endpoint.get().toLowerCase(Locale.ROOT);
+    Matcher matcher = TRUSTED_IDENTITY_TOKEN_ENDPOINT_PATTERN.matcher(normalized);
+    if (!matcher.matches()) {
+      return false;
+    }
+    int port = Integer.parseInt(matcher.group(1));
+    return port >= 1 && port <= 65535;
+  }
+
+  private static Optional<String> getCachedIdentityToken(String readSessionId) {
+    try {
+      return READ_SESSION_TO_IDENTITY_TOKEN_CACHE.get(readSessionId);
+    } catch (ExecutionException e) {
+      log.error("Unable to obtain identity token", e);
+      return Optional.empty();
     }
   }
 
@@ -261,10 +339,10 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       observer.releaseChannel();
       if (!cancelled) {
         GrpcCallContext callContext = GrpcCallContext.createDefault();
-        try {
+        if (isTrustedIdentityTokenEndpoint(endpoint)) {
           callContext =
-              READ_SESSION_TO_IDENTITY_TOKEN_CACHE
-                  .get(parseReadSessionId(request.getReadStream()))
+              parseReadSessionId(request.getReadStream())
+                  .flatMap(identityTokenSupplier)
                   .map(
                       token ->
                           GrpcCallContext.createDefault()
@@ -272,9 +350,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
                                   Collections.singletonMap(
                                       "x-bigquerystorage-api-token",
                                       Collections.singletonList(token))))
-                  .orElse(GrpcCallContext.createDefault());
-        } catch (ExecutionException e) {
-          log.error("Unable to obtain identity token", e);
+                  .orElse(callContext);
         }
         try {
           if (channelSelector.isPresent()) {
