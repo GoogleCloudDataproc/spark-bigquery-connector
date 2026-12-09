@@ -119,25 +119,26 @@ public class SparkBigQueryUtil {
           "Either temporary or persistent GCS bucket must be set");
 
       // Throw exception if persistentGcsPath already exists in persistentGcsBucket
-      if (config.getPersistentGcsBucket().isPresent()
-          && config.getPersistentGcsPath().isPresent()) {
-        gcsPath =
-            new Path(
+      if (config.getPersistentGcsBucket().isPresent()) {
+        if (config.getPersistentGcsPath().isPresent()) {
+          gcsPath =
+              new Path(
+                  String.format(
+                      "%s/%s",
+                      getBucketAndScheme(config.getPersistentGcsBucket().get()),
+                      config.getPersistentGcsPath().get()));
+          FileSystem fs = gcsPath.getFileSystem(conf);
+          if (fs.exists(gcsPath)) {
+            throw new IllegalArgumentException(
                 String.format(
-                    "%s/%s",
-                    getBucketAndScheme(config.getPersistentGcsBucket().get()),
-                    config.getPersistentGcsPath().get()));
-        FileSystem fs = gcsPath.getFileSystem(conf);
-        if (fs.exists(gcsPath)) {
-          throw new IllegalArgumentException(
-              String.format(
-                  "Path %s already exists in %s bucket",
-                  config.getPersistentGcsPath().get(), config.getPersistentGcsBucket().get()));
+                    "Path %s already exists in %s bucket",
+                    config.getPersistentGcsPath().get(), config.getPersistentGcsBucket().get()));
+          }
+        } else {
+          gcsPath = getUniqueGcsPath(config.getPersistentGcsBucket().get(), applicationId, conf);
         }
-      } else if (config.getTemporaryGcsBucket().isPresent()) {
-        gcsPath = getUniqueGcsPath(config.getTemporaryGcsBucket().get(), applicationId, conf);
       } else {
-        gcsPath = getUniqueGcsPath(config.getPersistentGcsBucket().get(), applicationId, conf);
+        gcsPath = getUniqueGcsPath(config.getTemporaryGcsBucket().get(), applicationId, conf);
       }
     } catch (IOException e) {
       throw new UncheckedIOException(e);
@@ -188,25 +189,26 @@ public class SparkBigQueryUtil {
       throw new IllegalArgumentException(
           "BigQuery can load data only from GCS. Please provide a GCS bucket name");
     }
-    Path bucketPath = new Path(trimmed);
-    String scheme = bucketPath.toUri().getScheme();
-    if (scheme != null) {
-      if (!GCS_SCHEME.equals(scheme) || !trimmed.startsWith(GCS_SCHEME_PREFIX)) {
-        throw new IllegalArgumentException(
-            "BigQuery can load data only from GCS. Please provide a GCS bucket name");
-      }
-      String authority = bucketPath.toUri().getAuthority();
-      Preconditions.checkArgument(
-          authority != null
-              && !authority.isEmpty()
-              && !authority.contains(":")
-              && !authority.contains("@"),
-          "Invalid GCS bucket URI: %s",
-          gcsBucket);
-      return trimmed;
+    Path inputPath = new Path(trimmed);
+    String inputScheme = inputPath.toUri().getScheme();
+    if (inputScheme != null
+        && (!GCS_SCHEME.equals(inputScheme) || !trimmed.startsWith(GCS_SCHEME_PREFIX))) {
+      throw new IllegalArgumentException(
+          "BigQuery can load data only from GCS. Please provide a GCS bucket name");
     }
-    Preconditions.checkArgument(!trimmed.startsWith("/"), "Invalid GCS bucket name: %s", gcsBucket);
-    return GCS_SCHEME_PREFIX + trimmed;
+    String normalized = inputScheme != null ? trimmed : GCS_SCHEME_PREFIX + trimmed;
+    Path normalizedPath = new Path(normalized);
+    String scheme = normalizedPath.toUri().getScheme();
+    String authority = normalizedPath.toUri().getAuthority();
+    Preconditions.checkArgument(
+        GCS_SCHEME.equals(scheme)
+            && authority != null
+            && !authority.isEmpty()
+            && !authority.contains(":")
+            && !authority.contains("@"),
+        "Invalid GCS bucket URI: %s",
+        gcsBucket);
+    return normalized;
   }
 
   public static String getJobId(SQLConf sqlConf) {

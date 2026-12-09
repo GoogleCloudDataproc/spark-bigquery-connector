@@ -1482,6 +1482,24 @@ public class SparkBigQueryConfigTest {
   }
 
   @Test
+  public void testSystemBucketWithGsPrefixStripped() {
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.system.bucket", "gs://system-bucket");
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(defaultOptions),
+            emptyMap, // allConf
+            conf,
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+    assertThat(config.getTemporaryGcsBucket()).hasValue("system-bucket");
+  }
+
+  @Test
   public void testLoadFromQueryConfig() {
     SparkBigQueryConfig config =
         SparkBigQueryConfig.from(

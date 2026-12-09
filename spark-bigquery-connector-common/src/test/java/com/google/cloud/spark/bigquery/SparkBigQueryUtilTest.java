@@ -26,6 +26,9 @@ import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.spark.bigquery.write.IntermediateDataCleaner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.net.URI;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -33,7 +36,13 @@ import java.time.LocalDate;
 import java.util.Optional;
 import java.util.TimeZone;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.permission.FsPermission;
+import org.apache.hadoop.util.Progressable;
 import org.apache.spark.SparkConf;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
@@ -205,6 +214,7 @@ public class SparkBigQueryUtilTest {
             "gs:///path",
             "gs://file://evil",
             "gs://user@my-bucket",
+            "user@my-bucket",
             "/local/path",
             "",
             "   ");
@@ -255,6 +265,177 @@ public class SparkBigQueryUtilTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> SparkBigQueryUtil.createGcsPath(persistentHdfsConfig, conf, "app-1"));
+
+    SparkBigQueryConfig strippedUserInfoConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "temporaryGcsBucket", "gs://user@my-bucket"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> SparkBigQueryUtil.createGcsPath(strippedUserInfoConfig, conf, "app-1"));
+  }
+
+  @Test
+  public void testCreateGcsPath_precedenceMatchesIntermediateDataCleaner() {
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.impl", StubNonExistentGsFileSystem.class.getName());
+    conf.setBoolean("fs.gs.impl.disable.cache", true);
+
+    // Explicit temporaryGcsBucket + persistentGcsBucket (without persistentGcsPath)
+    SparkBigQueryConfig explicitTempAndPersistentBucketOnly =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "temporaryGcsBucket",
+                "temp-bucket",
+                "persistentGcsBucket",
+                "persistent-bucket"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    Path persistentUniquePath =
+        SparkBigQueryUtil.createGcsPath(explicitTempAndPersistentBucketOnly, conf, "app-1");
+    assertThat(persistentUniquePath.toString())
+        .startsWith("gs://persistent-bucket/.spark-bigquery-app-1-");
+    assertThat(
+            SparkBigQueryUtil.createIntermediateDataCleaner(
+                explicitTempAndPersistentBucketOnly, persistentUniquePath, conf))
+        .isEmpty();
+
+    // Explicit temporaryGcsBucket + persistentGcsBucket + persistentGcsPath
+    SparkBigQueryConfig explicitTempAndPersistentPath =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "temporaryGcsBucket",
+                "temp-bucket",
+                "persistentGcsBucket",
+                "persistent-bucket",
+                "persistentGcsPath",
+                "my/path"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    Path persistentExplicitPath =
+        SparkBigQueryUtil.createGcsPath(explicitTempAndPersistentPath, conf, "app-1");
+    assertThat(persistentExplicitPath.toString()).isEqualTo("gs://persistent-bucket/my/path");
+    assertThat(
+            SparkBigQueryUtil.createIntermediateDataCleaner(
+                explicitTempAndPersistentPath, persistentExplicitPath, conf))
+        .isEmpty();
+
+    // Temporary bucket only
+    SparkBigQueryConfig tempOnlyConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "temporaryGcsBucket", "temp-bucket"),
+            ImmutableMap.of(),
+            conf,
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            Optional.empty(),
+            true);
+    Path tempPath = SparkBigQueryUtil.createGcsPath(tempOnlyConfig, conf, "app-1");
+    assertThat(tempPath.toString()).startsWith("gs://temp-bucket/.spark-bigquery-app-1-");
+    assertThat(SparkBigQueryUtil.createIntermediateDataCleaner(tempOnlyConfig, tempPath, conf))
+        .isPresent();
+  }
+
+  public static class StubNonExistentGsFileSystem extends FileSystem {
+    private URI uri;
+
+    @Override
+    public void initialize(URI name, Configuration conf) throws IOException {
+      super.initialize(name, conf);
+      this.uri = name;
+    }
+
+    @Override
+    public URI getUri() {
+      return uri;
+    }
+
+    @Override
+    public boolean exists(Path f) {
+      return false;
+    }
+
+    @Override
+    public FSDataInputStream open(Path f, int bufferSize) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FSDataOutputStream create(
+        Path f,
+        FsPermission permission,
+        boolean overwrite,
+        int bufferSize,
+        short replication,
+        long blockSize,
+        Progressable progress) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FSDataOutputStream append(Path f, int bufferSize, Progressable progress) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean rename(Path src, Path dst) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean delete(Path f, boolean recursive) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileStatus[] listStatus(Path f) throws FileNotFoundException {
+      throw new FileNotFoundException(f.toString());
+    }
+
+    @Override
+    public void setWorkingDirectory(Path newDir) {
+      // No-op stub for unit tests
+    }
+
+    @Override
+    public Path getWorkingDirectory() {
+      return new Path("/");
+    }
+
+    @Override
+    public boolean mkdirs(Path f, FsPermission permission) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileStatus getFileStatus(Path f) throws FileNotFoundException {
+      throw new FileNotFoundException(f.toString());
+    }
   }
 
   @Test
