@@ -100,9 +100,7 @@ public class BigQueryCredentialsSupplier {
       Optional<Set<String>> allowedAccessTokenProviders) {
     GoogleCredentials credentials;
     Optional<Set<String>> effectiveAllowlist =
-        allowedAccessTokenProviders == null
-            ? Optional.empty()
-            : allowedAccessTokenProviders.map(ImmutableSet::copyOf);
+        allowedAccessTokenProviders.map(ImmutableSet::copyOf);
     Optional<String> effectiveAccessTokenProviderFQCN =
         accessTokenProviderFQCN.isPresent()
             ? accessTokenProviderFQCN

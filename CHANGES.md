@@ -2,7 +2,7 @@
 
 ## Next
 
-* Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
+* PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
   initialization and constructor execution (`CWE-470`) by deferring class initialization
   (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before
   instantiation, preferring the connector class loader over the thread context class loader, and

@@ -1788,6 +1788,28 @@ public class SparkBigQueryConfigTest {
             Optional.empty());
     assertThat(validConfig.getCredentialsFile()).hasValue("/etc/admin/key.json");
 
+    // Inherited with different key casing but identical value -> allowed (no false positive)
+    ImmutableMap<String, String> lowerCaseSessionConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictcredentialoptionstostaticconf",
+            "true",
+            "spark.datasource.bigquery.credentialsfile",
+            "/etc/admin/key.json");
+    SparkBigQueryConfig caseNormalizedConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            lowerCaseSessionConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(caseNormalizedConfig.getCredentialsFile()).hasValue("/etc/admin/key.json");
+
     // RESET (absent from sessionConf) still preserves static value
     SparkBigQueryConfig afterResetConfig =
         SparkBigQueryConfig.from(

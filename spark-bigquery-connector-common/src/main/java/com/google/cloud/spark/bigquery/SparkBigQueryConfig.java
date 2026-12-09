@@ -1003,66 +1003,64 @@ public class SparkBigQueryConfig
     }
     ImmutableSet<String> protectedLowerKeys = protectedLowerKeysBuilder.build();
 
+    Map<String, String> lowerStaticConf = new HashMap<>();
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      if (entry.getKey() != null) {
+        lowerStaticConf.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+      }
+    }
+
     for (Map.Entry<String, String> entry : sessionConf.entrySet()) {
       String key = entry.getKey();
       if (key == null) {
         continue;
       }
-      if (protectedLowerKeys.contains(key.toLowerCase(Locale.ROOT))) {
-        if (!staticConf.containsKey(key)
-            || !Objects.equals(staticConf.get(key), entry.getValue())) {
-          throw new IllegalArgumentException(
-              format(
-                  "Configuration '%s' cannot be set or modified at runtime via SparkSession conf"
-                      + " or SQL SET. Configure it in static Spark configuration"
-                      + " (spark-defaults.conf or spark-submit --conf).",
-                  key));
-        }
+      String lowerKey = key.toLowerCase(Locale.ROOT);
+      if (protectedLowerKeys.contains(lowerKey)
+          && (!lowerStaticConf.containsKey(lowerKey)
+              || !Objects.equals(lowerStaticConf.get(lowerKey), entry.getValue()))) {
+        throw new IllegalArgumentException(
+            format(
+                "Configuration '%s' cannot be set or modified at runtime via SparkSession conf"
+                    + " or SQL SET. Configure it in static Spark configuration"
+                    + " (spark-defaults.conf or spark-submit --conf).",
+                key));
       }
     }
   }
 
   private static com.google.common.base.Optional<String> getStaticAdminOption(
       ImmutableMap<String, String> staticConf, String canonicalKey) {
-    String lowerUnprefixed = canonicalKey.toLowerCase(Locale.ROOT);
-    String lowerPrefixed = (CONF_PREFIX + canonicalKey).toLowerCase(Locale.ROOT);
-    String unprefixedValue = null;
-    boolean hasUnprefixed = false;
-    String prefixedValue = null;
-    boolean hasPrefixed = false;
+    com.google.common.base.Optional<String> prefixed =
+        findSingleCaseInsensitiveValue(
+            staticConf,
+            (CONF_PREFIX + canonicalKey).toLowerCase(Locale.ROOT),
+            CONF_PREFIX + canonicalKey);
+    if (prefixed.isPresent()) {
+      return prefixed;
+    }
+    return findSingleCaseInsensitiveValue(
+        staticConf, canonicalKey.toLowerCase(Locale.ROOT), canonicalKey);
+  }
 
+  private static com.google.common.base.Optional<String> findSingleCaseInsensitiveValue(
+      ImmutableMap<String, String> staticConf, String lowerTargetKey, String displayKey) {
+    String matchedValue = null;
+    boolean found = false;
     for (Map.Entry<String, String> entry : staticConf.entrySet()) {
-      String key = entry.getKey();
-      if (key == null) {
-        continue;
-      }
-      String lowerKey = key.toLowerCase(Locale.ROOT);
-      if (lowerKey.equals(lowerPrefixed)) {
-        if (hasPrefixed && !Objects.equals(prefixedValue, entry.getValue())) {
+      if (entry.getKey() != null
+          && entry.getKey().toLowerCase(Locale.ROOT).equals(lowerTargetKey)) {
+        if (found && !Objects.equals(matchedValue, entry.getValue())) {
           throw new IllegalArgumentException(
-              format(
-                  "Conflicting static Spark configuration entries for '%s%s'",
-                  CONF_PREFIX, canonicalKey));
+              format("Conflicting static Spark configuration entries for '%s'", displayKey));
         }
-        prefixedValue = entry.getValue();
-        hasPrefixed = true;
-      } else if (lowerKey.equals(lowerUnprefixed)) {
-        if (hasUnprefixed && !Objects.equals(unprefixedValue, entry.getValue())) {
-          throw new IllegalArgumentException(
-              format("Conflicting static Spark configuration entries for '%s'", canonicalKey));
-        }
-        unprefixedValue = entry.getValue();
-        hasUnprefixed = true;
+        matchedValue = entry.getValue();
+        found = true;
       }
     }
-
-    if (hasPrefixed) {
-      return com.google.common.base.Optional.fromNullable(prefixedValue);
-    }
-    if (hasUnprefixed) {
-      return com.google.common.base.Optional.fromNullable(unprefixedValue);
-    }
-    return com.google.common.base.Optional.absent();
+    return found
+        ? com.google.common.base.Optional.fromNullable(matchedValue)
+        : com.google.common.base.Optional.absent();
   }
 
   private static com.google.common.base.Optional<ImmutableSet<String>>

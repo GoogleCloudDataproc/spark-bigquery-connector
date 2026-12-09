@@ -771,11 +771,36 @@ public class BigQueryUtil {
     return (value == null || value.length() == 0) ? Optional.empty() : Optional.of(value);
   }
 
-  private static final Pattern VALID_CLASS_NAME_PATTERN =
-      Pattern.compile("^[a-zA-Z_$][a-zA-Z0-9_$]*(\\.[a-zA-Z_$][a-zA-Z0-9_$]*)*$");
-
   public static boolean isValidClassName(@Nullable String className) {
-    return className != null && VALID_CLASS_NAME_PATTERN.matcher(className).matches();
+    if (className == null || className.isEmpty()) {
+      return false;
+    }
+    boolean segmentStart = true;
+    for (int i = 0; i < className.length(); i++) {
+      char c = className.charAt(i);
+      if (c == '.') {
+        if (segmentStart) {
+          return false;
+        }
+        segmentStart = true;
+      } else if (segmentStart) {
+        if (!isAsciiIdentifierStart(c)) {
+          return false;
+        }
+        segmentStart = false;
+      } else if (!isAsciiIdentifierPart(c)) {
+        return false;
+      }
+    }
+    return !segmentStart;
+  }
+
+  private static boolean isAsciiIdentifierStart(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+  }
+
+  private static boolean isAsciiIdentifierPart(char c) {
+    return isAsciiIdentifierStart(c) || (c >= '0' && c <= '9');
   }
 
   /**
