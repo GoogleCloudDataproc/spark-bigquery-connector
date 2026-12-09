@@ -2,7 +2,8 @@
 
 ## Next
 
-* View reads now materialize the same way as query reads: into an anonymous temporary table when
+* PR #1596: View reads now materialize the same way as query reads: into an anonymous temporary
+  table when
   `materializationDataset` is not set, and into `materializationDataset` (in `materializationProject`
   or the parent project) when it is set. This lets the connector read views in datasets where it
   cannot create tables, such as public datasets. Reading a view whose results exceed 10 GB now
