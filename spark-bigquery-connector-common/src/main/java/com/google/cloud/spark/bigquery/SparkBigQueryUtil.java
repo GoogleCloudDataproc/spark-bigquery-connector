@@ -61,6 +61,8 @@ import org.apache.spark.sql.types.StructField;
 public class SparkBigQueryUtil {
 
   private static final String SPARK_YARN_TAGS = "spark.yarn.tags";
+  private static final String GCS_SCHEME = "gs";
+  private static final String GCS_SCHEME_PREFIX = "gs://";
 
   private static final long MICROS_PER_SECOND = TimeUnit.SECONDS.toMicros(1);
   private static final long MIN_SECONDS = Math.floorDiv(Long.MIN_VALUE, MICROS_PER_SECOND);
@@ -126,7 +128,7 @@ public class SparkBigQueryUtil {
                     getBucketAndScheme(config.getPersistentGcsBucket().get()),
                     config.getPersistentGcsPath().get()));
         Preconditions.checkArgument(
-            "gs".equals(gcsPath.toUri().getScheme()),
+            GCS_SCHEME.equals(gcsPath.toUri().getScheme()),
             "BigQuery can load data only from GCS. Invalid path: %s",
             gcsPath);
         FileSystem fs = gcsPath.getFileSystem(conf);
@@ -159,7 +161,7 @@ public class SparkBigQueryUtil {
                   "%s/.spark-bigquery-%s-%s",
                   gcsBucketAndScheme, applicationId, UUID.randomUUID()));
       Preconditions.checkArgument(
-          "gs".equals(gcsPath.toUri().getScheme()),
+          GCS_SCHEME.equals(gcsPath.toUri().getScheme()),
           "BigQuery can load data only from GCS. Invalid path: %s",
           gcsPath);
       FileSystem fs = gcsPath.getFileSystem(conf);
@@ -171,8 +173,9 @@ public class SparkBigQueryUtil {
 
   /**
    * Creates an {@link IntermediateDataCleaner} only when {@link #createGcsPath} targets a temporary
-   * GCS bucket, skipping cleanup when {@code persistentGcsBucket} and {@code persistentGcsPath} are
-   * configured.
+   * GCS bucket. Cleanup is skipped whenever data is written to {@code persistentGcsBucket} (either
+   * at an explicit {@code persistentGcsPath} or at a generated unique path in {@code
+   * persistentGcsBucket}), as persistent bucket data must not be deleted after loading to BigQuery.
    */
   public static Optional<IntermediateDataCleaner> createIntermediateDataCleaner(
       SparkBigQueryConfig config, Path gcsPath, Configuration conf) {
@@ -189,14 +192,14 @@ public class SparkBigQueryUtil {
         gcsBucket != null && !gcsBucket.trim().isEmpty(),
         "GCS bucket name must not be null or empty");
     String trimmed = gcsBucket.trim();
-    if (trimmed.contains("://") && !trimmed.startsWith("gs://")) {
+    if (trimmed.contains("://") && !trimmed.startsWith(GCS_SCHEME_PREFIX)) {
       throw new IllegalArgumentException(
           "BigQuery can load data only from GCS. Please provide a GCS bucket name");
     }
     Path bucketPath = new Path(trimmed);
     String scheme = bucketPath.toUri().getScheme();
     if (scheme != null) {
-      if (!"gs".equals(scheme) || !trimmed.startsWith("gs://")) {
+      if (!GCS_SCHEME.equals(scheme) || !trimmed.startsWith(GCS_SCHEME_PREFIX)) {
         throw new IllegalArgumentException(
             "BigQuery can load data only from GCS. Please provide a GCS bucket name");
       }
@@ -211,7 +214,7 @@ public class SparkBigQueryUtil {
       return trimmed;
     }
     Preconditions.checkArgument(!trimmed.startsWith("/"), "Invalid GCS bucket name: %s", gcsBucket);
-    return "gs://" + trimmed;
+    return GCS_SCHEME_PREFIX + trimmed;
   }
 
   public static String getJobId(SQLConf sqlConf) {

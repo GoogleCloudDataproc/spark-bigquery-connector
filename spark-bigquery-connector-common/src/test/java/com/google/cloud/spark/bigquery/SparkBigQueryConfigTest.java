@@ -1464,13 +1464,13 @@ public class SparkBigQueryConfigTest {
 
   @Test
   public void testSystemBucketNotUsedWhenPersistentGcsBucketIsSet() {
-    Configuration hadoopConfiguration = new Configuration();
-    hadoopConfiguration.set("fs.gs.system.bucket", "system-bucket");
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.system.bucket", "system-bucket");
     SparkBigQueryConfig config =
         SparkBigQueryConfig.from(
             asDataSourceOptionsMap(withParameter("persistentGcsBucket", "persistent-bucket")),
             emptyMap, // allConf
-            hadoopConfiguration,
+            conf,
             emptyMap, // customDefaults
             1,
             new SQLConf(),
