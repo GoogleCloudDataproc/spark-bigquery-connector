@@ -78,12 +78,11 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private static final Pattern READ_STREAM_NAME_PATTERN =
       Pattern.compile(
           "^(projects/[^/\\s]+/locations/[^/\\s]+/sessions/[^/\\s]+)/streams/[^/\\s]+$");
-  // Matches host:port under googleapis.com (including regional and Private Service Connect
-  // endpoints such as *.p.googleapis.com) so VM identity tokens are never sent to third-party
-  // endpoints.
-  private static final Pattern TRUSTED_IDENTITY_TOKEN_ENDPOINT_PATTERN =
-      Pattern.compile(
-          "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+googleapis\\.com:([0-9]{1,5})$");
+  // Allowed host suffix for VM identity tokens (covers default, regional, and Private Service
+  // Connect *.p.googleapis.com endpoints while excluding third-party hosts).
+  private static final String TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX = ".googleapis.com";
+  private static final int MAX_DNS_HOST_LENGTH = 253;
+  private static final int MAX_DNS_LABEL_LENGTH = 63;
   private static final LoadingCache<String, Optional<String>> READ_SESSION_TO_IDENTITY_TOKEN_CACHE =
       CacheBuilder.newBuilder()
           .maximumSize(IDENTITY_TOKEN_CACHE_MAX_SIZE)
@@ -316,12 +315,64 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       return true;
     }
     String normalized = endpoint.get().toLowerCase(Locale.ROOT);
-    Matcher matcher = TRUSTED_IDENTITY_TOKEN_ENDPOINT_PATTERN.matcher(normalized);
-    if (!matcher.matches()) {
+    int colonIndex = normalized.lastIndexOf(':');
+    if (colonIndex <= 0 || colonIndex == normalized.length() - 1) {
       return false;
     }
-    int port = Integer.parseInt(matcher.group(1));
+    String host = normalized.substring(0, colonIndex);
+    String portPart = normalized.substring(colonIndex + 1);
+    if (!isValidPort(portPart)
+        || host.length() > MAX_DNS_HOST_LENGTH
+        || !host.endsWith(TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX)) {
+      return false;
+    }
+    String prefix = host.substring(0, host.length() - TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX.length());
+    return !prefix.isEmpty() && isValidDnsLabels(prefix);
+  }
+
+  private static boolean isValidPort(String portPart) {
+    if (portPart.isEmpty() || portPart.length() > 5) {
+      return false;
+    }
+    for (int i = 0; i < portPart.length(); i++) {
+      char c = portPart.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    int port = Integer.parseInt(portPart);
     return port >= 1 && port <= 65535;
+  }
+
+  private static boolean isValidDnsLabels(String labels) {
+    int labelLen = 0;
+    char lastChar = '\0';
+    for (int i = 0; i < labels.length(); i++) {
+      char c = labels.charAt(i);
+      if (c == '.') {
+        if (labelLen == 0 || lastChar == '-') {
+          return false;
+        }
+        labelLen = 0;
+      } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+        labelLen++;
+        if (labelLen > MAX_DNS_LABEL_LENGTH) {
+          return false;
+        }
+      } else if (c == '-') {
+        if (labelLen == 0) {
+          return false;
+        }
+        labelLen++;
+        if (labelLen > MAX_DNS_LABEL_LENGTH) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+      lastChar = c;
+    }
+    return labelLen > 0 && lastChar != '-';
   }
 
   private static Optional<String> getCachedIdentityToken(String readSessionId) {

@@ -69,8 +69,8 @@ public class StreamCombiningIteratorTest {
     ServerInterceptor captureTokenHeader =
         new ServerInterceptor() {
           @Override
-          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
-              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+          public <Q, R> ServerCall.Listener<Q> interceptCall(
+              ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
             String token = headers.get(IDENTITY_TOKEN_HEADER);
             if (token != null) {
               receivedIdentityTokens.add(token);
@@ -222,6 +222,10 @@ public class StreamCombiningIteratorTest {
             "https://bigquerystorage.googleapis.com:443",
             "bigquerystorage.googleapis.com:0",
             "bigquerystorage.googleapis.com:70000",
+            "bigquerystorage.googleapis.com:+443",
+            ".googleapis.com:443",
+            "-bad.googleapis.com:443",
+            "a..googleapis.com:443",
             " us-bigquerystorage.googleapis.com:443",
             "us-bigquerystorage.googleapis.com:443 ",
             "localhost:9999",
