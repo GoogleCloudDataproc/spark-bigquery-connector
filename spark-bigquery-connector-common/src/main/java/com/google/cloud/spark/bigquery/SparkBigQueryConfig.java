@@ -496,13 +496,13 @@ public class SparkBigQueryConfig
         stripPrefix(getAnyOption(globalOptions, options, "persistentGcsBucket"));
     config.persistentGcsPath = getOption(options, "persistentGcsPath");
     config.temporaryGcsBucket =
-        stripPrefix(getAnyOption(globalOptions, options, "temporaryGcsBucket"))
-            .or(
-                config.persistentGcsBucket.isPresent()
-                    ? empty()
-                    : stripPrefix(
-                        com.google.common.base.Optional.fromNullable(
-                            hadoopConfiguration.get(DATAPROC_SYSTEM_BUCKET_CONFIGURATION))));
+        stripPrefix(getAnyOption(globalOptions, options, "temporaryGcsBucket"));
+    if (!config.temporaryGcsBucket.isPresent() && !config.persistentGcsBucket.isPresent()) {
+      config.temporaryGcsBucket =
+          stripPrefix(
+              com.google.common.base.Optional.fromNullable(
+                  hadoopConfiguration.get(DATAPROC_SYSTEM_BUCKET_CONFIGURATION)));
+    }
     WriteMethod writeMethodDefault =
         Optional.ofNullable(customDefaults.get(WRITE_METHOD_PARAM))
             .map(WriteMethod::from)

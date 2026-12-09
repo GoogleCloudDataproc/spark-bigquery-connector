@@ -127,10 +127,6 @@ public class SparkBigQueryUtil {
                     "%s/%s",
                     getBucketAndScheme(config.getPersistentGcsBucket().get()),
                     config.getPersistentGcsPath().get()));
-        Preconditions.checkArgument(
-            GCS_SCHEME.equals(gcsPath.toUri().getScheme()),
-            "BigQuery can load data only from GCS. Invalid path: %s",
-            gcsPath);
         FileSystem fs = gcsPath.getFileSystem(conf);
         if (fs.exists(gcsPath)) {
           throw new IllegalArgumentException(
@@ -160,10 +156,6 @@ public class SparkBigQueryUtil {
               String.format(
                   "%s/.spark-bigquery-%s-%s",
                   gcsBucketAndScheme, applicationId, UUID.randomUUID()));
-      Preconditions.checkArgument(
-          GCS_SCHEME.equals(gcsPath.toUri().getScheme()),
-          "BigQuery can load data only from GCS. Invalid path: %s",
-          gcsPath);
       FileSystem fs = gcsPath.getFileSystem(conf);
       needNewPath = fs.exists(gcsPath);
     }
