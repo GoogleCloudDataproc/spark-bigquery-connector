@@ -123,6 +123,32 @@ public class BigQueryClient {
     this.bigQueryJobTimeoutInMinutes = bigQueryJobTimeoutInMinutes;
   }
 
+  /**
+   * Creates a client that uses materializationDataset, when set, for the temporary tables of query
+   * and view reads. Kept for source and binary compatibility with callers from before the
+   * alwaysUseAnonymousMaterializationDataset option.
+   */
+  public BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Cache<String, TableInfo> destinationTableCache,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        /* alwaysUseAnonymousMaterializationDataset= */ false,
+        destinationTableCache,
+        labels,
+        queryJobPriority,
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes);
+  }
+
   static Bigquery createRestClient(BigQuery bigQuery) {
     // Initialize client that will be used to send requests. This client only needs to be created
     // once, and can be reused for multiple requests
@@ -850,6 +876,7 @@ public class BigQueryClient {
    * anonymous table otherwise.
    *
    * @param querySql the query to be run
+   * @param expirationTimeInMinutes the expiration time of the temporary table
    * @return a reference to the table
    */
   public TableInfo materializeViewToTable(String querySql, int expirationTimeInMinutes) {
@@ -859,6 +886,22 @@ public class BigQueryClient {
         expirationTimeInMinutes,
         QueryParameterHelper.none(),
         Optional.empty());
+  }
+
+  /**
+   * Runs the provided view query on BigQuery and saves the result in a temporary table.
+   *
+   * @param querySql the query to be run
+   * @param viewId the view the query came from, which no longer affects where the temporary table
+   *     is created
+   * @param expirationTimeInMinutes the expiration time of the temporary table
+   * @return a reference to the table
+   * @deprecated Use {@link #materializeViewToTable(String, int)}, which this method calls.
+   */
+  @Deprecated
+  public TableInfo materializeViewToTable(
+      String querySql, TableId viewId, int expirationTimeInMinutes) {
+    return materializeViewToTable(querySql, expirationTimeInMinutes);
   }
 
   public Schema getQueryResultSchema(

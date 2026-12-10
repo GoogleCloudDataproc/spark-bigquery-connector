@@ -29,7 +29,6 @@ import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.JobInfo;
 import com.google.cloud.bigquery.QueryJobConfiguration;
-||||||| /usr/local/google/home/jphalip/.gemini/jetski/brain/c812a20b-83a3-4591-99ca-91dcee929b44/scratch/test.base
 import com.google.cloud.bigquery.QueryJobConfiguration.Priority;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardTableDefinition;
@@ -38,12 +37,12 @@ import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.ViewDefinition;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.common.cache.CacheBuilder;
-||||||| /usr/local/google/home/jphalip/.gemini/jetski/brain/c812a20b-83a3-4591-99ca-91dcee929b44/scratch/test.base
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -230,15 +229,22 @@ public class BigQueryClientTest {
       Optional<String> materializationDataset,
       boolean alwaysUseAnonymousMaterializationDataset,
       Consumer<BigQueryClient> materialization) {
+    return materializationDestinationTable(
+        bigQuery ->
+            createClient(
+                bigQuery,
+                materializationProject,
+                materializationDataset,
+                alwaysUseAnonymousMaterializationDataset),
+        materialization);
+  }
+
+  private static TableId materializationDestinationTable(
+      Function<BigQuery, BigQueryClient> clientFactory, Consumer<BigQueryClient> materialization) {
     BigQuery bigQuery = mock(BigQuery.class);
     // Fail the job submission, since these tests only check the submitted job configuration.
     when(bigQuery.create(any(JobInfo.class))).thenThrow(new IllegalStateException("submitted"));
-    BigQueryClient client =
-        createClient(
-            bigQuery,
-            materializationProject,
-            materializationDataset,
-            alwaysUseAnonymousMaterializationDataset);
+    BigQueryClient client = clientFactory.apply(bigQuery);
 
     assertThrows(BigQueryConnectorException.class, () -> materialization.accept(client));
 
@@ -334,6 +340,51 @@ public class BigQueryClientTest {
             materializationDestinationTable(
                 Optional.of("mp"), Optional.of("md"), true, BigQueryClientTest::materializeView))
         .isNull();
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void testDeprecatedViewMaterializationIgnoresViewId() {
+    TableId tableId =
+        materializationDestinationTable(
+            Optional.empty(),
+            Optional.of("md"),
+            false,
+            client ->
+                client.materializeViewToTable(
+                    QUERY, TableId.of("view-project", "view_dataset", "v"), 60));
+
+    assertThat(tableId.getProject()).isNull();
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
+  }
+
+  @Test
+  public void testConstructorWithoutAlwaysUseAnonymousOptionUsesMaterializationDataset() {
+    TableId tableId =
+        materializationDestinationTable(
+            bigQuery -> {
+              when(bigQuery.getOptions())
+                  .thenReturn(
+                      BigQueryOptions.newBuilder()
+                          .setProjectId("test-project")
+                          .setCredentials(NoCredentials.getInstance())
+                          .build());
+              return new BigQueryClient(
+                  bigQuery,
+                  Optional.of("mp"),
+                  Optional.of("md"),
+                  CacheBuilder.newBuilder().build(),
+                  ImmutableMap.of(),
+                  Priority.INTERACTIVE,
+                  Optional.empty(),
+                  60);
+            },
+            BigQueryClientTest::materializeQuery);
+
+    assertThat(tableId.getProject()).isEqualTo("mp");
+    assertThat(tableId.getDataset()).isEqualTo("md");
+    assertThat(tableId.getTable()).startsWith("_bqc_");
   }
 
   @Test
