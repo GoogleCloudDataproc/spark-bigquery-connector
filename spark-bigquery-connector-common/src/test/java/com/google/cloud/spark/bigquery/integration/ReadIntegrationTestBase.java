@@ -25,6 +25,8 @@ import com.google.api.gax.rpc.DeadlineExceededException;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.FormatOptions;
+import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Table;
 import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.connector.common.integration.DefaultCredentialsDelegateAccessTokenProvider;
@@ -48,6 +50,7 @@ import java.util.TimeZone;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+import org.apache.spark.sql.DataFrameReader;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
@@ -443,6 +446,10 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     return result;
   }
 
+  // A view in a read-only public dataset, where the connector cannot create tables.
+  private static final String PUBLIC_VIEW = "bigquery-public-data:bigqueryml_ncaa.cume_games_view";
+  private static final long PUBLIC_VIEW_ROW_COUNT = 48004L;
+
   @SuppressWarnings("resource")
   protected static JsonObject readMaterializedViewApp(
       String testDataset, String testTable, Map<String, String> parameters) throws Exception {
@@ -472,7 +479,7 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
           spark
               .read()
               .format("bigquery")
-              .option("table", "bigquery-public-data:bigqueryml_ncaa.cume_games_view")
+              .option("table", PUBLIC_VIEW)
               .option("viewsEnabled", "true")
               .option("viewMaterializationProject", proj)
               .option("viewMaterializationDataset", testDataset)
@@ -483,6 +490,67 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     result.addProperty("status", "success");
     result.addProperty("count", df.count());
     return result;
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readPublicViewApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    String scenario = parameters.get("scenario");
+    // Do not close this session: closing a newSession() breaks the shared session context.
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("ReadIntegrationTestApp")
+            .getOrCreate()
+            .newSession();
+    TestBigQueryJobCompletionListener listener = new TestBigQueryJobCompletionListener();
+    spark.sparkContext().addSparkListener(listener);
+    try {
+      String random = String.valueOf(System.nanoTime());
+      DataFrameReader reader =
+          spark
+              .read()
+              .format("bigquery")
+              .option("table", PUBLIC_VIEW)
+              .option("viewsEnabled", "true")
+              // Materialized views are cached by their SQL, so a unique filter makes this read
+              // materialize the view instead of reusing a table from an earlier test.
+              .option("filter", String.format("'%s'='%s'", random, random));
+      if ("MATERIALIZATION_DATASET_ONLY".equals(scenario)) {
+        reader = reader.option("materializationDataset", testDataset);
+      } else if ("ALWAYS_ANONYMOUS".equals(scenario)) {
+        reader =
+            reader
+                .option("materializationDataset", testDataset + "_missing")
+                .option("alwaysUseAnonymousMaterializationDataset", "true");
+      }
+      Dataset<Row> df = reader.load();
+      // Collect a column instead of calling count(), which can run without materializing the view.
+      int rowCount = df.select(df.columns()[0]).collectAsList().size();
+
+      JsonObject result = new JsonObject();
+      result.addProperty("rowCount", rowCount);
+      JsonArray destinations = new JsonArray();
+      for (JobInfo job : listener.getJobInfos()) {
+        if (!(job.getConfiguration() instanceof QueryJobConfiguration)) {
+          continue;
+        }
+        QueryJobConfiguration configuration = job.getConfiguration();
+        // The listener also sees jobs of earlier reads on the shared SparkContext, and row count
+        // queries read the view without materializing it.
+        if (!configuration.getQuery().contains(random)
+            || configuration.getQuery().contains("COUNT(")
+            || configuration.getDestinationTable() == null) {
+          continue;
+        }
+        JsonObject destination = new JsonObject();
+        destination.addProperty("project", configuration.getDestinationTable().getProject());
+        destination.addProperty("dataset", configuration.getDestinationTable().getDataset());
+        destinations.add(destination);
+      }
+      result.add("destinations", destinations);
+      return result;
+    } finally {
+      spark.sparkContext().removeSparkListener(listener);
+    }
   }
 
   @SuppressWarnings("resource")
@@ -1426,6 +1494,41 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             ImmutableMap.of("scenario", "NO_MATERIALIZATION"));
     assertThat(result.get("status").getAsString()).isEqualTo("success");
     assertThat(result.get("count").getAsLong()).isGreaterThan(1L);
+  }
+
+  @Test
+  public void testQueryMaterializedView_readOnlyDatasetNoMaterializationDataset() throws Exception {
+    JsonObject destination = readPublicViewDestination("NO_MATERIALIZATION_DATASET");
+    // Anonymous temporary tables are created in hidden datasets, whose names start with "_".
+    assertThat(destination.get("dataset").getAsString()).startsWith("_");
+  }
+
+  @Test
+  public void testQueryMaterializedView_materializationDatasetInParentProject() throws Exception {
+    JsonObject destination = readPublicViewDestination("MATERIALIZATION_DATASET_ONLY");
+    assertThat(destination.get("project").getAsString()).isEqualTo(PROJECT_ID);
+    assertThat(destination.get("dataset").getAsString()).isEqualTo(testDataset.toString());
+  }
+
+  @Test
+  public void testQueryMaterializedView_alwaysUseAnonymousMaterializationDataset()
+      throws Exception {
+    JsonObject destination = readPublicViewDestination("ALWAYS_ANONYMOUS");
+    assertThat(destination.get("dataset").getAsString()).startsWith("_");
+  }
+
+  /** Reads the public view and returns the destination table of its materialization job. */
+  private JsonObject readPublicViewDestination(String scenario) throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readPublicViewApp,
+            testDataset.toString(),
+            "",
+            ImmutableMap.of("scenario", scenario));
+    assertThat(result.get("rowCount").getAsLong()).isEqualTo(PUBLIC_VIEW_ROW_COUNT);
+    JsonArray destinations = result.getAsJsonArray("destinations");
+    assertWithMessage(destinations.toString()).that(destinations.size()).isEqualTo(1);
+    return destinations.get(0).getAsJsonObject();
   }
 
   @Test

@@ -60,6 +60,15 @@ public interface BigQueryConfig {
 
   Optional<String> getMaterializationDataset();
 
+  /**
+   * Whether reads from queries and views always materialize into anonymous tables, ignoring
+   * materializationProject and materializationDataset. Writes are not affected. Defaults to false
+   * so that other implementations of this interface keep compiling.
+   */
+  default boolean isAlwaysUseAnonymousMaterializationDataset() {
+    return false;
+  }
+
   int getBigQueryClientConnectTimeout();
 
   int getBigQueryClientReadTimeout();

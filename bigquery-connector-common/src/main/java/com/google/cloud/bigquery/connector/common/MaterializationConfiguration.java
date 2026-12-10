@@ -22,10 +22,13 @@ import java.util.Map;
 
 public class MaterializationConfiguration {
   public static final int DEFAULT_MATERIALIZATION_EXPIRATION_TIME_IN_MINUTES = 24 * 60;
+  public static final String ALWAYS_USE_ANONYMOUS_MATERIALIZATION_DATASET_OPTION =
+      "alwaysUseAnonymousMaterializationDataset";
 
   private final com.google.common.base.Optional<String> materializationProject;
   private final com.google.common.base.Optional<String> materializationDataset;
   private final int materializationExpirationTimeInMinutes;
+  private final boolean alwaysUseAnonymousMaterializationDataset;
 
   public static MaterializationConfiguration from(
       ImmutableMap<String, String> globalOptions, Map<String, String> options) {
@@ -49,18 +52,26 @@ public class MaterializationConfiguration {
           "materializationExpirationTimeInMinutes must have a positive value, the configured value is "
               + materializationExpirationTimeInMinutes);
     }
+    boolean alwaysUseAnonymousMaterializationDataset =
+        BigQueryConfigurationUtil.getAnyBooleanOption(
+            globalOptions, options, ALWAYS_USE_ANONYMOUS_MATERIALIZATION_DATASET_OPTION, false);
 
     return new MaterializationConfiguration(
-        materializationProject, materializationDataset, materializationExpirationTimeInMinutes);
+        materializationProject,
+        materializationDataset,
+        materializationExpirationTimeInMinutes,
+        alwaysUseAnonymousMaterializationDataset);
   }
 
   private MaterializationConfiguration(
       Optional<String> materializationProject,
       Optional<String> materializationDataset,
-      int materializationExpirationTimeInMinutes) {
+      int materializationExpirationTimeInMinutes,
+      boolean alwaysUseAnonymousMaterializationDataset) {
     this.materializationProject = materializationProject;
     this.materializationDataset = materializationDataset;
     this.materializationExpirationTimeInMinutes = materializationExpirationTimeInMinutes;
+    this.alwaysUseAnonymousMaterializationDataset = alwaysUseAnonymousMaterializationDataset;
   }
 
   public Optional<String> getMaterializationProject() {
@@ -73,5 +84,9 @@ public class MaterializationConfiguration {
 
   public int getMaterializationExpirationTimeInMinutes() {
     return materializationExpirationTimeInMinutes;
+  }
+
+  public boolean isAlwaysUseAnonymousMaterializationDataset() {
+    return alwaysUseAnonymousMaterializationDataset;
   }
 }

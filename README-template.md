@@ -314,18 +314,36 @@ note there are a few caveats:
   (`.option("viewsEnabled", "true")`) or set it globally by calling
   `spark.conf.set("viewsEnabled", "true")`.
 
-**Notice:** Before version 0.42.1 of the connector, the following configurations
-are required:
-* By default, the materialized views are created in the same project and
-  dataset. Those can be configured by the optional `materializationProject`
-  and `materializationDataset` options, respectively. These options can also
-  be globally set by calling `spark.conf.set(...)` before reading the views.
-* As mentioned in the [BigQuery documentation](https://cloud.google.com/bigquery/docs/writing-results#temporary_and_permanent_tables),
-  the `materializationDataset` should be in same location as the view.
+### Materialization of Queries and Views
 
-Starting version 0.42.1 those configurations are **redundant** and are ignored.
-It is highly recommended to upgrade to this version or a later one to enjoy
-simpler configuration when using views or loading from queries.
+The connector reads query results and views through a temporary table, which it
+creates by running the query (or the view's query) on BigQuery:
+
+* By default, BigQuery writes the results to an anonymous temporary table. This
+  needs no permission to create tables in any dataset, but BigQuery limits
+  anonymous tables to 10 GB of compressed results.
+* When `materializationDataset` is set, the connector creates the temporary
+  table in that dataset, in `materializationProject` if set and in the parent
+  project otherwise. This lifts the 10 GB limit and applies the dataset's access
+  controls and encryption settings. The table expires after
+  `materializationExpirationTimeInMinutes` (24 hours by default). As mentioned
+  in the [BigQuery documentation](https://cloud.google.com/bigquery/docs/writing-results#temporary_and_permanent_tables),
+  the dataset must be in the same location as the queried tables or view, and
+  BigQuery does not allow duplicate column names in the results.
+* When `alwaysUseAnonymousMaterializationDataset` is `true`, reads use
+  anonymous temporary tables even if `materializationDataset` is set, for example
+  globally through `spark.datasource.bigquery.materializationDataset`. Writes
+  keep using `materializationProject` and `materializationDataset` for their
+  temporary tables.
+
+These options can be set on each read with `.option(...)`, or globally with
+`spark.conf.set(...)` before reading. After version 0.46.2, view reads follow
+the same rules as query reads, so reading a view whose results exceed 10 GB
+requires `materializationDataset`. Versions
+0.43.0 to 0.46.2 always created the temporary table for a view explicitly: in
+the view's project and dataset, or in `materializationDataset` within the
+view's project when only `materializationDataset` was set. 0.42.x versions
+starting with 0.42.1 always used anonymous temporary tables.
 
 ### Writing data to BigQuery
 
@@ -558,6 +576,54 @@ word-break:break-word
    <td>Enables the connector to read from views and not only tables. Please read
        the <a href="#reading-from-views">relevant section</a> before activating
        this option.
+       <br/>(Optional. Defaults to <code>false</code>)
+   </td>
+   <td>Read</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationProject</code>
+   </td>
+   <td>The project where the temporary tables of query and view reads are created
+       when <code>materializationDataset</code> is set, and where direct writes
+       create their temporary tables. See
+       <a href="#materialization-of-queries-and-views">Materialization of Queries and Views</a>.
+       <br/>(Optional. Defaults to the parent project for reads, and to the
+       destination table's project for writes)
+   </td>
+   <td>Read/Write</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationDataset</code>
+   </td>
+   <td>The dataset where the temporary tables of query and view reads are created,
+       and where direct writes create their temporary tables. For reads, it lifts
+       the 10 GB limit of anonymous temporary tables, and must be in the same
+       location as the queried tables or view.
+       <br/>(Optional. Reads use anonymous temporary tables when it is not set, and
+       writes default to the destination table's dataset)
+   </td>
+   <td>Read/Write</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationExpirationTimeInMinutes</code>
+   </td>
+   <td>The expiration time of the temporary table holding the materialized data
+       of a view or a query, in minutes. Notice that the connector may re-use
+       the temporary table due to the use of local cache and to reduce
+       BigQuery computation, so very low values may cause errors. The value must
+       be a positive integer.
+       <br/>(Optional. Defaults to 1440, or 24 hours)
+   </td>
+   <td>Read</td>
+  </tr>
+  <tr valign="top">
+   <td><code>alwaysUseAnonymousMaterializationDataset</code>
+   </td>
+   <td>When <code>true</code>, reads from queries and views always materialize the
+       results into anonymous temporary tables instead of using
+       <code>materializationProject</code> and <code>materializationDataset</code>
+       for the temporary table. Writes are not affected. See
+       <a href="#materialization-of-queries-and-views">Materialization of Queries and Views</a>.
        <br/>(Optional. Defaults to <code>false</code>)
    </td>
    <td>Read</td>
