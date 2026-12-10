@@ -11,6 +11,9 @@
 * PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
   and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
   `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
+* PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
+  columns into Spark `MapType` values (including maps nested in structs and arrays) when
+  `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
 
 ## 0.46.2 - 2026-11-20
 
