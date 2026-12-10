@@ -2,9 +2,6 @@
 
 ## Next
 
-* PR #1599: Validate BigQuery Storage Read API stream names before fetching VM identity tokens for
-  the `x-bigquerystorage-api-token` header, restrict token generation to Compute Engine
-  credentials, and omit the header when the Storage Read client targets a non-Google endpoint.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
   `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
   configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
