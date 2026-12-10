@@ -337,9 +337,9 @@ creates by running the query (or the view's query) on BigQuery:
   temporary tables.
 
 These options can be set on each read with `.option(...)`, or globally with
-`spark.conf.set(...)` before reading. Starting with version
-${next-release-tag}, view reads follow the same rules as query reads, so reading
-a view whose results exceed 10 GB requires `materializationDataset`. Versions
+`spark.conf.set(...)` before reading. After version 0.46.2, view reads follow
+the same rules as query reads, so reading a view whose results exceed 10 GB
+requires `materializationDataset`. Versions
 0.43.0 to 0.46.2 always created the temporary table for a view explicitly: in
 the view's project and dataset, or in `materializationDataset` within the
 view's project when only `materializationDataset` was set. 0.42.x versions
@@ -577,6 +577,42 @@ word-break:break-word
        the <a href="#reading-from-views">relevant section</a> before activating
        this option.
        <br/>(Optional. Defaults to <code>false</code>)
+   </td>
+   <td>Read</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationProject</code>
+   </td>
+   <td>The project where the temporary tables of query and view reads are created
+       when <code>materializationDataset</code> is set, and where direct writes
+       create their temporary tables. See
+       <a href="#materialization-of-queries-and-views">Materialization of Queries and Views</a>.
+       <br/>(Optional. Defaults to the parent project for reads, and to the
+       destination table's project for writes)
+   </td>
+   <td>Read/Write</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationDataset</code>
+   </td>
+   <td>The dataset where the temporary tables of query and view reads are created,
+       and where direct writes create their temporary tables. For reads, it lifts
+       the 10 GB limit of anonymous temporary tables, and must be in the same
+       location as the queried tables or view.
+       <br/>(Optional. Reads use anonymous temporary tables when it is not set, and
+       writes default to the destination table's dataset)
+   </td>
+   <td>Read/Write</td>
+  </tr>
+  <tr valign="top">
+   <td><code>materializationExpirationTimeInMinutes</code>
+   </td>
+   <td>The expiration time of the temporary table holding the materialized data
+       of a view or a query, in minutes. Notice that the connector may re-use
+       the temporary table due to the use of local cache and to reduce
+       BigQuery computation, so very low values may cause errors. The value must
+       be a positive integer.
+       <br/>(Optional. Defaults to 1440, or 24 hours)
    </td>
    <td>Read</td>
   </tr>
