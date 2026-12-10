@@ -19,10 +19,14 @@ import static com.google.common.truth.Truth.*;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+import com.google.api.core.ApiFunction;
+import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.FixedHeaderProvider;
 import com.google.api.gax.rpc.HeaderProvider;
@@ -36,20 +40,30 @@ import com.google.cloud.bigquery.storage.v1.BigQueryWriteClient;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.grpc.HttpConnectProxiedSocketAddress;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.ProxiedSocketAddress;
+import io.grpc.ProxyDetector;
+import io.grpc.netty.NettyChannelBuilder;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.PrivateKey;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.Test;
 import org.mockito.Answers;
+import org.mockito.ArgumentCaptor;
 
 public class BigQueryClientFactoryTest {
   private static final String CLIENT_EMAIL =
@@ -555,6 +569,251 @@ public class BigQueryClientFactoryTest {
     assertThat(calendar).isNotNull();
   }
 
+  @Test
+  public void testReadClientPreservesProxyWithAuthWhenFlowControlWindowIsSet() throws Exception {
+    URI proxyUri = URI.create("http://127.0.0.1:8080");
+    int flowControlWindowBytes = 4 * 1024 * 1024;
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("proxy-auth-and-flow:443"),
+            1,
+            new TestProxyConfig(
+                Optional.of(proxyUri), Optional.of("proxy-user"), Optional.of("proxy-pass")),
+            Optional.of(flowControlWindowBytes));
+
+    BigQueryReadClient readClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryReadClient();
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> configurator =
+        extractChannelConfigurator(readClient);
+    assertThat(configurator).isNotNull();
+
+    NettyChannelBuilder nettyBuilder = NettyChannelBuilder.forTarget("localhost:443");
+    ManagedChannelBuilder<?> configuredBuilder = configurator.apply(nettyBuilder);
+    assertThat(configuredBuilder).isSameInstanceAs(nettyBuilder);
+
+    assertThat(getNettyFlowControlWindow(nettyBuilder)).isEqualTo(flowControlWindowBytes);
+    assertThat(isNettyAutoFlowControl(nettyBuilder)).isFalse();
+    assertProxyDetector(
+        getNettyProxyDetector(nettyBuilder), "127.0.0.1", 8080, "proxy-user", "proxy-pass");
+
+    // Non-Netty ManagedChannelBuilder should still receive the proxy detector without failing.
+    ManagedChannelBuilder<?> nonNettyBuilder = mock(ManagedChannelBuilder.class);
+    when(nonNettyBuilder.proxyDetector(any(ProxyDetector.class)))
+        .thenAnswer(invocation -> nonNettyBuilder);
+    ManagedChannelBuilder<?> configuredNonNetty = configurator.apply(nonNettyBuilder);
+    assertThat(configuredNonNetty).isSameInstanceAs(nonNettyBuilder);
+
+    ArgumentCaptor<ProxyDetector> captor = ArgumentCaptor.forClass(ProxyDetector.class);
+    verify(nonNettyBuilder).proxyDetector(captor.capture());
+    assertProxyDetector(captor.getValue(), "127.0.0.1", 8080, "proxy-user", "proxy-pass");
+  }
+
+  @Test
+  public void testReadClientPreservesProxyWithoutAuthWhenFlowControlWindowIsSet() throws Exception {
+    URI proxyUri = URI.create("http://127.0.0.1:8081");
+    int flowControlWindowBytes = 2 * 1024 * 1024;
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("proxy-noauth-and-flow:443"),
+            1,
+            new TestProxyConfig(Optional.of(proxyUri), Optional.empty(), Optional.empty()),
+            Optional.of(flowControlWindowBytes));
+
+    BigQueryReadClient readClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryReadClient();
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> configurator =
+        extractChannelConfigurator(readClient);
+    assertThat(configurator).isNotNull();
+
+    NettyChannelBuilder nettyBuilder = NettyChannelBuilder.forTarget("localhost:443");
+    configurator.apply(nettyBuilder);
+
+    assertThat(getNettyFlowControlWindow(nettyBuilder)).isEqualTo(flowControlWindowBytes);
+    assertThat(isNettyAutoFlowControl(nettyBuilder)).isFalse();
+    assertProxyDetector(getNettyProxyDetector(nettyBuilder), "127.0.0.1", 8081, null, null);
+  }
+
+  @Test
+  public void testReadClientWithProxyOnly() throws Exception {
+    URI proxyUri = URI.create("http://127.0.0.1:8082");
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("proxy-only:443"),
+            1,
+            new TestProxyConfig(Optional.of(proxyUri), Optional.empty(), Optional.empty()),
+            Optional.empty());
+
+    BigQueryReadClient readClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryReadClient();
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> configurator =
+        extractChannelConfigurator(readClient);
+    assertThat(configurator).isNotNull();
+
+    NettyChannelBuilder nettyBuilder = NettyChannelBuilder.forTarget("localhost:443");
+    configurator.apply(nettyBuilder);
+
+    assertThat(getNettyFlowControlWindow(nettyBuilder))
+        .isEqualTo(NettyChannelBuilder.DEFAULT_FLOW_CONTROL_WINDOW);
+    assertThat(isNettyAutoFlowControl(nettyBuilder)).isTrue();
+    assertProxyDetector(getNettyProxyDetector(nettyBuilder), "127.0.0.1", 8082, null, null);
+  }
+
+  @Test
+  public void testReadClientWithFlowControlWindowOnly() throws Exception {
+    int flowControlWindowBytes = 8 * 1024 * 1024;
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("flow-only:443"),
+            1,
+            bigQueryProxyConfig,
+            Optional.of(flowControlWindowBytes));
+
+    BigQueryReadClient readClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryReadClient();
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> configurator =
+        extractChannelConfigurator(readClient);
+    assertThat(configurator).isNotNull();
+
+    NettyChannelBuilder nettyBuilder = NettyChannelBuilder.forTarget("localhost:443");
+    configurator.apply(nettyBuilder);
+
+    assertThat(getNettyFlowControlWindow(nettyBuilder)).isEqualTo(flowControlWindowBytes);
+    assertThat(isNettyAutoFlowControl(nettyBuilder)).isFalse();
+    assertThat(getNettyProxyDetector(nettyBuilder)).isNull();
+  }
+
+  @Test
+  public void testReadClientWithNeitherProxyNorFlowControlWindow() {
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("neither-proxy-nor-flow:443"), 1, bigQueryProxyConfig, Optional.empty());
+
+    BigQueryReadClient readClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryReadClient();
+    assertThat(extractChannelConfigurator(readClient)).isNull();
+  }
+
+  @Test
+  public void testWriteClientConfiguresProxy() throws Exception {
+    URI proxyUri = URI.create("http://127.0.0.1:8083");
+    TestBigQueryConfig config =
+        new TestBigQueryConfig(
+            Optional.of("write-proxy:443"),
+            1,
+            new TestProxyConfig(
+                Optional.of(proxyUri), Optional.of("write-user"), Optional.of("write-pass")),
+            Optional.of(4 * 1024 * 1024));
+
+    BigQueryWriteClient writeClient =
+        new BigQueryClientFactory(bigQueryCredentialsSupplier, headerProvider, config)
+            .getBigQueryWriteClient();
+    InstantiatingGrpcChannelProvider provider =
+        (InstantiatingGrpcChannelProvider) writeClient.getSettings().getTransportChannelProvider();
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> configurator =
+        provider.toBuilder().getChannelConfigurator();
+    assertThat(configurator).isNotNull();
+
+    NettyChannelBuilder nettyBuilder = NettyChannelBuilder.forTarget("localhost:443");
+    configurator.apply(nettyBuilder);
+    assertProxyDetector(
+        getNettyProxyDetector(nettyBuilder), "127.0.0.1", 8083, "write-user", "write-pass");
+  }
+
+  @Test
+  public void testComposeChannelConfigurator() {
+    InstantiatingGrpcChannelProvider.Builder builder =
+        InstantiatingGrpcChannelProvider.newBuilder();
+    List<String> calls = new ArrayList<>();
+    ManagedChannelBuilder<?> input = mock(ManagedChannelBuilder.class);
+    ManagedChannelBuilder<?> afterFirst = mock(ManagedChannelBuilder.class);
+    ManagedChannelBuilder<?> afterSecond = mock(ManagedChannelBuilder.class);
+
+    // Null configurator is a no-op when none is set.
+    BigQueryClientFactory.composeChannelConfigurator(builder, null);
+    assertThat(builder.getChannelConfigurator()).isNull();
+
+    // First configurator is set directly.
+    BigQueryClientFactory.composeChannelConfigurator(
+        builder,
+        cb -> {
+          assertThat(cb).isSameInstanceAs(input);
+          calls.add("first");
+          return afterFirst;
+        });
+    assertThat(builder.getChannelConfigurator()).isNotNull();
+
+    // Null configurator preserves the existing configurator.
+    BigQueryClientFactory.composeChannelConfigurator(builder, null);
+
+    // Second configurator runs after the first and receives the first configurator's return value.
+    BigQueryClientFactory.composeChannelConfigurator(
+        builder,
+        cb -> {
+          assertThat(cb).isSameInstanceAs(afterFirst);
+          calls.add("second");
+          return afterSecond;
+        });
+
+    ManagedChannelBuilder<?> result = builder.getChannelConfigurator().apply(input);
+    assertThat(result).isSameInstanceAs(afterSecond);
+    assertThat(calls).containsExactly("first", "second").inOrder();
+  }
+
+  private static ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder>
+      extractChannelConfigurator(BigQueryReadClient readClient) {
+    InstantiatingGrpcChannelProvider provider =
+        (InstantiatingGrpcChannelProvider) readClient.getSettings().getTransportChannelProvider();
+    return provider.toBuilder().getChannelConfigurator();
+  }
+
+  private static int getNettyFlowControlWindow(NettyChannelBuilder builder) throws Exception {
+    Field field = NettyChannelBuilder.class.getDeclaredField("flowControlWindow");
+    field.setAccessible(true);
+    return field.getInt(builder);
+  }
+
+  private static boolean isNettyAutoFlowControl(NettyChannelBuilder builder) throws Exception {
+    Field field = NettyChannelBuilder.class.getDeclaredField("autoFlowControl");
+    field.setAccessible(true);
+    return field.getBoolean(builder);
+  }
+
+  private static ProxyDetector getNettyProxyDetector(NettyChannelBuilder builder) throws Exception {
+    Field delegateField = NettyChannelBuilder.class.getDeclaredField("managedChannelImplBuilder");
+    delegateField.setAccessible(true);
+    Object managedChannelImplBuilder = delegateField.get(builder);
+    Field proxyDetectorField =
+        managedChannelImplBuilder.getClass().getDeclaredField("proxyDetector");
+    proxyDetectorField.setAccessible(true);
+    return (ProxyDetector) proxyDetectorField.get(managedChannelImplBuilder);
+  }
+
+  private static void assertProxyDetector(
+      ProxyDetector proxyDetector,
+      String expectedHost,
+      int expectedPort,
+      String expectedUsername,
+      String expectedPassword)
+      throws Exception {
+    assertThat(proxyDetector).isNotNull();
+    InetSocketAddress target =
+        InetSocketAddress.createUnresolved("bigquerystorage.googleapis.com", 443);
+    ProxiedSocketAddress proxiedAddress = proxyDetector.proxyFor(target);
+    assertThat(proxiedAddress).isInstanceOf(HttpConnectProxiedSocketAddress.class);
+    HttpConnectProxiedSocketAddress connectAddress =
+        (HttpConnectProxiedSocketAddress) proxiedAddress;
+    assertThat(connectAddress.getProxyAddress())
+        .isEqualTo(new InetSocketAddress(expectedHost, expectedPort));
+    assertThat(connectAddress.getTargetAddress()).isEqualTo(target);
+    assertThat(connectAddress.getUsername()).isEqualTo(expectedUsername);
+    assertThat(connectAddress.getPassword()).isEqualTo(expectedPassword);
+  }
+
   private ServiceAccountCredentials createServiceAccountCredentials(String clientId) {
     return ServiceAccountCredentials.newBuilder()
         .setClientId(clientId)
@@ -567,18 +826,78 @@ public class BigQueryClientFactoryTest {
         .build();
   }
 
+  private static class TestProxyConfig implements BigQueryProxyConfig {
+
+    private final Optional<URI> proxyUri;
+    private final Optional<String> proxyUsername;
+    private final Optional<String> proxyPassword;
+
+    TestProxyConfig(
+        Optional<URI> proxyUri, Optional<String> proxyUsername, Optional<String> proxyPassword) {
+      this.proxyUri = proxyUri;
+      this.proxyUsername = proxyUsername;
+      this.proxyPassword = proxyPassword;
+    }
+
+    @Override
+    public Optional<URI> getProxyUri() {
+      return proxyUri;
+    }
+
+    @Override
+    public Optional<String> getProxyUsername() {
+      return proxyUsername;
+    }
+
+    @Override
+    public Optional<String> getProxyPassword() {
+      return proxyPassword;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof TestProxyConfig)) {
+        return false;
+      }
+      TestProxyConfig that = (TestProxyConfig) o;
+      return Objects.equal(proxyUri, that.proxyUri)
+          && Objects.equal(proxyUsername, that.proxyUsername)
+          && Objects.equal(proxyPassword, that.proxyPassword);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hashCode(proxyUri, proxyUsername, proxyPassword);
+    }
+  }
+
   private class TestBigQueryConfig implements BigQueryConfig {
 
     private final Optional<String> bigQueryStorageGrpcEndpoint;
     private final int channelPoolSize;
+    private final BigQueryProxyConfig proxyConfig;
+    private final Optional<Integer> flowControlWindowBytes;
 
     TestBigQueryConfig(Optional<String> bigQueryStorageGrpcEndpoint) {
       this(bigQueryStorageGrpcEndpoint, 1);
     }
 
     TestBigQueryConfig(Optional<String> bigQueryStorageGrpcEndpoint, int channelPoolSize) {
+      this(bigQueryStorageGrpcEndpoint, channelPoolSize, bigQueryProxyConfig, Optional.of(2 << 20));
+    }
+
+    TestBigQueryConfig(
+        Optional<String> bigQueryStorageGrpcEndpoint,
+        int channelPoolSize,
+        BigQueryProxyConfig proxyConfig,
+        Optional<Integer> flowControlWindowBytes) {
       this.bigQueryStorageGrpcEndpoint = bigQueryStorageGrpcEndpoint;
       this.channelPoolSize = channelPoolSize;
+      this.proxyConfig = proxyConfig;
+      this.flowControlWindowBytes = flowControlWindowBytes;
     }
 
     @Override
@@ -683,7 +1002,7 @@ public class BigQueryClientFactoryTest {
 
     @Override
     public BigQueryProxyConfig getBigQueryProxyConfig() {
-      return bigQueryProxyConfig;
+      return proxyConfig;
     }
 
     @Override
@@ -718,7 +1037,7 @@ public class BigQueryClientFactoryTest {
 
     @Override
     public Optional<Integer> getFlowControlWindowBytes() {
-      return Optional.of(2 << 20);
+      return flowControlWindowBytes;
     }
 
     @Override
