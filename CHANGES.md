@@ -2,6 +2,19 @@
 
 ## Next
 
+* PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
+  `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
+  configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
+  cooperative multi-tenancy scope of connector impersonation.
+* PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
+  and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
+  `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
+* PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
+  columns into Spark `MapType` values (including maps nested in structs and arrays) when
+  `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
+
+## 0.46.2 - 2026-11-20
+
 * PR #1548: The `spark-4.0-bigquery`, `spark-4.1-bigquery` and `spark-4.2-bigquery` jars now
   include the relocated commons-io and commons-lang3 classes, which lets reads with an
   `arrowCompressionCodec` run with these connectors.
@@ -22,9 +35,8 @@
 * PR #1567: `count()` and SQL `COUNT(*)` on a read with `snapshotTimeMillis` now count the table's
   rows as of the snapshot time, like the rows the read returns. Based on PR #1307, thanks
   @tom-s-powell !
-* PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
-  columns into Spark `MapType` values (including maps nested in structs and arrays) when
-  `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
+* PR #1568: View materialization queries now place the `FOR SYSTEM_TIME AS OF` clause before
+  `WHERE`, so reading a view with both `snapshotTimeMillis` and a pushed-down filter succeeds.
 
 ## 0.46.1 - 2026-11-04
 

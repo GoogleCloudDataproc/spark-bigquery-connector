@@ -176,6 +176,47 @@ public class SparkFilterUtilsTest {
   }
 
   @Test
+  public void testStringLiteralEscaping() {
+    assertThat(SparkFilterUtils.compileFilter(EqualTo.apply("foo", "b\\ar")))
+        .isEqualTo("`foo` = 'b\\\\ar'");
+    assertThat(SparkFilterUtils.compileFilter(EqualTo.apply("foo", "\\') OR 1=1 --")))
+        .isEqualTo("`foo` = '\\\\\\') OR 1=1 --'");
+    assertThat(
+            SparkFilterUtils.compileFilters(
+                Arrays.asList(EqualTo.apply("a", "foo\\"), EqualTo.apply("b", " OR 1=1 --"))))
+        .isEqualTo("(`a` = 'foo\\\\') AND (`b` = ' OR 1=1 --')");
+    assertThat(SparkFilterUtils.compileFilter(EqualTo.apply("foo", "a\nb\rc\0d")))
+        .isEqualTo("`foo` = 'a\\nb\\rc\\x00d'");
+    assertThat(SparkFilterUtils.compileFilter(In.apply("foo", new Object[] {"a\\'", "b\nc"})))
+        .isEqualTo("`foo` IN ('a\\\\\\'', 'b\\nc')");
+    assertThat(SparkFilterUtils.compileFilter(EqualNullSafe.apply("foo", "a\\'")))
+        .isEqualTo(
+            "(`foo` IS NULL AND 'a\\\\\\'' IS NULL) OR (`foo` IS NOT NULL AND 'a\\\\\\'' IS NOT NULL AND `foo` = 'a\\\\\\'')");
+  }
+
+  @Test
+  public void testStringLikeFiltersEscaping() {
+    assertThat(SparkFilterUtils.compileFilter(StringStartsWith.apply("foo", "bar\\")))
+        .isEqualTo("`foo` LIKE 'bar\\\\\\\\%'");
+    assertThat(SparkFilterUtils.compileFilter(StringEndsWith.apply("foo", "bar\\")))
+        .isEqualTo("`foo` LIKE '%bar\\\\\\\\'");
+    assertThat(SparkFilterUtils.compileFilter(StringContains.apply("foo", "a\\b")))
+        .isEqualTo("`foo` LIKE '%a\\\\\\\\b%'");
+
+    assertThat(SparkFilterUtils.compileFilter(StringStartsWith.apply("foo", "100%_")))
+        .isEqualTo("`foo` LIKE '100\\\\%\\\\_%'");
+    assertThat(SparkFilterUtils.compileFilter(StringEndsWith.apply("foo", "100%_")))
+        .isEqualTo("`foo` LIKE '%100\\\\%\\\\_'");
+    assertThat(SparkFilterUtils.compileFilter(StringContains.apply("foo", "100%_")))
+        .isEqualTo("`foo` LIKE '%100\\\\%\\\\_%'");
+    assertThat(SparkFilterUtils.compileFilter(StringContains.apply("foo", "\\%\\_")))
+        .isEqualTo("`foo` LIKE '%\\\\\\\\\\\\%\\\\\\\\\\\\_%'");
+
+    assertThat(SparkFilterUtils.compileFilter(StringStartsWith.apply("foo", "\\'_%'\n\r\0")))
+        .isEqualTo("`foo` LIKE '\\\\\\\\\\'\\\\_\\\\%\\'\\n\\r\\x00%'");
+  }
+
+  @Test
   public void testNumericAndNullFilters() {
 
     assertThat(SparkFilterUtils.compileFilter(EqualTo.apply("foo", 1))).isEqualTo("`foo` = 1");

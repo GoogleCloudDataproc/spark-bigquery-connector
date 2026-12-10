@@ -1322,6 +1322,101 @@ public class SparkBigQueryConfigTest {
   }
 
   @Test
+  public void testImpersonationForUserFromSparkConf() {
+    String user = "Alice";
+    String sa = "alice@example.iam.gserviceaccount.com";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(withParameter("parentProject", "test-project")),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser." + user, sa),
+            new Configuration(),
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+
+    assertThat(config.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of(user, sa));
+  }
+
+  @Test
+  public void testImpersonationForGroupFromSparkConf() {
+    String group = "DataScience";
+    String sa = "datascience-team@example.iam.gserviceaccount.com";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(withParameter("parentProject", "test-project")),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup." + group, sa),
+            new Configuration(),
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+
+    assertThat(config.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of(group, sa));
+  }
+
+  @Test
+  public void testImpersonationForUserOptionOverridesSparkConf() {
+    String user = "bob";
+    String globalSa = "bob-global@example.iam.gserviceaccount.com";
+    String optionSa = "bob-option@example.iam.gserviceaccount.com";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(
+                withParameters(
+                    "parentProject",
+                    "test-project",
+                    "gcpImpersonationServiceAccountForUser." + user,
+                    optionSa)),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser." + user,
+                globalSa),
+            new Configuration(),
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+
+    assertThat(config.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of(user, optionSa));
+  }
+
+  @Test
+  public void testImpersonationForUserPrefixedSparkConfOverridesUnprefixed() {
+    String user = "user1";
+    String unprefixedSa = "unprefixed@example.iam.gserviceaccount.com";
+    String prefixedSa = "prefixed@example.iam.gserviceaccount.com";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(withParameter("parentProject", "test-project")),
+            ImmutableMap.of(
+                "gcpimpersonationserviceaccountforuser." + user,
+                unprefixedSa,
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser." + user,
+                prefixedSa),
+            new Configuration(),
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+
+    assertThat(config.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of(user, prefixedSa));
+  }
+
+  @Test
   public void testMissingAvroMessage() {
     Exception cause = new Exception("test");
     IllegalStateException before24 =

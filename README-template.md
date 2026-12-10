@@ -149,7 +149,9 @@ Using the standard `--jars` or `--packages` (or alternatively, the `spark.jars`/
 To use another version than the built-in one, please do one of the following:
 
 * For Dataproc clusters, using image 2.1 and above, add the following flag on cluster creation to upgrade the version `--metadata SPARK_BQ_CONNECTOR_VERSION=${next-release-tag}`, or `--metadata SPARK_BQ_CONNECTOR_URL=gs://spark-lib/bigquery/spark-3.3-bigquery-${next-release-tag}.jar` to create the cluster with a different jar. The URL can point to any valid connector JAR for the cluster's Spark version.
-* For Dataproc serverless batches, add the following property on batch creation to upgrade the version: `--properties dataproc.sparkBqConnector.version=${next-release-tag}`, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.3-bigquery-${next-release-tag}.jar` to create the batch with a different jar. The URL can point to any valid connector JAR for the runtime's Spark version.
+* For Dataproc serverless batches:
+  * **Runtime 2.3 and earlier:** Pass `--properties dataproc.sparkBqConnector.version=${next-release-tag}` on batch creation to upgrade the version, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.5-bigquery-${next-release-tag}.jar` to use a specific JAR for the runtime's Spark version.
+  * **Runtime 3.0 and later:** Remove the bundled connector with `--properties dataproc.artifacts.remove=spark-bigquery-connector` and pass your connector JAR with `--jars` (or `--properties spark.jars=...`), for example `--jars gs://spark-lib/bigquery/spark-4.0-bigquery-${next-release-tag}.jar`. Use a JAR that matches the runtime's Spark version. On runtime 4.0, replacing the connector works with the default engine, but currently fails with `NoClassDefFoundError` on the native engine (Lightning Engine native runtime).
 
 ## Hello World Example
 
@@ -1507,11 +1509,11 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
 * Service account impersonation can be configured for a specific username and a group name, or
   for all users by default using below properties:
 
-  - `gcpImpersonationServiceAccountForUser_<USER_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForUser.<USER_NAME>` (not set by default)
 
     The service account impersonation for a specific user.
 
-  - `gcpImpersonationServiceAccountForGroup_<GROUP_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForGroup.<GROUP_NAME>` (not set by default)
 
     The service account impersonation for a specific group.
 
@@ -1525,6 +1527,12 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
   If more than one property is set then the service account associated with the username will take
   precedence over the service account associated with the group name for a matching user and group,
   which in turn will take precedence over default service account impersonation.
+
+  **Note:** Connector-level service account impersonation is intended for cooperative multi-tenant
+  environments where workloads are trusted. Because Spark jobs run in the same JVM as the connector
+  and can override connector options, do not rely on these properties as a security boundary
+  against untrusted code. For untrusted multi-tenant clusters on Dataproc, use
+  [Dataproc Secure Multi-tenancy](https://docs.cloud.google.com/managed-spark/docs/concepts/iam/sa-multi-tenancy).
 
 * For a simpler application, where access token refresh is not required, another alternative is to pass the access token
   as the `gcpAccessToken` configuration option. You can get the access token by running
