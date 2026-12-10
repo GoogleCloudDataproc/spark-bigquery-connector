@@ -988,7 +988,11 @@ public class BigQueryUtil {
                               existingSubFieldsMap.get(subField.getName()),
                               allowFieldRelaxation))
                   .collect(Collectors.toList()));
-      return existingField.toBuilder().setType(LegacySQLTypeName.RECORD, adjustedSubFields).build();
+      return existingField
+          .toBuilder()
+          .setType(LegacySQLTypeName.RECORD, adjustedSubFields)
+          .setMode(fieldMode)
+          .build();
     }
     // no adjustment
     return existingField.toBuilder().setMode(fieldMode).build();

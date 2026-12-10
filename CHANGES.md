@@ -9,6 +9,8 @@
 * PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
   and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
   `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
+* PR #1579: With `allowFieldRelaxation`, an indirect write now relaxes a `REQUIRED` RECORD column
+  to `NULLABLE` when the DataFrame column is nullable, as it already does for other column types.
 
 ## 0.46.2 - 2026-11-20
 
