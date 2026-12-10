@@ -37,7 +37,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -68,17 +67,16 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private final Object lock = new Object();
   private final BigQueryReadClient client;
   private final Optional<ReadRowsChannelSelector> channelSelector;
-  private final Optional<String> endpoint;
+  private final boolean trustedIdentityTokenEndpoint;
   private final Function<String, Optional<String>> identityTokenSupplier;
   Object last;
   volatile boolean cancelled = false;
   private final Collection<Observer> observers;
   private static final long IDENTITY_TOKEN_TTL_IN_MINUTES = 50;
   private static final long IDENTITY_TOKEN_CACHE_MAX_SIZE = 10_000;
-  private static final Pattern READ_STREAM_NAME_PATTERN =
-      Pattern.compile(
-          "^(projects/[^/\\s]+/locations/[^/\\s]+/sessions/[^/\\s]+)/streams/[^/\\s]+$");
-  // Allowed host suffix for VM identity tokens (covers default, regional, and Private Service
+  private static final String STREAMS_SEGMENT = "/streams/";
+  private static final Pattern READ_STREAM_ID_PATTERN = Pattern.compile("^[^/\\s]+$");
+  // Allowed host suffix for VM identity tokens (covers default, regional, mTLS, and Private Service
   // Connect *.p.googleapis.com endpoints while excluding third-party hosts).
   private static final String TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX = ".googleapis.com";
   private static final int MAX_DNS_HOST_LENGTH = 253;
@@ -120,7 +118,6 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         bufferEntriesPerStream,
         numRetries,
         channelSelector,
-        Optional.empty(),
         StreamCombiningIterator::getCachedIdentityToken);
   }
 
@@ -130,29 +127,17 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       int bufferEntriesPerStream,
       int numRetries,
       Optional<ReadRowsChannelSelector> channelSelector,
-      Optional<String> endpoint) {
-    this(
-        client,
-        requests,
-        bufferEntriesPerStream,
-        numRetries,
-        channelSelector,
-        endpoint,
-        StreamCombiningIterator::getCachedIdentityToken);
-  }
-
-  StreamCombiningIterator(
-      BigQueryReadClient client,
-      Collection<ReadRowsRequest.Builder> requests,
-      int bufferEntriesPerStream,
-      int numRetries,
-      Optional<ReadRowsChannelSelector> channelSelector,
-      Optional<String> endpoint,
       Function<String, Optional<String>> identityTokenSupplier) {
     this.client = client;
     this.channelSelector = channelSelector;
-    this.endpoint = endpoint;
     this.identityTokenSupplier = identityTokenSupplier;
+    String resolvedEndpoint = resolveClientEndpoint(client);
+    this.trustedIdentityTokenEndpoint = isTrustedIdentityTokenEndpoint(resolvedEndpoint);
+    if (!this.trustedIdentityTokenEndpoint) {
+      log.debug(
+          "Omitting identity token for non-Google or unresolved Storage Read endpoint: {}",
+          resolvedEndpoint);
+    }
     observersLeft = new AtomicInteger(requests.size());
     this.bufferEntriesPerStream = bufferEntriesPerStream;
     Preconditions.checkArgument(
@@ -302,19 +287,31 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     if (stream == null) {
       return Optional.empty();
     }
-    Matcher matcher = READ_STREAM_NAME_PATTERN.matcher(stream);
-    if (matcher.matches()) {
-      return Optional.of(matcher.group(1));
+    int streamsIndex = stream.indexOf(STREAMS_SEGMENT);
+    if (streamsIndex > 0) {
+      String sessionId = stream.substring(0, streamsIndex);
+      String streamId = stream.substring(streamsIndex + STREAMS_SEGMENT.length());
+      if (IdentityTokenSupplier.isValidReadSessionId(sessionId)
+          && READ_STREAM_ID_PATTERN.matcher(streamId).matches()) {
+        return Optional.of(sessionId);
+      }
     }
     log.warn("Stream name is not in canonical Read API format; omitting identity token");
     return Optional.empty();
   }
 
-  static boolean isTrustedIdentityTokenEndpoint(Optional<String> endpoint) {
-    if (!endpoint.isPresent()) {
-      return true;
+  static String resolveClientEndpoint(BigQueryReadClient client) {
+    if (client == null || client.getSettings() == null) {
+      return null;
     }
-    String normalized = endpoint.get().toLowerCase(Locale.ROOT);
+    return client.getSettings().getEndpoint();
+  }
+
+  static boolean isTrustedIdentityTokenEndpoint(String endpoint) {
+    if (endpoint == null) {
+      return false;
+    }
+    String normalized = endpoint.toLowerCase(Locale.ROOT);
     int colonIndex = normalized.lastIndexOf(':');
     if (colonIndex <= 0 || colonIndex == normalized.length() - 1) {
       return false;
@@ -344,6 +341,10 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     return port >= 1 && port <= 65535;
   }
 
+  // Validates dot-separated RFC 1035/1123 DNS labels (1-63 lowercase ASCII letters, digits, or
+  // interior hyphens per label; e.g. valid: "us-bigquerystorage", "bigquerystorage-psc.p";
+  // invalid: "-bad", "bad-", "a..b", "user@host"). Implemented as a linear scan rather than a
+  // repeated-group regex to avoid recursive regex stack-overflow risk on large inputs.
   private static boolean isValidDnsLabels(String labels) {
     int labelLen = 0;
     char lastChar = '\0';
@@ -390,7 +391,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       observer.releaseChannel();
       if (!cancelled) {
         GrpcCallContext callContext = GrpcCallContext.createDefault();
-        if (isTrustedIdentityTokenEndpoint(endpoint)) {
+        if (trustedIdentityTokenEndpoint) {
           callContext =
               parseReadSessionId(request.getReadStream())
                   .flatMap(identityTokenSupplier)
