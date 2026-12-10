@@ -71,30 +71,76 @@ public class SparkBigQueryProxyAndHttpConfig implements BigQueryProxyConfig, Ser
       ImmutableMap<String, String> globalOptions,
       Configuration hadoopConfiguration)
       throws IllegalArgumentException {
+    return from(
+        options,
+        globalOptions,
+        hadoopConfiguration,
+        false,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
+  }
+
+  static SparkBigQueryProxyAndHttpConfig from(
+      Map<String, String> options,
+      ImmutableMap<String, String> globalOptions,
+      Configuration hadoopConfiguration,
+      Optional<String> staticProxyAddress,
+      Optional<String> staticProxyUsername,
+      Optional<String> staticProxyPassword)
+      throws IllegalArgumentException {
+    return from(
+        options,
+        globalOptions,
+        hadoopConfiguration,
+        true,
+        staticProxyAddress,
+        staticProxyUsername,
+        staticProxyPassword);
+  }
+
+  private static SparkBigQueryProxyAndHttpConfig from(
+      Map<String, String> options,
+      ImmutableMap<String, String> globalOptions,
+      Configuration hadoopConfiguration,
+      boolean restrictProxyOptionsToStaticConf,
+      Optional<String> staticProxyAddress,
+      Optional<String> staticProxyUsername,
+      Optional<String> staticProxyPassword)
+      throws IllegalArgumentException {
     SparkBigQueryProxyAndHttpConfig config = new SparkBigQueryProxyAndHttpConfig();
 
     com.google.common.base.Optional<String> proxyAddress =
-        getProperty(
-            options,
-            globalOptions,
-            hadoopConfiguration,
-            PROXY_ADDRESS_OPTION,
-            GCS_CONFIG_PROXY_ADDRESS_PROPERTY);
+        restrictProxyOptionsToStaticConf
+            ? getStaticOrHadoopProperty(
+                staticProxyAddress, hadoopConfiguration, GCS_CONFIG_PROXY_ADDRESS_PROPERTY)
+            : getProperty(
+                options,
+                globalOptions,
+                hadoopConfiguration,
+                PROXY_ADDRESS_OPTION,
+                GCS_CONFIG_PROXY_ADDRESS_PROPERTY);
     config.proxyUri = fromNullable(parseProxyAddress(proxyAddress.or("")));
     config.proxyUsername =
-        getProperty(
-            options,
-            globalOptions,
-            hadoopConfiguration,
-            PROXY_USERNAME_OPTION,
-            GCS_CONFIG_PROXY_USERNAME_PROPERTY);
+        restrictProxyOptionsToStaticConf
+            ? getStaticOrHadoopProperty(
+                staticProxyUsername, hadoopConfiguration, GCS_CONFIG_PROXY_USERNAME_PROPERTY)
+            : getProperty(
+                options,
+                globalOptions,
+                hadoopConfiguration,
+                PROXY_USERNAME_OPTION,
+                GCS_CONFIG_PROXY_USERNAME_PROPERTY);
     config.proxyPassword =
-        getProperty(
-            options,
-            globalOptions,
-            hadoopConfiguration,
-            PROXY_PASSWORD_OPTION,
-            GCS_CONFIG_PROXY_PASSWORD_PROPERTY);
+        restrictProxyOptionsToStaticConf
+            ? getStaticOrHadoopProperty(
+                staticProxyPassword, hadoopConfiguration, GCS_CONFIG_PROXY_PASSWORD_PROPERTY)
+            : getProperty(
+                options,
+                globalOptions,
+                hadoopConfiguration,
+                PROXY_PASSWORD_OPTION,
+                GCS_CONFIG_PROXY_PASSWORD_PROPERTY);
     checkProxyParamsValidity(config);
 
     config.httpMaxRetry =
@@ -147,6 +193,13 @@ public class SparkBigQueryProxyAndHttpConfig implements BigQueryProxyConfig, Ser
     if (config.getHttpMaxRetry().isPresent() && config.getHttpMaxRetry().get() < 0) {
       throw new IllegalArgumentException("Http Max Retry value cannot be negative");
     }
+  }
+
+  private static com.google.common.base.Optional<String> getStaticOrHadoopProperty(
+      Optional<String> staticOption, Configuration hadoopConfiguration, String gcsProperty) {
+    return fromJavaUtil(
+        firstPresent(
+            staticOption, fromNullable(hadoopConfiguration.get(gcsProperty)).toJavaUtil()));
   }
 
   private static com.google.common.base.Optional<String> getProperty(

@@ -143,4 +143,36 @@ public class InjectorBuilderTest {
       Files.deleteIfExists(tempDir);
     }
   }
+
+  @Test
+  public void testRuntimeEndpointAndProxyPolicyOverrideRejected() {
+    SparkSession spark =
+        SparkSession.builder()
+            .master("local[1]")
+            .appName("endpoint-proxy-security-test")
+            .getOrCreate()
+            .newSession();
+    spark
+        .conf()
+        .set("spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", "false");
+    try {
+      Injector policyInjector =
+          new InjectorBuilder()
+              .withSpark(spark)
+              .withOptions(ImmutableMap.of("table", "foo.bar"))
+              .build();
+      RuntimeException policyError =
+          assertThrows(
+              RuntimeException.class, () -> policyInjector.getInstance(SparkBigQueryConfig.class));
+      assertThat(
+              Throwables.getCausalChain(policyError).stream()
+                  .map(Throwable::getMessage)
+                  .filter(
+                      msg -> msg != null && msg.contains("cannot be set or modified at runtime"))
+                  .findFirst())
+          .isPresent();
+    } finally {
+      spark.conf().unset("spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf");
+    }
+  }
 }
