@@ -29,6 +29,7 @@ import com.google.cloud.bigquery.connector.common.BigQueryConnectorException;
 import com.google.cloud.spark.bigquery.v2.BigQueryIdentifier;
 import com.google.cloud.spark.bigquery.v2.Spark35BigQueryTable;
 import com.google.cloud.spark.bigquery.v2.Spark3Util;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -65,7 +66,7 @@ import org.slf4j.LoggerFactory;
 
 public class BigQueryCatalog implements TableCatalog, SupportsNamespaces {
 
-  private static final Logger logger = LoggerFactory.getLogger(BigQueryCatalog.class);
+  private static final Logger DEFAULT_LOGGER = LoggerFactory.getLogger(BigQueryCatalog.class);
   private static final String[] DEFAULT_NAMESPACE = {"default"};
 
   private static final Cache<String, Table> identifierToTableCache =
@@ -75,25 +76,33 @@ public class BigQueryCatalog implements TableCatalog, SupportsNamespaces {
           .maximumSize(1000)
           .expireAfterWrite(15, TimeUnit.MINUTES)
           .build(CacheLoader.from(this::bigQueryDatasetExists));
+  private final Logger logger;
   private TableProvider tableProvider;
   private BigQueryClient bigQueryClient;
   private SchemaConverters schemaConverters;
   private Map<String, String> options;
 
+  public BigQueryCatalog() {
+    this(DEFAULT_LOGGER);
+  }
+
+  @VisibleForTesting
+  BigQueryCatalog(Logger logger) {
+    this.logger = Preconditions.checkNotNull(logger, "logger cannot be null");
+  }
+
   @Override
   public void initialize(String name, CaseInsensitiveStringMap caseInsensitiveStringMap) {
-    logger.info(
-        "Initializing BigQuery table catalog [{}] with options: {}",
-        name,
-        caseInsensitiveStringMap);
     this.options = caseInsensitiveStringMap.asCaseSensitiveMap();
+    if (logger.isInfoEnabled()) {
+      logger.info(
+          "Initializing BigQuery table catalog [{}] with options: {}",
+          name,
+          SparkBigQueryUtil.redactOptions(this.options));
+    }
 
     try {
-      Injector injector =
-          new InjectorBuilder()
-              .withOptions(caseInsensitiveStringMap.asCaseSensitiveMap())
-              .withTableIsMandatory(false)
-              .build();
+      Injector injector = createInjector(this.options);
       tableProvider =
           StreamSupport.stream(ServiceLoader.load(DataSourceRegister.class).spliterator(), false)
               .filter(candidate -> candidate.shortName().equals("bigquery"))
@@ -110,6 +119,11 @@ public class BigQueryCatalog implements TableCatalog, SupportsNamespaces {
       logger.error("Failed to initialize BigQuery catalog [{}]", name, e);
       throw new BigQueryConnectorException("Failed to initialize BigQuery catalog: " + name, e);
     }
+  }
+
+  @VisibleForTesting
+  Injector createInjector(Map<String, String> catalogOptions) {
+    return new InjectorBuilder().withOptions(catalogOptions).withTableIsMandatory(false).build();
   }
 
   @Override
