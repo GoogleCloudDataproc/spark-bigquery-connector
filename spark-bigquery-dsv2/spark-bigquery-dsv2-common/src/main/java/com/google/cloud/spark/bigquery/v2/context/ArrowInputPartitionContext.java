@@ -24,9 +24,11 @@ import com.google.cloud.bigquery.connector.common.ReadRowsHelper;
 import com.google.cloud.bigquery.connector.common.ReadSessionResponse;
 import com.google.cloud.bigquery.storage.v1.ReadRowsRequest;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
+import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
 import com.google.cloud.spark.bigquery.metrics.SparkBigQueryReadSessionMetrics;
 import com.google.cloud.spark.bigquery.metrics.SparkMetricsSource;
 import com.google.common.base.Joiner;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.ByteString;
 import java.util.Iterator;
@@ -39,6 +41,10 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 
 public class ArrowInputPartitionContext implements InputPartitionContext<ColumnarBatch> {
+
+  // The value the JVM computed for the 0.36.6 release, which declared no serialVersionUID. Pinning
+  // it keeps the class serialization-compatible with that release now that it has a new method.
+  private static final long serialVersionUID = -1033151556686236293L;
 
   private final BigQueryClientFactory bigQueryReadClientFactory;
   private final BigQueryTracerFactory tracerFactory;
@@ -69,7 +75,24 @@ public class ArrowInputPartitionContext implements InputPartitionContext<Columna
     this.sparkBigQueryReadSessionMetrics = sparkBigQueryReadSessionMetrics;
   }
 
+  /** Reads this partition with the factory registered with {@link PartitionReaderFactory}. */
   public InputPartitionReaderContext<ColumnarBatch> createPartitionReaderContext() {
+    return createPartitionReaderContext(PartitionReaderFactory.get());
+  }
+
+  /**
+   * Reads this partition with the given factory instead of the registered one.
+   *
+   * <p>An engine that reads some scans with its own reader and leaves others on the connector's
+   * reader can call this from its own Spark {@code PartitionReaderFactory}. Spark serializes that
+   * factory with each scan's RDD, so the choice is made per scan and doesn't depend on the factory
+   * registered for the whole JVM.
+   *
+   * @param factory the factory that creates the reader context for this partition
+   */
+  public InputPartitionReaderContext<ColumnarBatch> createPartitionReaderContext(
+      PartitionReaderFactory factory) {
+    Preconditions.checkNotNull(factory, "factory");
     SparkMetricsSource sparkMetricsSource = new SparkMetricsSource();
 
     TaskContext.get()
@@ -93,15 +116,19 @@ public class ArrowInputPartitionContext implements InputPartitionContext<Columna
         new ReadRowsHelper(bigQueryReadClientFactory, readRowsRequests, options);
     tracer.startStream();
     Iterator<ReadRowsResponse> readRowsResponses = readRowsHelper.readRows();
-
-    return new ArrowColumnBatchPartitionReaderContext(
+    // This line doesn't request compressed responses or have the option to turn off timestamp
+    // rebasing, so pass the values that match its behavior. The factory signature stays the same as
+    // in 0.45.0 and later.
+    return factory.createReaderContext(
         readRowsResponses,
         serializedArrowSchema,
         readRowsHelper,
         selectedFields,
         tracer,
         userProvidedSchema.toJavaUtil(),
-        options.numBackgroundThreads());
+        options.numBackgroundThreads(),
+        ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED,
+        /* enableTimestampRebase= */ true);
   }
 
   @Override
