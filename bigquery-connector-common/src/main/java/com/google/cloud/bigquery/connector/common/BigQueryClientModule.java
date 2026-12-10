@@ -73,7 +73,8 @@ public class BigQueryClientModule implements com.google.inject.Module {
         config.getCredentialsScopes(),
         proxyConfig.getProxyUri(),
         proxyConfig.getProxyUsername(),
-        proxyConfig.getProxyPassword());
+        proxyConfig.getProxyPassword(),
+        config.getAllowedAccessTokenProviders());
   }
 
   @Provides

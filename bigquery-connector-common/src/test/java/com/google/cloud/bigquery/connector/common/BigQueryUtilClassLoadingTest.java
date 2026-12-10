@@ -21,6 +21,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.auth.Credentials;
+import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -120,6 +121,65 @@ public class BigQueryUtilClassLoadingTest {
   }
 
   @Test
+  public void testCreateVerifiedInstanceWithAllowlistAndContextClassLoader() throws Exception {
+    Thread.currentThread().setContextClassLoader(createHiddenClassLoader());
+
+    AccessTokenProvider provider =
+        BigQueryUtil.createVerifiedInstance(
+            HIDDEN_PROVIDER_CLASS_NAME,
+            AccessTokenProvider.class,
+            ImmutableSet.of(HIDDEN_PROVIDER_CLASS_NAME));
+    assertThat(provider.getAccessToken().getTokenValue()).isEqualTo("hidden-token");
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryUtil.createVerifiedInstance(
+                HIDDEN_PROVIDER_CLASS_NAME, AccessTokenProvider.class, ImmutableSet.of()));
+  }
+
+  @Test
+  public void testLoadClassDoesNotInitializeLoadedClass() throws Exception {
+    String clinitSentinelName = "com.example.hidden.ClinitTrackingClass";
+    String flagProp = "bq.test.clinit.ran." + System.nanoTime();
+    String source =
+        "package com.example.hidden;\n"
+            + "public class ClinitTrackingClass {\n"
+            + "  static { System.setProperty(\""
+            + flagProp
+            + "\", \"true\"); }\n"
+            + "}\n";
+    ClassLoader cl = createClassLoaderWithSource(clinitSentinelName, source);
+    Thread.currentThread().setContextClassLoader(cl);
+    try {
+      Class<?> loaded = BigQueryUtil.loadClass(clinitSentinelName);
+      assertThat(loaded.getName()).isEqualTo(clinitSentinelName);
+      assertThat(System.getProperty(flagProp)).isNull();
+    } finally {
+      System.clearProperty(flagProp);
+    }
+  }
+
+  @Test
+  public void testLoadClassPrefersConnectorClassLoaderOverChildFirstContextClassLoader()
+      throws Exception {
+    // A child-first classloader that tries to shadow FileCredentialsAccessTokenProvider.
+    String shadowSource =
+        "package com.google.cloud.bigquery.connector.common;\n"
+            + "public class FileCredentialsAccessTokenProvider implements AccessTokenProvider {\n"
+            + "  @Override\n"
+            + "  public AccessToken getAccessToken() { return new AccessToken(\"shadow\", null); }\n"
+            + "}\n";
+    ClassLoader childFirstShadowLoader =
+        createChildFirstClassLoader(
+            FileCredentialsAccessTokenProvider.class.getName(), shadowSource);
+    Thread.currentThread().setContextClassLoader(childFirstShadowLoader);
+
+    Class<?> loaded = BigQueryUtil.loadClass(FileCredentialsAccessTokenProvider.class.getName());
+    assertThat(loaded).isSameInstanceAs(FileCredentialsAccessTokenProvider.class);
+  }
+
+  @Test
   public void testVerifySerializationWithClassFromContextClassLoader() throws Exception {
     ClassLoader hiddenClassLoader = createHiddenClassLoader();
     Thread.currentThread().setContextClassLoader(hiddenClassLoader);
@@ -153,17 +213,49 @@ public class BigQueryUtilClassLoadingTest {
   }
 
   private ClassLoader createHiddenClassLoader() throws Exception {
+    return createClassLoaderWithSource(HIDDEN_PROVIDER_CLASS_NAME, HIDDEN_PROVIDER_SOURCE);
+  }
+
+  private ClassLoader createClassLoaderWithSource(String className, String source)
+      throws Exception {
+    File classesDir = compileSource(className, source);
+    return new URLClassLoader(
+        new URL[] {classesDir.toURI().toURL()},
+        BigQueryUtilClassLoadingTest.class.getClassLoader());
+  }
+
+  private ClassLoader createChildFirstClassLoader(String className, String source)
+      throws Exception {
+    File classesDir = compileSource(className, source);
+    return new URLClassLoader(
+        new URL[] {classesDir.toURI().toURL()},
+        BigQueryUtilClassLoadingTest.class.getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.equals(className)) {
+          Class<?> c = findLoadedClass(name);
+          if (c == null) {
+            c = findClass(name);
+          }
+          if (resolve) {
+            resolveClass(c);
+          }
+          return c;
+        }
+        return super.loadClass(name, resolve);
+      }
+    };
+  }
+
+  private File compileSource(String className, String source) throws Exception {
     JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
     assumeTrue("Compiling the test class requires a JDK", compiler != null);
 
     Path sourceFile =
-        temporaryFolder
-            .newFolder("src")
-            .toPath()
-            .resolve(HIDDEN_PROVIDER_CLASS_NAME.replace('.', '/') + ".java");
+        temporaryFolder.newFolder().toPath().resolve(className.replace('.', '/') + ".java");
     Files.createDirectories(sourceFile.getParent());
-    Files.write(sourceFile, HIDDEN_PROVIDER_SOURCE.getBytes(UTF_8));
-    File classesDir = temporaryFolder.newFolder("classes");
+    Files.write(sourceFile, source.getBytes(UTF_8));
+    File classesDir = temporaryFolder.newFolder();
     String classpath =
         classpathEntryOf(AccessTokenProvider.class)
             + File.pathSeparator
@@ -181,9 +273,7 @@ public class BigQueryUtilClassLoadingTest {
             sourceFile.toString());
 
     assertThat(result).isEqualTo(0);
-    return new URLClassLoader(
-        new URL[] {classesDir.toURI().toURL()},
-        BigQueryUtilClassLoadingTest.class.getClassLoader());
+    return classesDir;
   }
 
   private static String classpathEntryOf(Class<?> clazz) throws Exception {

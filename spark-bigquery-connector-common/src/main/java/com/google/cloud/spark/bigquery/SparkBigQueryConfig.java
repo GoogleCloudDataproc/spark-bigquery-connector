@@ -61,6 +61,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.io.Serializable;
@@ -73,6 +74,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
@@ -82,6 +84,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.spark.SparkConf;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.execution.datasources.DataSource;
 import org.apache.spark.sql.internal.SQLConf;
@@ -120,6 +123,31 @@ public class SparkBigQueryConfig
   public static final String IMPERSONATION_FOR_GROUP_PREFIX =
       "gcpImpersonationServiceAccountForGroup.";
 
+  public static final String ACCESS_TOKEN_PROVIDER_OPTION = "gcpAccessTokenProvider";
+  public static final String ACCESS_TOKEN_PROVIDER_CONFIG_OPTION = "gcpAccessTokenProviderConfig";
+  public static final String CREDENTIALS_FILE_OPTION = "credentialsFile";
+  public static final String CREDENTIALS_OPTION = "credentials";
+  public static final String GCP_ACCESS_TOKEN_OPTION = "gcpAccessToken";
+  public static final String ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION =
+      "gcpAccessTokenProviderAllowlist";
+  public static final String RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION =
+      "restrictCredentialOptionsToStaticConf";
+
+  private static final ImmutableSet<String> ALWAYS_STATIC_POLICY_OPTIONS =
+      ImmutableSet.of(
+          ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION,
+          RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
+
+  private static final ImmutableSet<String> RESTRICTABLE_CREDENTIAL_OPTIONS =
+      ImmutableSet.of(
+          ACCESS_TOKEN_PROVIDER_OPTION,
+          ACCESS_TOKEN_PROVIDER_CONFIG_OPTION,
+          CREDENTIALS_FILE_OPTION,
+          CREDENTIALS_OPTION,
+          GCP_ACCESS_TOKEN_OPTION);
+
+  private static final String SPARK_HADOOP_PREFIX = "spark.hadoop.";
+
   public static final String VIEWS_ENABLED_OPTION = "viewsEnabled";
   public static final String USE_AVRO_LOGICAL_TYPES_OPTION = "useAvroLogicalTypes";
   public static final String DATE_PARTITION_PARAM = "datePartition";
@@ -143,6 +171,8 @@ public class SparkBigQueryConfig
 
   static final String GCS_CONFIG_CREDENTIALS_FILE_PROPERTY =
       "google.cloud.auth.service.account.json.keyfile";
+  private static final ImmutableSet<String> RESTRICTABLE_HADOOP_CREDENTIAL_OPTIONS =
+      ImmutableSet.of(GCS_CONFIG_CREDENTIALS_FILE_PROPERTY);
   static final String GCS_CONFIG_PROJECT_ID_PROPERTY = "fs.gs.project.id";
   private static final String READ_DATA_FORMAT_OPTION = "readDataFormat";
   private static final ImmutableList<String> PERMITTED_READ_DATA_FORMATS =
@@ -203,6 +233,8 @@ public class SparkBigQueryConfig
   boolean useParentProjectForMetadataOperations;
   com.google.common.base.Optional<String> accessTokenProviderFQCN;
   com.google.common.base.Optional<String> accessTokenProviderConfig;
+  com.google.common.base.Optional<ImmutableSet<String>> allowedAccessTokenProviders =
+      com.google.common.base.Optional.absent();
   String loggedInUserName;
   Set<String> loggedInUserGroups;
   com.google.common.base.Optional<String> impersonationServiceAccount;
@@ -321,6 +353,7 @@ public class SparkBigQueryConfig
     dataSourceVersion.updateOptionsMap(optionsMap);
     return SparkBigQueryConfig.from(
         ImmutableMap.copyOf(optionsMap),
+        extractStaticSparkConf(spark.sparkContext().getConf()),
         ImmutableMap.copyOf(scalaMapToJavaMap(spark.conf().getAll())),
         spark.sparkContext().hadoopConfiguration(),
         customDefaults,
@@ -346,6 +379,7 @@ public class SparkBigQueryConfig
     return from(
         optionsInput,
         originalGlobalOptions,
+        originalGlobalOptions,
         hadoopConfiguration,
         customDefaults,
         defaultParallelism,
@@ -368,10 +402,63 @@ public class SparkBigQueryConfig
       Optional<StructType> schema,
       boolean tableIsMandatory,
       Optional<TableId> overrideTableId) {
+    return from(
+        optionsInput,
+        originalGlobalOptions,
+        originalGlobalOptions,
+        hadoopConfiguration,
+        customDefaults,
+        defaultParallelism,
+        sqlConf,
+        sparkVersion,
+        schema,
+        tableIsMandatory,
+        overrideTableId);
+  }
+
+  @VisibleForTesting
+  public static SparkBigQueryConfig from(
+      Map<String, String> optionsInput,
+      ImmutableMap<String, String> staticGlobalOptions,
+      ImmutableMap<String, String> originalGlobalOptions,
+      Configuration hadoopConfiguration,
+      ImmutableMap<String, String> customDefaults,
+      int defaultParallelism,
+      SQLConf sqlConf,
+      String sparkVersion,
+      Optional<StructType> schema,
+      boolean tableIsMandatory,
+      Optional<TableId> overrideTableId) {
     SparkBigQueryConfig config = new SparkBigQueryConfig();
 
     ImmutableMap<String, String> options = toLowerCaseKeysMap(optionsInput);
     ImmutableMap<String, String> globalOptions = normalizeConf(originalGlobalOptions);
+
+    // Security policy options are always static-SparkConf-only and cannot be set via per-query
+    // options or modified at runtime via SparkSession conf / SQL SET.
+    rejectDisallowedOptions(options, ALWAYS_STATIC_POLICY_OPTIONS, ImmutableSet.of());
+    rejectRuntimeSessionOverrides(
+        staticGlobalOptions,
+        originalGlobalOptions,
+        ALWAYS_STATIC_POLICY_OPTIONS,
+        ImmutableSet.of());
+    config.allowedAccessTokenProviders =
+        parseAccessTokenProviderAllowlist(
+            getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION));
+    boolean restrictCredentialOptionsToStaticConf =
+        parseStrictBooleanOption(
+            getStaticAdminOption(
+                staticGlobalOptions, RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION),
+            RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
+    if (restrictCredentialOptionsToStaticConf) {
+      rejectDisallowedOptions(
+          options, RESTRICTABLE_CREDENTIAL_OPTIONS, RESTRICTABLE_HADOOP_CREDENTIAL_OPTIONS);
+      rejectRuntimeSessionOverrides(
+          staticGlobalOptions,
+          originalGlobalOptions,
+          RESTRICTABLE_CREDENTIAL_OPTIONS,
+          RESTRICTABLE_HADOOP_CREDENTIAL_OPTIONS);
+    }
     config.sparkBigQueryProxyAndHttpConfig =
         SparkBigQueryProxyAndHttpConfig.from(options, globalOptions, hadoopConfiguration);
     // Issue #247
@@ -449,9 +536,14 @@ public class SparkBigQueryConfig
     config.catalogLocation = getOption(options, "bigquery_location");
     config.useParentProjectForMetadataOperations =
         getAnyBooleanOption(globalOptions, options, "useParentProjectForMetadataOperations", false);
-    config.accessTokenProviderFQCN = getAnyOption(globalOptions, options, "gcpAccessTokenProvider");
+    config.accessTokenProviderFQCN =
+        restrictCredentialOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_OPTION)
+            : getAnyOption(globalOptions, options, ACCESS_TOKEN_PROVIDER_OPTION);
     config.accessTokenProviderConfig =
-        getAnyOption(globalOptions, options, "gcpAccessTokenProviderConfig");
+        restrictCredentialOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION)
+            : getAnyOption(globalOptions, options, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
     try {
       UserGroupInformation ugiCurrentUser = UserGroupInformation.getCurrentUser();
       config.loggedInUserName = ugiCurrentUser.getShortUserName();
@@ -469,12 +561,22 @@ public class SparkBigQueryConfig
         removePrefixFromMapKeys(
             getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
             IMPERSONATION_FOR_GROUP_PREFIX);
-    config.accessToken = getAnyOption(globalOptions, options, "gcpAccessToken");
-    config.credentialsKey = getAnyOption(globalOptions, options, "credentials");
+    config.accessToken =
+        restrictCredentialOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, GCP_ACCESS_TOKEN_OPTION)
+            : getAnyOption(globalOptions, options, GCP_ACCESS_TOKEN_OPTION);
+    config.credentialsKey =
+        restrictCredentialOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, CREDENTIALS_OPTION)
+            : getAnyOption(globalOptions, options, CREDENTIALS_OPTION);
+    com.google.common.base.Optional<String> credentialsFileOption =
+        restrictCredentialOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, CREDENTIALS_FILE_OPTION)
+            : getAnyOption(globalOptions, options, CREDENTIALS_FILE_OPTION);
     config.credentialsFile =
         fromJavaUtil(
             firstPresent(
-                getAnyOption(globalOptions, options, "credentialsFile").toJavaUtil(),
+                credentialsFileOption.toJavaUtil(),
                 com.google.common.base.Optional.fromNullable(
                         hadoopConfiguration.get(GCS_CONFIG_CREDENTIALS_FILE_PROPERTY))
                     .toJavaUtil()));
@@ -862,6 +964,160 @@ public class SparkBigQueryConfig
     return ImmutableMap.copyOf(result);
   }
 
+  @VisibleForTesting
+  static ImmutableMap<String, String> extractStaticSparkConf(@Nullable SparkConf sparkConf) {
+    if (sparkConf == null) {
+      return ImmutableMap.of();
+    }
+    Map<String, String> result = new LinkedHashMap<>();
+    for (scala.Tuple2<String, String> entry : sparkConf.getAll()) {
+      if (entry._1() != null && entry._2() != null) {
+        result.put(entry._1(), entry._2());
+      }
+    }
+    return ImmutableMap.copyOf(result);
+  }
+
+  private static void rejectDisallowedOptions(
+      ImmutableMap<String, String> lowerCaseOptions,
+      Set<String> restrictedKeys,
+      Set<String> restrictedHadoopKeys) {
+    for (String key : restrictedKeys) {
+      String lowerKey = key.toLowerCase(Locale.ROOT);
+      String lowerPrefixedKey = (CONF_PREFIX + key).toLowerCase(Locale.ROOT);
+      if (lowerCaseOptions.containsKey(lowerKey)
+          || lowerCaseOptions.containsKey(lowerPrefixedKey)) {
+        throw new IllegalArgumentException(
+            format(
+                "Option '%s' cannot be set via per-query options or table properties. Configure"
+                    + " '%s%s' in static Spark configuration (spark-defaults.conf or"
+                    + " spark-submit --conf).",
+                key, CONF_PREFIX, key));
+      }
+    }
+    for (String hadoopKey : restrictedHadoopKeys) {
+      if (lowerCaseOptions.containsKey(hadoopKey.toLowerCase(Locale.ROOT))) {
+        throw new IllegalArgumentException(
+            format(
+                "Option '%s' cannot be set via per-query options or table properties. Configure it"
+                    + " in static Spark or Hadoop configuration.",
+                hadoopKey));
+      }
+    }
+  }
+
+  private static void rejectRuntimeSessionOverrides(
+      ImmutableMap<String, String> staticConf,
+      ImmutableMap<String, String> sessionConf,
+      Set<String> restrictedKeys,
+      Set<String> restrictedHadoopKeys) {
+    ImmutableSet.Builder<String> protectedLowerKeysBuilder = ImmutableSet.builder();
+    for (String key : restrictedKeys) {
+      protectedLowerKeysBuilder.add(key.toLowerCase(Locale.ROOT));
+      protectedLowerKeysBuilder.add((CONF_PREFIX + key).toLowerCase(Locale.ROOT));
+    }
+    for (String hadoopKey : restrictedHadoopKeys) {
+      protectedLowerKeysBuilder.add(hadoopKey.toLowerCase(Locale.ROOT));
+      protectedLowerKeysBuilder.add((SPARK_HADOOP_PREFIX + hadoopKey).toLowerCase(Locale.ROOT));
+    }
+    ImmutableSet<String> protectedLowerKeys = protectedLowerKeysBuilder.build();
+
+    Map<String, String> lowerStaticConf = new HashMap<>();
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      if (entry.getKey() != null) {
+        lowerStaticConf.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+      }
+    }
+
+    for (Map.Entry<String, String> entry : sessionConf.entrySet()) {
+      String key = entry.getKey();
+      if (key == null) {
+        continue;
+      }
+      String lowerKey = key.toLowerCase(Locale.ROOT);
+      if (protectedLowerKeys.contains(lowerKey)
+          && (!lowerStaticConf.containsKey(lowerKey)
+              || !Objects.equals(lowerStaticConf.get(lowerKey), entry.getValue()))) {
+        throw new IllegalArgumentException(
+            format(
+                "Configuration '%s' cannot be set or modified at runtime via SparkSession conf"
+                    + " or SQL SET. Configure it in static Spark configuration"
+                    + " (spark-defaults.conf or spark-submit --conf).",
+                key));
+      }
+    }
+  }
+
+  private static com.google.common.base.Optional<String> getStaticAdminOption(
+      ImmutableMap<String, String> staticConf, String canonicalKey) {
+    com.google.common.base.Optional<String> prefixed =
+        findSingleCaseInsensitiveValue(
+            staticConf,
+            (CONF_PREFIX + canonicalKey).toLowerCase(Locale.ROOT),
+            CONF_PREFIX + canonicalKey);
+    if (prefixed.isPresent()) {
+      return prefixed;
+    }
+    return findSingleCaseInsensitiveValue(
+        staticConf, canonicalKey.toLowerCase(Locale.ROOT), canonicalKey);
+  }
+
+  private static com.google.common.base.Optional<String> findSingleCaseInsensitiveValue(
+      ImmutableMap<String, String> staticConf, String lowerTargetKey, String displayKey) {
+    String matchedValue = null;
+    boolean found = false;
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      if (entry.getKey() != null
+          && entry.getKey().toLowerCase(Locale.ROOT).equals(lowerTargetKey)) {
+        if (found && !Objects.equals(matchedValue, entry.getValue())) {
+          throw new IllegalArgumentException(
+              format("Conflicting static Spark configuration entries for '%s'", displayKey));
+        }
+        matchedValue = entry.getValue();
+        found = true;
+      }
+    }
+    return found
+        ? com.google.common.base.Optional.fromNullable(matchedValue)
+        : com.google.common.base.Optional.absent();
+  }
+
+  private static boolean parseStrictBooleanOption(
+      com.google.common.base.Optional<String> rawValue, String optionName) {
+    if (!rawValue.isPresent()) {
+      return false;
+    }
+    String normalized = rawValue.get().trim().toLowerCase(Locale.ROOT);
+    if ("true".equals(normalized)) {
+      return true;
+    }
+    if ("false".equals(normalized)) {
+      return false;
+    }
+    throw new IllegalArgumentException(
+        format(
+            "Invalid boolean value '%s' for '%s%s'; expected 'true' or 'false'",
+            rawValue.get(), CONF_PREFIX, optionName));
+  }
+
+  private static com.google.common.base.Optional<ImmutableSet<String>>
+      parseAccessTokenProviderAllowlist(com.google.common.base.Optional<String> rawAllowlist) {
+    if (!rawAllowlist.isPresent()) {
+      return com.google.common.base.Optional.absent();
+    }
+    List<String> entries = splitOnComma(rawAllowlist.get());
+    for (String entry : entries) {
+      if (!BigQueryUtil.isValidClassName(entry)) {
+        throw new IllegalArgumentException(
+            format(
+                "Invalid class name '%s' in %s%s. Only exact fully qualified class names are"
+                    + " permitted.",
+                entry, CONF_PREFIX, ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION));
+      }
+    }
+    return com.google.common.base.Optional.of(ImmutableSet.copyOf(entries));
+  }
+
   public Credentials createCredentials() {
 
     return new BigQueryCredentialsSupplier(
@@ -878,7 +1134,8 @@ public class SparkBigQueryConfig
             credentialsScopes.toJavaUtil(),
             sparkBigQueryProxyAndHttpConfig.getProxyUri(),
             sparkBigQueryProxyAndHttpConfig.getProxyUsername(),
-            sparkBigQueryProxyAndHttpConfig.getProxyPassword())
+            sparkBigQueryProxyAndHttpConfig.getProxyPassword(),
+            getAllowedAccessTokenProviders())
         .getCredentials();
   }
 
@@ -945,6 +1202,13 @@ public class SparkBigQueryConfig
   @Override
   public Optional<String> getAccessTokenProviderConfig() {
     return accessTokenProviderConfig.toJavaUtil();
+  }
+
+  @Override
+  public Optional<Set<String>> getAllowedAccessTokenProviders() {
+    return allowedAccessTokenProviders.isPresent()
+        ? Optional.of(allowedAccessTokenProviders.get())
+        : Optional.empty();
   }
 
   @Override

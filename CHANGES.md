@@ -2,6 +2,13 @@
 
 ## Next
 
+* PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
+  initialization and constructor execution (`CWE-470`) by deferring class initialization
+  (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before
+  instantiation, preferring the connector class loader over the thread context class loader, and
+  fixing the inheritance error message format string. Also add opt-in static `SparkConf`
+  multi-tenant hardening options (`spark.datasource.bigquery.restrictCredentialOptionsToStaticConf`
+  and `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist`).
 * PR #1598: Enforce the `gs://` scheme for `temporaryGcsBucket` and `persistentGcsBucket`,
   give `persistentGcsBucket` precedence over `temporaryGcsBucket` (and the
   `fs.gs.system.bucket` default), and skip intermediate GCS data cleanup whenever
