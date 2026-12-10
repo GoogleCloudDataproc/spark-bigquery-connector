@@ -678,7 +678,7 @@ word-break:break-word
    <td>The GCS bucket that temporarily holds the data before it is loaded to
        BigQuery. Required unless set in the Spark configuration
        (<code>spark.conf.set(...)</code>).
-       <br/>Defaults to the `fs.gs.system.bucket` if exists, for example on Google Cloud Dataproc clusters, starting version 0.42.0.
+       <br/>Defaults to the `fs.gs.system.bucket` if exists (when <code>persistentGcsBucket</code> is not set), for example on Google Cloud Dataproc clusters, starting version 0.42.0.
        <br/><i>Supported only by the `INDIRECT` write method.</i>
    </td>
    <td>Write</td>
@@ -687,8 +687,8 @@ word-break:break-word
    <td><code>persistentGcsBucket</code>
    </td>
    <td>The GCS bucket that holds the data before it is loaded to
-       BigQuery. If informed, the data won't be deleted after write data
-       into BigQuery.
+       BigQuery. If informed, it takes precedence over <code>temporaryGcsBucket</code>
+       and the data won't be deleted after write data into BigQuery.
        <br/><i>Supported only by the `INDIRECT` write method.</i>
    </td>
    <td>Write</td>

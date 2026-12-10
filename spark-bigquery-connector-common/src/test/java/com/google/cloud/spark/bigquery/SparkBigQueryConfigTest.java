@@ -1463,6 +1463,43 @@ public class SparkBigQueryConfigTest {
   }
 
   @Test
+  public void testSystemBucketNotUsedWhenPersistentGcsBucketIsSet() {
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.system.bucket", "system-bucket");
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(withParameter("persistentGcsBucket", "persistent-bucket")),
+            emptyMap, // allConf
+            conf,
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+    assertThat(config.getPersistentGcsBucket()).hasValue("persistent-bucket");
+    assertThat(config.getTemporaryGcsBucket()).isEmpty();
+  }
+
+  @Test
+  public void testSystemBucketWithGsPrefixStripped() {
+    Configuration conf = new Configuration();
+    conf.set("fs.gs.system.bucket", "gs://system-bucket");
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(defaultOptions),
+            emptyMap, // allConf
+            conf,
+            emptyMap, // customDefaults
+            1,
+            new SQLConf(),
+            sparkVersion,
+            /* schema */ Optional.empty(),
+            /* tableIsMandatory */ true);
+    assertThat(config.getTemporaryGcsBucket()).hasValue("system-bucket");
+  }
+
+  @Test
   public void testLoadFromQueryConfig() {
     SparkBigQueryConfig config =
         SparkBigQueryConfig.from(
