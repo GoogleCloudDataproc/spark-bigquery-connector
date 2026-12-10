@@ -3,13 +3,14 @@
 ## Next
 
 * PR #1596: View reads now materialize the same way as query reads: into an anonymous temporary
-  table when
-  `materializationDataset` is not set, and into `materializationDataset` (in `materializationProject`
-  or the parent project) when it is set. This lets the connector read views in datasets where it
-  cannot create tables, such as public datasets. Reading a view whose results exceed 10 GB now
-  requires `materializationDataset`. The new `alwaysUseAnonymousMaterializationDataset` read option
-  makes query and view reads always use anonymous temporary tables.
-
+  table when `materializationDataset` is not set, and into `materializationDataset` (in
+  `materializationProject` or the parent project) when it is set. This lets the connector read views
+  in datasets where it cannot create tables, such as public datasets. Reading a view whose results
+  exceed 10 GB now requires `materializationDataset`. The new
+  `alwaysUseAnonymousMaterializationDataset` read option makes query and view reads always use
+  anonymous temporary tables.
+* PR #1568: View materialization queries now place the `FOR SYSTEM_TIME AS OF` clause before
+  `WHERE`, so reading a view with both `snapshotTimeMillis` and a pushed-down filter succeeds.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
   `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
   configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
