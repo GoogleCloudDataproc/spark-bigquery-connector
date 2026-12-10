@@ -17,7 +17,6 @@ package com.google.cloud.bigquery.connector.common;
 
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.createVerifiedInstance;
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.verifySerialization;
-import static com.google.common.base.Strings.isNullOrEmpty;
 
 import com.google.api.client.util.Base64;
 import com.google.auth.Credentials;
@@ -174,6 +173,11 @@ public class BigQueryCredentialsSupplier {
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
 
+    validateImpersonationServiceAccounts(
+        impersonationServiceAccountsForUsers,
+        impersonationServiceAccountsForGroups,
+        impersonationServiceAccount);
+
     Optional<String> serviceAccountToImpersonate =
         Stream.of(
                 () ->
@@ -190,7 +194,6 @@ public class BigQueryCredentialsSupplier {
             .map(Supplier::get)
             .filter(Optional::isPresent)
             .map(Optional::get)
-            .filter(sa -> !isNullOrEmpty(sa))
             .findFirst();
 
     HttpTransportFactory httpTransportFactory =
@@ -200,10 +203,44 @@ public class BigQueryCredentialsSupplier {
         sa ->
             ImpersonatedCredentials.newBuilder()
                 .setSourceCredentials(sourceCredentials)
-                .setTargetPrincipal(serviceAccountToImpersonate.get())
+                .setTargetPrincipal(sa)
                 .setScopes(ImmutableList.of(CLOUD_PLATFORM_SCOPE))
                 .setHttpTransportFactory(httpTransportFactory)
                 .build());
+  }
+
+  private static void validateImpersonationServiceAccounts(
+      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
+      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
+      Optional<String> impersonationServiceAccount) {
+    if (impersonationServiceAccount.isPresent()
+        && impersonationServiceAccount.get().trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          "Impersonation service account must not be empty or blank.");
+    }
+    validateImpersonationMapping(impersonationServiceAccountsForUsers, "user");
+    validateImpersonationMapping(impersonationServiceAccountsForGroups, "group");
+  }
+
+  private static void validateImpersonationMapping(
+      Optional<Map<String, String>> mapping, String targetType) {
+    if (!mapping.isPresent()) {
+      return;
+    }
+    for (Map.Entry<String, String> entry : mapping.get().entrySet()) {
+      String key = entry.getKey();
+      String value = entry.getValue();
+      if (key == null || key.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format("Impersonation %s name must be non-empty.", targetType));
+      }
+      if (value == null || value.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Impersonation service account for %s '%s' must not be empty or blank.",
+                targetType, key));
+      }
+    }
   }
 
   private static Optional<String> getServiceAccountToImpersonateByKeys(

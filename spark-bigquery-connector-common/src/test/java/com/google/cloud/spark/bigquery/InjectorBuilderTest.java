@@ -175,4 +175,52 @@ public class InjectorBuilderTest {
       spark.conf().unset("spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf");
     }
   }
+
+  @Test
+  public void testRuntimeImpersonationPolicyAndBlankOptionRejected() {
+    SparkSession spark =
+        SparkSession.builder()
+            .master("local[1]")
+            .appName("impersonation-security-test")
+            .getOrCreate()
+            .newSession();
+
+    // Blank impersonation option must fail closed rather than falling back to default credentials.
+    Injector blankInjector =
+        new InjectorBuilder()
+            .withSpark(spark)
+            .withOptions(ImmutableMap.of("table", "foo.bar", "gcpImpersonationServiceAccount", ""))
+            .build();
+    RuntimeException blankError =
+        assertThrows(
+            RuntimeException.class, () -> blankInjector.getInstance(SparkBigQueryConfig.class));
+    assertThat(
+            Throwables.getCausalChain(blankError).stream()
+                .map(Throwable::getMessage)
+                .filter(msg -> msg != null && msg.contains("must not be empty or blank"))
+                .findFirst())
+        .isPresent();
+
+    // Impersonation policy option cannot be set via runtime spark.conf().set(...) / SQL SET.
+    spark.conf().set("spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf", "false");
+    try {
+      Injector policyInjector =
+          new InjectorBuilder()
+              .withSpark(spark)
+              .withOptions(ImmutableMap.of("table", "foo.bar"))
+              .build();
+      RuntimeException policyError =
+          assertThrows(
+              RuntimeException.class, () -> policyInjector.getInstance(SparkBigQueryConfig.class));
+      assertThat(
+              Throwables.getCausalChain(policyError).stream()
+                  .map(Throwable::getMessage)
+                  .filter(
+                      msg -> msg != null && msg.contains("cannot be set or modified at runtime"))
+                  .findFirst())
+          .isPresent();
+    } finally {
+      spark.conf().unset("spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf");
+    }
+  }
 }

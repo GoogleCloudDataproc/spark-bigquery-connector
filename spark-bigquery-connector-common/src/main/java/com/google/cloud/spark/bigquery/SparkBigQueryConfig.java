@@ -138,12 +138,15 @@ public class SparkBigQueryConfig
   public static final String BIGQUERY_STORAGE_GRPC_ENDPOINT_OPTION = "bigQueryStorageGrpcEndpoint";
   public static final String RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION =
       "restrictEndpointAndProxyOptionsToStaticConf";
+  public static final String RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION =
+      "restrictImpersonationOptionsToStaticConf";
 
   private static final ImmutableSet<String> ALWAYS_STATIC_POLICY_OPTIONS =
       ImmutableSet.of(
           ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION,
           RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION,
-          RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION);
+          RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION,
+          RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION);
 
   private static final ImmutableSet<String> RESTRICTABLE_CREDENTIAL_OPTIONS =
       ImmutableSet.of(
@@ -166,6 +169,12 @@ public class SparkBigQueryConfig
           SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_ADDRESS_PROPERTY,
           SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_USERNAME_PROPERTY,
           SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_PASSWORD_PROPERTY);
+
+  private static final ImmutableSet<String> RESTRICTABLE_IMPERSONATION_OPTIONS =
+      ImmutableSet.of(IMPERSONATION_GLOBAL);
+
+  private static final ImmutableSet<String> RESTRICTABLE_IMPERSONATION_PREFIXES =
+      ImmutableSet.of(IMPERSONATION_FOR_USER_PREFIX, IMPERSONATION_FOR_GROUP_PREFIX);
 
   private static final String SPARK_HADOOP_PREFIX = "spark.hadoop.";
 
@@ -494,6 +503,24 @@ public class SparkBigQueryConfig
           RESTRICTABLE_ENDPOINT_AND_PROXY_OPTIONS,
           RESTRICTABLE_HADOOP_PROXY_OPTIONS);
     }
+    boolean restrictImpersonationOptionsToStaticConf =
+        parseStrictBooleanOption(
+            getStaticAdminOption(
+                staticGlobalOptions, RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION),
+            RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION);
+    if (restrictImpersonationOptionsToStaticConf) {
+      rejectDisallowedOptions(
+          options,
+          RESTRICTABLE_IMPERSONATION_OPTIONS,
+          RESTRICTABLE_IMPERSONATION_PREFIXES,
+          ImmutableSet.of());
+      rejectRuntimeSessionOverrides(
+          staticGlobalOptions,
+          originalGlobalOptions,
+          RESTRICTABLE_IMPERSONATION_OPTIONS,
+          RESTRICTABLE_IMPERSONATION_PREFIXES,
+          ImmutableSet.of());
+    }
     config.sparkBigQueryProxyAndHttpConfig =
         restrictEndpointAndProxyOptionsToStaticConf
             ? SparkBigQueryProxyAndHttpConfig.from(
@@ -601,15 +628,26 @@ public class SparkBigQueryConfig
       throw new BigQueryConnectorException(
           "Failed to get the UserGroupInformation current user", e);
     }
-    config.impersonationServiceAccount = getAnyOption(globalOptions, options, IMPERSONATION_GLOBAL);
+    config.impersonationServiceAccount =
+        restrictImpersonationOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, IMPERSONATION_GLOBAL)
+            : getAnyOption(globalOptions, options, IMPERSONATION_GLOBAL);
     config.impersonationServiceAccountsForUsers =
-        removePrefixFromMapKeys(
-            getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
-            IMPERSONATION_FOR_USER_PREFIX);
+        restrictImpersonationOptionsToStaticConf
+            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_USER_PREFIX)
+            : removePrefixFromMapKeys(
+                getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
+                IMPERSONATION_FOR_USER_PREFIX);
     config.impersonationServiceAccountsForGroups =
-        removePrefixFromMapKeys(
-            getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
-            IMPERSONATION_FOR_GROUP_PREFIX);
+        restrictImpersonationOptionsToStaticConf
+            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_GROUP_PREFIX)
+            : removePrefixFromMapKeys(
+                getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
+                IMPERSONATION_FOR_GROUP_PREFIX);
+    validateImpersonationOptions(
+        config.impersonationServiceAccount,
+        config.impersonationServiceAccountsForUsers,
+        config.impersonationServiceAccountsForGroups);
     config.accessToken =
         restrictCredentialOptionsToStaticConf
             ? getStaticAdminOption(staticGlobalOptions, GCP_ACCESS_TOKEN_OPTION)
@@ -1037,6 +1075,15 @@ public class SparkBigQueryConfig
       ImmutableMap<String, String> lowerCaseOptions,
       Set<String> restrictedKeys,
       Set<String> restrictedHadoopKeys) {
+    rejectDisallowedOptions(
+        lowerCaseOptions, restrictedKeys, ImmutableSet.of(), restrictedHadoopKeys);
+  }
+
+  private static void rejectDisallowedOptions(
+      ImmutableMap<String, String> lowerCaseOptions,
+      Set<String> restrictedKeys,
+      Set<String> restrictedPrefixes,
+      Set<String> restrictedHadoopKeys) {
     for (String key : restrictedKeys) {
       String lowerKey = key.toLowerCase(Locale.ROOT);
       String lowerPrefixedKey = (CONF_PREFIX + key).toLowerCase(Locale.ROOT);
@@ -1050,6 +1097,7 @@ public class SparkBigQueryConfig
                 key, CONF_PREFIX, key));
       }
     }
+    rejectDisallowedPrefixOptions(lowerCaseOptions, restrictedPrefixes);
     for (String hadoopKey : restrictedHadoopKeys) {
       if (lowerCaseOptions.containsKey(hadoopKey.toLowerCase(Locale.ROOT))) {
         throw new IllegalArgumentException(
@@ -1061,44 +1109,238 @@ public class SparkBigQueryConfig
     }
   }
 
+  private static void rejectDisallowedPrefixOptions(
+      ImmutableMap<String, String> lowerCaseOptions, Set<String> restrictedPrefixes) {
+    for (String prefix : restrictedPrefixes) {
+      String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+      String lowerPrefixedPrefix = (CONF_PREFIX + prefix).toLowerCase(Locale.ROOT);
+      for (String optionKey : lowerCaseOptions.keySet()) {
+        String suffix = extractMatchedSuffix(optionKey, lowerPrefix, lowerPrefixedPrefix);
+        if (suffix != null) {
+          String canonicalKey = prefix + suffix;
+          throw new IllegalArgumentException(
+              format(
+                  "Option '%s' cannot be set via per-query options or table properties. Configure"
+                      + " '%s%s' in static Spark configuration (spark-defaults.conf or"
+                      + " spark-submit --conf).",
+                  canonicalKey, CONF_PREFIX, canonicalKey));
+        }
+      }
+    }
+  }
+
+  private static @Nullable String extractMatchedSuffix(
+      String optionKey, String lowerPrefix, String lowerPrefixedPrefix) {
+    if (optionKey.startsWith(lowerPrefix)) {
+      return optionKey.substring(lowerPrefix.length());
+    }
+    if (optionKey.startsWith(lowerPrefixedPrefix)) {
+      return optionKey.substring(lowerPrefixedPrefix.length());
+    }
+    return null;
+  }
+
   private static void rejectRuntimeSessionOverrides(
       ImmutableMap<String, String> staticConf,
       ImmutableMap<String, String> sessionConf,
       Set<String> restrictedKeys,
       Set<String> restrictedHadoopKeys) {
-    ImmutableSet.Builder<String> protectedLowerKeysBuilder = ImmutableSet.builder();
-    for (String key : restrictedKeys) {
-      protectedLowerKeysBuilder.add(key.toLowerCase(Locale.ROOT));
-      protectedLowerKeysBuilder.add((CONF_PREFIX + key).toLowerCase(Locale.ROOT));
-    }
-    for (String hadoopKey : restrictedHadoopKeys) {
-      protectedLowerKeysBuilder.add(hadoopKey.toLowerCase(Locale.ROOT));
-      protectedLowerKeysBuilder.add((SPARK_HADOOP_PREFIX + hadoopKey).toLowerCase(Locale.ROOT));
-    }
-    ImmutableSet<String> protectedLowerKeys = protectedLowerKeysBuilder.build();
+    rejectRuntimeSessionOverrides(
+        staticConf, sessionConf, restrictedKeys, ImmutableSet.of(), restrictedHadoopKeys);
+  }
 
-    Map<String, String> lowerStaticConf = new HashMap<>();
-    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
-      if (entry.getKey() != null) {
-        lowerStaticConf.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
-      }
-    }
+  private static void rejectRuntimeSessionOverrides(
+      ImmutableMap<String, String> staticConf,
+      ImmutableMap<String, String> sessionConf,
+      Set<String> restrictedKeys,
+      Set<String> restrictedPrefixes,
+      Set<String> restrictedHadoopKeys) {
+    ImmutableSet<String> protectedLowerKeys =
+        buildProtectedLowerKeys(restrictedKeys, restrictedHadoopKeys);
+    ImmutableSet<String> protectedLowerPrefixes = buildProtectedLowerPrefixes(restrictedPrefixes);
+    Map<String, String> lowerStaticConf = toLowerCaseKeyMapAllowingNulls(staticConf);
+    Map<String, String> normalizedStaticPrefixConf =
+        buildNormalizedStaticPrefixConf(staticConf, protectedLowerPrefixes);
 
     for (Map.Entry<String, String> entry : sessionConf.entrySet()) {
       String key = entry.getKey();
       if (key == null) {
         continue;
       }
-      String lowerKey = key.toLowerCase(Locale.ROOT);
-      if (protectedLowerKeys.contains(lowerKey)
-          && (!lowerStaticConf.containsKey(lowerKey)
-              || !Objects.equals(lowerStaticConf.get(lowerKey), entry.getValue()))) {
+      if (isRuntimeExactKeyOverride(key, entry.getValue(), protectedLowerKeys, lowerStaticConf)
+          || isRuntimePrefixOverride(
+              key, entry.getValue(), protectedLowerPrefixes, normalizedStaticPrefixConf)) {
         throw new IllegalArgumentException(
             format(
                 "Configuration '%s' cannot be set or modified at runtime via SparkSession conf"
                     + " or SQL SET. Configure it in static Spark configuration"
                     + " (spark-defaults.conf or spark-submit --conf).",
                 key));
+      }
+    }
+  }
+
+  private static ImmutableSet<String> buildProtectedLowerKeys(
+      Set<String> restrictedKeys, Set<String> restrictedHadoopKeys) {
+    ImmutableSet.Builder<String> builder = ImmutableSet.builder();
+    for (String key : restrictedKeys) {
+      builder.add(key.toLowerCase(Locale.ROOT));
+      builder.add((CONF_PREFIX + key).toLowerCase(Locale.ROOT));
+    }
+    for (String hadoopKey : restrictedHadoopKeys) {
+      builder.add(hadoopKey.toLowerCase(Locale.ROOT));
+      builder.add((SPARK_HADOOP_PREFIX + hadoopKey).toLowerCase(Locale.ROOT));
+    }
+    return builder.build();
+  }
+
+  private static ImmutableSet<String> buildProtectedLowerPrefixes(Set<String> restrictedPrefixes) {
+    ImmutableSet.Builder<String> builder = ImmutableSet.builder();
+    for (String prefix : restrictedPrefixes) {
+      builder.add(prefix.toLowerCase(Locale.ROOT));
+      builder.add((CONF_PREFIX + prefix).toLowerCase(Locale.ROOT));
+    }
+    return builder.build();
+  }
+
+  private static Map<String, String> toLowerCaseKeyMapAllowingNulls(
+      ImmutableMap<String, String> staticConf) {
+    Map<String, String> lowerStaticConf = new HashMap<>();
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      if (entry.getKey() != null) {
+        lowerStaticConf.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+      }
+    }
+    return lowerStaticConf;
+  }
+
+  private static Map<String, String> buildNormalizedStaticPrefixConf(
+      ImmutableMap<String, String> staticConf, Set<String> protectedLowerPrefixes) {
+    if (protectedLowerPrefixes.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    Map<String, String> normalizedStaticPrefixConf = new HashMap<>();
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      String key = entry.getKey();
+      if (key == null) {
+        continue;
+      }
+      String normalizedPrefixKey = normalizeProtectedPrefixKey(key, protectedLowerPrefixes);
+      if (normalizedPrefixKey == null) {
+        continue;
+      }
+      if (normalizedStaticPrefixConf.containsKey(normalizedPrefixKey)
+          && !Objects.equals(
+              normalizedStaticPrefixConf.get(normalizedPrefixKey), entry.getValue())) {
+        throw new IllegalArgumentException(
+            format("Conflicting static Spark configuration entries for '%s'", key));
+      }
+      normalizedStaticPrefixConf.put(normalizedPrefixKey, entry.getValue());
+    }
+    return normalizedStaticPrefixConf;
+  }
+
+  private static boolean isRuntimeExactKeyOverride(
+      String key,
+      String value,
+      Set<String> protectedLowerKeys,
+      Map<String, String> lowerStaticConf) {
+    String lowerKey = key.toLowerCase(Locale.ROOT);
+    return protectedLowerKeys.contains(lowerKey)
+        && (!lowerStaticConf.containsKey(lowerKey)
+            || !Objects.equals(lowerStaticConf.get(lowerKey), value));
+  }
+
+  private static boolean isRuntimePrefixOverride(
+      String key,
+      String value,
+      Set<String> protectedLowerPrefixes,
+      Map<String, String> normalizedStaticPrefixConf) {
+    if (protectedLowerPrefixes.isEmpty()) {
+      return false;
+    }
+    String normalizedPrefixKey = normalizeProtectedPrefixKey(key, protectedLowerPrefixes);
+    return normalizedPrefixKey != null
+        && (!normalizedStaticPrefixConf.containsKey(normalizedPrefixKey)
+            || !Objects.equals(normalizedStaticPrefixConf.get(normalizedPrefixKey), value));
+  }
+
+  // Normalizes only the protected prefix to lowercase while preserving suffix case (such as
+  // usernames and group names in impersonation options).
+  private static @Nullable String normalizeProtectedPrefixKey(
+      String key, Set<String> protectedLowerPrefixes) {
+    String lowerKey = key.toLowerCase(Locale.ROOT);
+    for (String lowerPrefix : protectedLowerPrefixes) {
+      if (lowerKey.startsWith(lowerPrefix)) {
+        return lowerPrefix + key.substring(lowerPrefix.length());
+      }
+    }
+    return null;
+  }
+
+  private static com.google.common.base.Optional<Map<String, String>>
+      getStaticAdminOptionsWithPrefix(
+          ImmutableMap<String, String> staticConf, String canonicalPrefix) {
+    Map<String, String> unprefixed =
+        findCaseInsensitivePrefixEntries(
+            staticConf, canonicalPrefix.toLowerCase(Locale.ROOT), canonicalPrefix);
+    Map<String, String> prefixed =
+        findCaseInsensitivePrefixEntries(
+            staticConf,
+            (CONF_PREFIX + canonicalPrefix).toLowerCase(Locale.ROOT),
+            CONF_PREFIX + canonicalPrefix);
+    Map<String, String> result = new HashMap<>(unprefixed);
+    result.putAll(prefixed);
+    return com.google.common.base.Optional.of(result);
+  }
+
+  private static Map<String, String> findCaseInsensitivePrefixEntries(
+      ImmutableMap<String, String> staticConf, String lowerTargetPrefix, String displayPrefix) {
+    Map<String, String> entries = new HashMap<>();
+    for (Map.Entry<String, String> entry : staticConf.entrySet()) {
+      String key = entry.getKey();
+      if (key != null && key.toLowerCase(Locale.ROOT).startsWith(lowerTargetPrefix)) {
+        String suffix = key.substring(lowerTargetPrefix.length());
+        if (entries.containsKey(suffix) && !Objects.equals(entries.get(suffix), entry.getValue())) {
+          throw new IllegalArgumentException(
+              format(
+                  "Conflicting static Spark configuration entries for '%s%s'",
+                  displayPrefix, suffix));
+        }
+        entries.put(suffix, entry.getValue());
+      }
+    }
+    return entries;
+  }
+
+  private static void validateImpersonationOptions(
+      com.google.common.base.Optional<String> globalImpersonationAccount,
+      com.google.common.base.Optional<Map<String, String>> userImpersonationAccounts,
+      com.google.common.base.Optional<Map<String, String>> groupImpersonationAccounts) {
+    if (globalImpersonationAccount.isPresent()
+        && globalImpersonationAccount.get().trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          format("Option '%s' must not be empty or blank.", IMPERSONATION_GLOBAL));
+    }
+    validateImpersonationMap(userImpersonationAccounts, IMPERSONATION_FOR_USER_PREFIX);
+    validateImpersonationMap(groupImpersonationAccounts, IMPERSONATION_FOR_GROUP_PREFIX);
+  }
+
+  private static void validateImpersonationMap(
+      com.google.common.base.Optional<Map<String, String>> impersonationAccounts, String prefix) {
+    if (!impersonationAccounts.isPresent()) {
+      return;
+    }
+    for (Map.Entry<String, String> entry : impersonationAccounts.get().entrySet()) {
+      String targetName = entry.getKey();
+      String serviceAccount = entry.getValue();
+      if (targetName == null || targetName.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            format("Option '%s' must specify a non-empty user or group name.", prefix));
+      }
+      if (serviceAccount == null || serviceAccount.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            format("Option '%s%s' must not be empty or blank.", prefix, targetName));
       }
     }
   }

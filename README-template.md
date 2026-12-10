@@ -1528,10 +1528,15 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
   precedence over the service account associated with the group name for a matching user and group,
   which in turn will take precedence over default service account impersonation.
 
+  Empty or blank user/group names and service account values are rejected with
+  `IllegalArgumentException` rather than falling back to default credentials.
+
   **Note:** Connector-level service account impersonation is intended for cooperative multi-tenant
   environments where workloads are trusted. Because Spark jobs run in the same JVM as the connector
   and can override connector options, do not rely on these properties as a security boundary
-  against untrusted code. For untrusted multi-tenant clusters on Dataproc, use
+  against untrusted code. On shared SQL servers, administrators can restrict impersonation options
+  to static `SparkConf` via `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf`.
+  For untrusted multi-tenant clusters on Dataproc, use
   [Dataproc Secure Multi-tenancy](https://docs.cloud.google.com/managed-spark/docs/concepts/iam/sa-multi-tenancy).
 
 * For a simpler application, where access token refresh is not required, another alternative is to pass the access token
@@ -1552,10 +1557,11 @@ other JVM language such as Scala or Kotlin. The jar containing the implementatio
 #### Multi-Tenant Security Hardening
 
 On shared multi-tenant SQL servers (such as Spark Thrift Server, Apache Kyuubi, or Spark Connect),
-administrators can lock down credential, endpoint, proxy, and custom `AccessTokenProvider` options
-using static Spark configuration (`spark-defaults.conf` or `spark-submit --conf`). These policy
-properties are read exclusively from static `SparkConf` and cannot be set or modified via per-query
-`OPTIONS`, table properties, or runtime `SET` / `spark.conf.set`:
+administrators can lock down credential, service account impersonation, endpoint, proxy, and custom
+`AccessTokenProvider` options using static Spark configuration (`spark-defaults.conf` or
+`spark-submit --conf`). These policy properties are read exclusively from static `SparkConf` and
+cannot be set or modified via per-query `OPTIONS`, table properties, or runtime `SET` /
+`spark.conf.set`:
 
 * `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
@@ -1575,6 +1581,15 @@ properties are read exclusively from static `SparkConf` and cannot be set or mod
   `BigQueryCatalog` endpoint and proxy properties configured under `spark.sql.catalog.<name>.*` are
   also rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
   instead. Non-boolean values fail fast with `IllegalArgumentException`.
+* `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf` (default: `false`): When set
+  to `true`, rejects `gcpImpersonationServiceAccount`,
+  `gcpImpersonationServiceAccountForUser.<user>`, and
+  `gcpImpersonationServiceAccountForGroup.<group>` in per-query options, table properties, and
+  runtime `SQLConf` (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf`.
+  When enabled, `BigQueryCatalog` impersonation properties configured under
+  `spark.sql.catalog.<name>.*` are also rejected and should be configured under
+  `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values fail fast with
+  `IllegalArgumentException`.
 * `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
   comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
   permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`
