@@ -37,9 +37,12 @@ import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
@@ -117,6 +120,8 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getClusteredFields()).isEqualTo(Optional.empty());
     assertThat(config.getCreateDisposition()).isEqualTo(Optional.empty());
     assertThat(config.getLoadSchemaUpdateOptions()).isEqualTo(ImmutableList.of());
+    assertThat(config.getLoadJobReservation()).isEmpty();
+    assertThat(config.getQueryJobReservation()).isEmpty();
     assertThat(config.getMaxReadRowsRetries()).isEqualTo(3);
     assertThat(config.isUseAvroLogicalTypes()).isFalse();
     assertThat(config.getDecimalTargetTypes()).isEmpty();
@@ -517,6 +522,75 @@ public class SparkBigQueryConfigTest {
         .isEqualTo("bqhe");
     assertThat(config.toReadSessionCreatorConfig().getRequestEncodedBase().get()).isEqualTo("ec");
     assertThat(config.getWriteMethod()).isEqualTo(SparkBigQueryConfig.WriteMethod.DIRECT);
+  }
+
+  @Test
+  public void testJobReservationsFromOptions() {
+    String loadReservation = "projects/admin-project/locations/europe-west3/reservations/load";
+    String queryReservation = "projects/admin-project/locations/europe-west3/reservations/query";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table", "dataset.table",
+                "loadJobReservation", loadReservation,
+                "queryJobReservation", queryReservation),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.loadJobReservation", "global-load",
+                "spark.datasource.bigquery.queryJobReservation", "global-query"),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+
+    assertThat(config.getLoadJobReservation()).hasValue(loadReservation);
+    assertThat(config.getQueryJobReservation()).hasValue(queryReservation);
+  }
+
+  @Test
+  public void testJobReservationsAfterDeserializingNullFields() throws Exception {
+    SparkBigQueryConfig config = new SparkBigQueryConfig();
+    // A field absent from an older serialized config is initialized to null.
+    for (String fieldName : ImmutableList.of("loadJobReservation", "queryJobReservation")) {
+      Field reservationField = SparkBigQueryConfig.class.getDeclaredField(fieldName);
+      reservationField.setAccessible(true);
+      reservationField.set(config, null);
+    }
+
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+      output.writeObject(config);
+    }
+    try (ObjectInputStream input =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      SparkBigQueryConfig deserializedConfig = (SparkBigQueryConfig) input.readObject();
+      assertThat(deserializedConfig.getLoadJobReservation()).isEmpty();
+      assertThat(deserializedConfig.getQueryJobReservation()).isEmpty();
+    }
+  }
+
+  @Test
+  public void testJobReservationsFromGlobalOptions() {
+    String loadReservation = "projects/admin-project/locations/europe-west3/reservations/load";
+    String queryReservation = "projects/admin-project/locations/europe-west3/reservations/query";
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            ImmutableMap.of(
+                "spark.datasource.bigquery.loadJobReservation", loadReservation,
+                "spark.datasource.bigquery.queryJobReservation", queryReservation),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+
+    assertThat(config.getLoadJobReservation()).hasValue(loadReservation);
+    assertThat(config.getQueryJobReservation()).hasValue(queryReservation);
   }
 
   @Test

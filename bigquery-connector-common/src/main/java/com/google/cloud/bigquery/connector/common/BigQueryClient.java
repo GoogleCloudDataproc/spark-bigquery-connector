@@ -110,12 +110,35 @@ public class BigQueryClient {
       Priority queryJobPriority,
       Optional<BigQueryJobCompletionListener> jobCompletionListener,
       long bigQueryJobTimeoutInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        destinationTableCache,
+        labels,
+        queryJobPriority,
+        Optional.empty(),
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes);
+  }
+
+  public BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Cache<String, TableInfo> destinationTableCache,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<String> queryJobReservation,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes) {
     this.bigQuery = bigQuery;
     this.bigqueryRestClient = createRestClient(bigQuery);
     this.materializationProject = materializationProject;
     this.materializationDataset = materializationDataset;
     this.destinationTableCache = destinationTableCache;
-    this.jobConfigurationFactory = new JobConfigurationFactory(labels, queryJobPriority);
+    this.jobConfigurationFactory =
+        new JobConfigurationFactory(labels, queryJobPriority, queryJobReservation);
     this.jobCompletionListener = jobCompletionListener;
     this.bigQueryJobTimeoutInMinutes = bigQueryJobTimeoutInMinutes;
   }
@@ -996,6 +1019,8 @@ public class BigQueryClient {
       jobConfiguration.setSchemaUpdateOptions(options.getLoadSchemaUpdateOptions());
     }
 
+    options.getLoadJobReservation().ifPresent(jobConfiguration::setReservation);
+
     options
         .getKmsKeyName()
         .ifPresent(
@@ -1157,6 +1182,10 @@ public class BigQueryClient {
 
     List<JobInfo.SchemaUpdateOption> getLoadSchemaUpdateOptions();
 
+    default Optional<String> getLoadJobReservation() {
+      return Optional.empty();
+    }
+
     boolean getEnableModeCheckForSchemaFields();
 
     Optional<String> getKmsKeyName();
@@ -1296,10 +1325,15 @@ public class BigQueryClient {
   static class JobConfigurationFactory {
     private final ImmutableMap<String, String> labels;
     private final Priority queryJobPriority;
+    private final Optional<String> queryJobReservation;
 
-    public JobConfigurationFactory(Map<String, String> labels, Priority queryJobPriority) {
+    public JobConfigurationFactory(
+        Map<String, String> labels,
+        Priority queryJobPriority,
+        Optional<String> queryJobReservation) {
       this.labels = ImmutableMap.copyOf(labels);
       this.queryJobPriority = queryJobPriority;
+      this.queryJobReservation = queryJobReservation;
     }
 
     QueryJobConfiguration.Builder createQueryJobConfigurationBuilder(
@@ -1315,6 +1349,7 @@ public class BigQueryClient {
 
       QueryJobConfiguration.Builder builder =
           QueryJobConfiguration.newBuilder(querySql).setPriority(queryJobPriority);
+      queryJobReservation.ifPresent(builder::setReservation);
 
       queryParameterHelper.configureBuilder(builder);
 

@@ -86,6 +86,10 @@ public interface BigQueryConfig {
 
   Priority getQueryJobPriority();
 
+  default Optional<String> getQueryJobReservation() {
+    return Optional.empty();
+  }
+
   long getBigQueryJobTimeoutInMinutes();
 
   Optional<ImmutableList<String>> getCredentialsScopes();

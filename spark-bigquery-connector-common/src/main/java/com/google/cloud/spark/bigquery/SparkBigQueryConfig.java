@@ -246,6 +246,7 @@ public class SparkBigQueryConfig
   boolean useAvroLogicalTypes = false;
   List<String> decimalTargetTypes = Collections.emptyList();
   List<JobInfo.SchemaUpdateOption> loadSchemaUpdateOptions = Collections.emptyList();
+  private com.google.common.base.Optional<String> loadJobReservation = empty();
   int maxReadRowsRetries = 3;
   boolean pushAllFilters = true;
   boolean enableModeCheckForSchemaFields = true;
@@ -274,6 +275,7 @@ public class SparkBigQueryConfig
   private Map<String, String> bigQueryTableLabels = Collections.emptyMap();
   private com.google.common.base.Optional<Long> createReadSessionTimeoutInSeconds;
   private QueryJobConfiguration.Priority queryJobPriority = DEFAULT_JOB_PRIORITY;
+  private com.google.common.base.Optional<String> queryJobReservation = empty();
 
   private com.google.common.base.Optional<String> destinationTableKmsKeyName = empty();
 
@@ -508,6 +510,7 @@ public class SparkBigQueryConfig
         getAnyOption(globalOptions, options, WRITE_METHOD_PARAM)
             .transform(WriteMethod::from)
             .or(writeMethodDefault);
+    config.loadJobReservation = getAnyOption(globalOptions, options, "loadJobReservation");
     config.writeAtLeastOnce =
         getAnyBooleanOption(globalOptions, options, WRITE_AT_LEAST_ONCE_OPTION, false);
 
@@ -707,6 +710,7 @@ public class SparkBigQueryConfig
             .transform(String::toUpperCase)
             .transform(Priority::valueOf)
             .or(DEFAULT_JOB_PRIORITY);
+    config.queryJobReservation = getAnyOption(globalOptions, options, "queryJobReservation");
 
     config.destinationTableKmsKeyName =
         getAnyOption(globalOptions, options, "destinationTableKmsKeyName");
@@ -1131,6 +1135,11 @@ public class SparkBigQueryConfig
     return ImmutableList.copyOf(loadSchemaUpdateOptions);
   }
 
+  @Override
+  public Optional<String> getLoadJobReservation() {
+    return loadJobReservation != null ? loadJobReservation.toJavaUtil() : Optional.empty();
+  }
+
   public int getMaxReadRowsRetries() {
     return maxReadRowsRetries;
   }
@@ -1202,6 +1211,11 @@ public class SparkBigQueryConfig
   @Override
   public Priority getQueryJobPriority() {
     return queryJobPriority;
+  }
+
+  @Override
+  public Optional<String> getQueryJobReservation() {
+    return queryJobReservation != null ? queryJobReservation.toJavaUtil() : Optional.empty();
   }
 
   @Override

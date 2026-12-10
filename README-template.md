@@ -662,6 +662,18 @@ word-break:break-word
    <td>Write</td>
   </tr>
   <tr valign="top">
+   <td><code>loadJobReservation</code>
+   </td>
+   <td>The BigQuery reservation used by load jobs for indirect writes, including loads
+       into temporary tables and loads that update the schema. Specify the full resource
+       name: <code>projects/{project}/locations/{location}/reservations/{reservation}</code>.
+       The reservation can be in a different project from the load job.
+       <br/>(Optional. When unset, BigQuery reservation assignment rules apply.)
+       <br/><i>Supported only by the <code>INDIRECT</code> write method. Does not affect query jobs.</i>
+   </td>
+   <td>Write</td>
+  </tr>
+  <tr valign="top">
    <td><code>writeAtLeastOnce</code>
    </td>
    <td>Guarantees that data is written to BigQuery at least once. This is a lesser
@@ -949,6 +961,21 @@ word-break:break-word
      </td>
      <td>Read/Write</td>
    </tr>
+  <tr>
+     <td><code>queryJobReservation</code></td>
+     <td>The BigQuery reservation used by query jobs submitted by the connector. This includes
+         query and view materialization, and write paths that issue a query, such as overwriting
+         an existing table, overwriting touched partitions, and appending from a temporary table.
+         Specify the full resource name:
+         <code>projects/{project}/locations/{location}/reservations/{reservation}</code>.
+         Set it as a read or write option or as
+         <code>spark.datasource.bigquery.queryJobReservation</code>.
+         <br/>(Optional. When unset, BigQuery reservation assignment rules apply.)
+         <br/><i>For indirect writes that submit both a load and a query, use
+         <code>loadJobReservation</code> to configure the load separately.</i>
+     </td>
+     <td>Read/Write</td>
+  </tr>
   <tr>
      <td><code>destinationTableKmsKeyName</code>
      </td>
