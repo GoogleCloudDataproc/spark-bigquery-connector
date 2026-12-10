@@ -69,6 +69,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -462,14 +463,12 @@ public class SparkBigQueryConfig
     config.impersonationServiceAccount = getAnyOption(globalOptions, options, IMPERSONATION_GLOBAL);
     config.impersonationServiceAccountsForUsers =
         removePrefixFromMapKeys(
-            getAnyOptionsWithPrefix(
-                globalOptions, options, IMPERSONATION_FOR_USER_PREFIX.toLowerCase()),
-            IMPERSONATION_FOR_USER_PREFIX.toLowerCase());
+            getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
+            IMPERSONATION_FOR_USER_PREFIX);
     config.impersonationServiceAccountsForGroups =
         removePrefixFromMapKeys(
-            getAnyOptionsWithPrefix(
-                globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX.toLowerCase()),
-            IMPERSONATION_FOR_GROUP_PREFIX.toLowerCase());
+            getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
+            IMPERSONATION_FOR_GROUP_PREFIX);
     config.accessToken = getAnyOption(globalOptions, options, "gcpAccessToken");
     config.credentialsKey = getAnyOption(globalOptions, options, "credentials");
     config.credentialsFile =
@@ -849,8 +848,14 @@ public class SparkBigQueryConfig
             .collect(
                 Collectors.toMap(
                     e -> e.getKey().substring(CONF_PREFIX.length()), e -> e.getValue()));
-    Map<String, String> result = new HashMap<>(conf);
-    result.putAll(normalizeConf);
+    // Keep spark.datasource.bigquery.* entries after unprefixed keys so prefix-stripped entries
+    // win during case-insensitive lookups even when both exist with different casing.
+    Map<String, String> result = new LinkedHashMap<>(conf);
+    normalizeConf.forEach(
+        (key, value) -> {
+          result.remove(key);
+          result.put(key, value);
+        });
     return ImmutableMap.copyOf(result);
   }
 
