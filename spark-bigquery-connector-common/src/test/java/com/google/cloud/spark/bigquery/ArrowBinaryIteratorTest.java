@@ -213,7 +213,8 @@ public class ArrowBinaryIteratorTest {
             true,
             1024L);
 
-    assertThrows(OutOfMemoryException.class, iterator::hasNext);
+    OutOfMemoryException oom = assertThrows(OutOfMemoryException.class, iterator::hasNext);
+    assertThat(oom.getSuppressed()).isEmpty();
     assertThat(iterator.isClosed()).isTrue();
     assertThat(iterator.hasNext()).isFalse();
   }

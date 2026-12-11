@@ -35,12 +35,12 @@ public class DecompressReadRowsResponse {
     // step 1: read and validate uncompressed_byte_size
     // https://cloud.google.com/java/docs/reference/google-cloud-bigquerystorage/latest/com.google.cloud.bigquery.storage.v1.ReadRowsResponse#com_google_cloud_bigquery_storage_v1_ReadRowsResponse_getUncompressedByteSize__
     long uncompressedByteSize = response.getUncompressedByteSize();
-    if (uncompressedByteSize < 0) {
+    if (uncompressedByteSize < -1) {
       throw new IOException(
           String.format("Invalid negative uncompressed byte size: %d", uncompressedByteSize));
     }
-    if (uncompressedByteSize == 0) {
-      // response was not compressed, return directly
+    if (uncompressedByteSize <= 0) {
+      // 0 (unset/uncompressed) or -1 (compression would not reduce size): return directly
       return responseBytes.newInput();
     }
     if (uncompressedByteSize > MAX_UNCOMPRESSED_BYTE_SIZE) {

@@ -105,17 +105,39 @@ public class DecompressReadRowsResponseTest {
   }
 
   @Test
-  public void testNegativeUncompressedByteSizeRejected() {
+  public void testMinusOneUncompressedSentinelReturnsRawPayload() throws IOException {
+    byte[] payload = "incompressible-payload".getBytes(StandardCharsets.UTF_8);
+
+    try (InputStream arrowWithLz4 =
+            DecompressReadRowsResponse.decompressArrowRecordBatch(
+                arrowResponse(payload, -1L),
+                ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_LZ4);
+        InputStream arrowUnspecified =
+            DecompressReadRowsResponse.decompressArrowRecordBatch(
+                arrowResponse(payload, -1L),
+                ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED);
+        InputStream avroWithLz4 =
+            DecompressReadRowsResponse.decompressAvroRecordBatch(
+                avroResponse(payload, -1L),
+                ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_LZ4)) {
+      assertThat(ByteStreams.toByteArray(arrowWithLz4)).isEqualTo(payload);
+      assertThat(ByteStreams.toByteArray(arrowUnspecified)).isEqualTo(payload);
+      assertThat(ByteStreams.toByteArray(avroWithLz4)).isEqualTo(payload);
+    }
+  }
+
+  @Test
+  public void testInvalidNegativeUncompressedByteSizeRejected() {
     byte[] payload = "payload".getBytes(StandardCharsets.UTF_8);
 
-    IOException negOne =
+    IOException negTwo =
         assertThrows(
             IOException.class,
             () ->
                 DecompressReadRowsResponse.decompressArrowRecordBatch(
-                    arrowResponse(payload, -1L),
+                    arrowResponse(payload, -2L),
                     ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_LZ4));
-    assertThat(negOne).hasMessageThat().contains("Invalid negative uncompressed byte size");
+    assertThat(negTwo).hasMessageThat().contains("Invalid negative uncompressed byte size");
 
     IOException minLong =
         assertThrows(
