@@ -212,19 +212,20 @@ public class BigQueryClientFactory implements Serializable {
       log.info("Channel pool size set to {}", channelPoolSize);
       transportBuilder.setChannelPoolSettings(ChannelPoolSettings.staticallySized(channelPoolSize));
       if (flowControlWindow.isPresent()) {
+        int flowControlWindowBytes = flowControlWindow.get();
         ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> channelConfigurator =
             (ManagedChannelBuilder channelBuilder) -> {
               if (channelBuilder instanceof NettyChannelBuilder) {
-                log.info("Flow control window for netty set to {} bytes", flowControlWindow.get());
+                log.info("Flow control window for netty set to {} bytes", flowControlWindowBytes);
                 return ((NettyChannelBuilder) channelBuilder)
-                    .flowControlWindow(flowControlWindow.get());
+                    .flowControlWindow(flowControlWindowBytes);
               } else {
                 log.info("Flow control window configured but underlying channel is not Netty");
               }
               return channelBuilder;
             };
 
-        transportBuilder = transportBuilder.setChannelConfigurator(channelConfigurator);
+        composeChannelConfigurator(transportBuilder, channelConfigurator);
       }
       BigQueryReadSettings.Builder clientSettings =
           BigQueryReadSettings.newBuilder()
@@ -288,12 +289,31 @@ public class BigQueryClientFactory implements Serializable {
 
   private void setProxyConfig(InstantiatingGrpcChannelProvider.Builder transportBuilder) {
     BigQueryProxyConfig proxyConfig = bqConfig.getBigQueryProxyConfig();
-    if (proxyConfig.getProxyUri().isPresent()) {
-      transportBuilder.setChannelConfigurator(
+    if (proxyConfig != null && proxyConfig.getProxyUri().isPresent()) {
+      composeChannelConfigurator(
+          transportBuilder,
           BigQueryProxyTransporterBuilder.createGrpcChannelConfigurator(
               proxyConfig.getProxyUri(),
               proxyConfig.getProxyUsername(),
               proxyConfig.getProxyPassword()));
+    }
+  }
+
+  @VisibleForTesting
+  static void composeChannelConfigurator(
+      InstantiatingGrpcChannelProvider.Builder transportBuilder,
+      ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> additionalConfigurator) {
+    if (additionalConfigurator == null) {
+      return;
+    }
+    ApiFunction<ManagedChannelBuilder, ManagedChannelBuilder> existingConfigurator =
+        transportBuilder.getChannelConfigurator();
+    if (existingConfigurator == null) {
+      transportBuilder.setChannelConfigurator(additionalConfigurator);
+    } else {
+      transportBuilder.setChannelConfigurator(
+          channelBuilder ->
+              additionalConfigurator.apply(existingConfigurator.apply(channelBuilder)));
     }
   }
 
