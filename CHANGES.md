@@ -25,6 +25,10 @@
 * PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
   columns into Spark `MapType` values (including maps nested in structs and arrays) when
   `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
+* PR #1570: Reads with `readDataFormat=AVRO` now decode `NUMERIC` and `BIGNUMERIC` values
+  (including arrays, precision-only declarations such as `NUMERIC(10)`, and unparameterized
+  `BIGNUMERIC`) with the column's BigQuery scale and rescale them to the column's Spark decimal
+  type, matching `readDataFormat=ARROW`.
 
 ## 0.46.2 - 2026-11-20
 
