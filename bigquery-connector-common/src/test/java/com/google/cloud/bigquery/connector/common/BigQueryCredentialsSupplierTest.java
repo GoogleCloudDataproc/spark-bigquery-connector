@@ -28,6 +28,7 @@ import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.stream.MalformedJsonException;
 import java.io.File;
@@ -874,5 +875,279 @@ public class BigQueryCredentialsSupplierTest {
     when(spySupplier.getCredentials()).thenReturn(credentials);
     doThrow(new IOException()).when(credentials).getUniverseDomain();
     assertThat(spySupplier.getUniverseDomain()).isEqualTo(Credentials.GOOGLE_DEFAULT_UNIVERSE);
+  }
+
+  private static BigQueryCredentialsSupplier createSupplier(
+      Optional<String> accessTokenProviderFQCN,
+      Optional<String> accessTokenProviderConfig,
+      Optional<String> accessToken,
+      Optional<String> credentialsKey,
+      Optional<String> credentialsFile) {
+    return new BigQueryCredentialsSupplier(
+        accessTokenProviderFQCN,
+        accessTokenProviderConfig,
+        accessToken,
+        credentialsKey,
+        credentialsFile,
+        null,
+        null,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
+  }
+
+  private File createCredentialsFile(String projectId) throws Exception {
+    File credentialsFile = File.createTempFile("dummy-credentials", ".json");
+    credentialsFile.deleteOnExit();
+    Files.write(
+        credentialsFile.toPath(),
+        createServiceAccountJson(projectId).getBytes(StandardCharsets.UTF_8));
+    return credentialsFile;
+  }
+
+  @Test
+  public void testCallerIdentityFromAccessToken() {
+    BigQueryCredentialsSupplier supplier =
+        createSupplier(
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(ACCESS_TOKEN),
+            Optional.empty(),
+            Optional.empty());
+
+    Optional<BigQueryCallerIdentity> identity = supplier.getCallerIdentity();
+
+    assertThat(identity).isPresent();
+    assertThat(identity.get().getAuthSource())
+        .isEqualTo(BigQueryCallerIdentity.AuthSource.ACCESS_TOKEN);
+    assertThat(identity.get().getUniverseDomain()).hasValue(Credentials.GOOGLE_DEFAULT_UNIVERSE);
+    assertThat(identity.get().getQuotaProjectId()).isEmpty();
+    assertThat(identity.get().toString()).doesNotContain(ACCESS_TOKEN);
+    assertThat(supplier.getCallerIdentity()).isSameInstanceAs(identity);
+    assertThat(
+            createSupplier(
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(ACCESS_TOKEN),
+                    Optional.empty(),
+                    Optional.empty())
+                .getCallerIdentity())
+        .isEqualTo(identity);
+    assertThat(
+            createSupplier(
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(ACCESS_TOKEN + "-other"),
+                    Optional.empty(),
+                    Optional.empty())
+                .getCallerIdentity())
+        .isNotEqualTo(identity);
+  }
+
+  @Test
+  public void testCallerIdentityFromKeyIncludesCredentialsMetadata() throws Exception {
+    String credentialsKey =
+        Base64.getEncoder()
+            .encodeToString(createServiceAccountJson("key").getBytes(StandardCharsets.UTF_8));
+    String otherCredentialsKey =
+        Base64.getEncoder()
+            .encodeToString(createServiceAccountJson("other").getBytes(StandardCharsets.UTF_8));
+
+    BigQueryCallerIdentity identity =
+        createSupplier(
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(credentialsKey),
+                Optional.empty())
+            .getCallerIdentity()
+            .get();
+
+    assertThat(identity.getAuthSource())
+        .isEqualTo(BigQueryCallerIdentity.AuthSource.CREDENTIALS_KEY);
+    assertThat(identity.getUniverseDomain()).hasValue(TEST_UNIVERSE_DOMAIN);
+    assertThat(identity.getQuotaProjectId()).hasValue(QUOTA_PROJECT);
+    assertThat(identity.toString()).doesNotContain(credentialsKey);
+    assertThat(
+            createSupplier(
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(otherCredentialsKey),
+                    Optional.empty())
+                .getCallerIdentity()
+                .get())
+        .isNotEqualTo(identity);
+  }
+
+  @Test
+  public void testCallerIdentityFromFileMatchesTheConfigIdentity() throws Exception {
+    String path = createCredentialsFile("file").getAbsolutePath();
+    BigQueryConfig config = mock(BigQueryConfig.class);
+    when(config.getCredentialsFile()).thenReturn(Optional.of(path));
+
+    Optional<BigQueryCallerIdentity> identity =
+        createSupplier(
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(path))
+            .getCallerIdentity();
+
+    assertThat(identity.get().getAuthSource())
+        .isEqualTo(BigQueryCallerIdentity.AuthSource.CREDENTIALS_FILE);
+    assertThat(identity)
+        .isEqualTo(
+            BigQueryCallerIdentity.fromConfig(
+                config, Optional.of(TEST_UNIVERSE_DOMAIN), Optional.of(QUOTA_PROJECT)));
+    assertThat(
+            createSupplier(
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(createCredentialsFile("file").getAbsolutePath()))
+                .getCallerIdentity())
+        .isNotEqualTo(identity);
+  }
+
+  @Test
+  public void testCallerIdentityForAccessTokenProviders() throws Exception {
+    String path = createCredentialsFile("provider").getAbsolutePath();
+
+    Optional<BigQueryCallerIdentity> fileProviderIdentity =
+        createSupplier(
+                Optional.empty(),
+                Optional.of(path),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty())
+            .getCallerIdentity();
+    assertThat(fileProviderIdentity.get().getAuthSource())
+        .isEqualTo(BigQueryCallerIdentity.AuthSource.ACCESS_TOKEN_PROVIDER_FILE);
+
+    // The provider only reads the file when it needs a token, so the file may not exist yet.
+    assertThat(
+            createSupplier(
+                    Optional.empty(),
+                    Optional.of("/dummy/credentials/path.json"),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty())
+                .getCallerIdentity())
+        .isEmpty();
+
+    // The principal of a custom provider is unknown, so it must not share caches.
+    assertThat(
+            createSupplier(
+                    Optional.of(
+                        "com.google.cloud.bigquery.connector.common.integration"
+                            + ".DefaultCredentialsDelegateAccessTokenProvider"),
+                    Optional.of("config"),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty())
+                .getCallerIdentity())
+        .isEmpty();
+  }
+
+  @Test
+  public void testCallerIdentityIncludesTheImpersonatedServiceAccount() {
+    Map<String, String> userMappings = new HashMap<>();
+    userMappings.put("alice", IMPERSONATED_A);
+    Map<String, String> groupMappings = new HashMap<>();
+    groupMappings.put("group-b", IMPERSONATED_B);
+
+    BigQueryCredentialsSupplier alice =
+        createImpersonatingSupplier(
+            "alice", ImmutableSet.of("group-b"), userMappings, groupMappings);
+    BigQueryCredentialsSupplier bob =
+        createImpersonatingSupplier("bob", ImmutableSet.of("group-b"), userMappings, groupMappings);
+    BigQueryCredentialsSupplier charlie =
+        createImpersonatingSupplier("charlie", ImmutableSet.of(), userMappings, groupMappings);
+
+    assertThat(alice.getImpersonatedServiceAccount()).hasValue(IMPERSONATED_A);
+    assertThat(alice.getCallerIdentity().get().getImpersonatedServiceAccount())
+        .hasValue(IMPERSONATED_A);
+    // An unmapped user falls back to the group mapping, then to the global service account.
+    assertThat(bob.getImpersonatedServiceAccount()).hasValue(IMPERSONATED_B);
+    assertThat(charlie.getImpersonatedServiceAccount()).hasValue(IMPERSONATED_GLOBAL);
+    assertThat(alice.getCallerIdentity()).isNotEqualTo(bob.getCallerIdentity());
+    assertThat(bob.getCallerIdentity()).isNotEqualTo(charlie.getCallerIdentity());
+  }
+
+  private static BigQueryCredentialsSupplier createImpersonatingSupplier(
+      String user,
+      Set<String> groups,
+      Map<String, String> userMappings,
+      Map<String, String> groupMappings) {
+    return new BigQueryCredentialsSupplier(
+        Optional.empty(),
+        Optional.empty(),
+        Optional.of(ACCESS_TOKEN),
+        Optional.empty(),
+        Optional.empty(),
+        user,
+        groups,
+        Optional.of(userMappings),
+        Optional.of(groupMappings),
+        Optional.of(IMPERSONATED_GLOBAL),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
+  }
+
+  @Test
+  public void testResolveServiceAccountToImpersonate() {
+    Optional<Map<String, String>> users = Optional.of(ImmutableMap.of("alice", IMPERSONATED_A));
+    Optional<Map<String, String>> groups = Optional.of(ImmutableMap.of("group-b", IMPERSONATED_B));
+
+    assertThat(
+            BigQueryCredentialsSupplier.resolveServiceAccountToImpersonate(
+                "alice",
+                ImmutableSet.of("group-b"),
+                users,
+                groups,
+                Optional.of(IMPERSONATED_GLOBAL)))
+        .hasValue(IMPERSONATED_A);
+    assertThat(
+            BigQueryCredentialsSupplier.resolveServiceAccountToImpersonate(
+                "bob", ImmutableSet.of("group-b"), users, groups, Optional.of(IMPERSONATED_GLOBAL)))
+        .hasValue(IMPERSONATED_B);
+    assertThat(
+            BigQueryCredentialsSupplier.resolveServiceAccountToImpersonate(
+                null, null, users, groups, Optional.of(IMPERSONATED_GLOBAL)))
+        .hasValue(IMPERSONATED_GLOBAL);
+    assertThat(
+            BigQueryCredentialsSupplier.resolveServiceAccountToImpersonate(
+                "bob", ImmutableSet.of(), users, groups, Optional.empty()))
+        .isEmpty();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryCredentialsSupplier.resolveServiceAccountToImpersonate(
+                "bob", ImmutableSet.of(), users, groups, Optional.of("")));
+  }
+
+  @Test
+  public void testResolveEffectiveAccessTokenProviderFQCN() {
+    assertThat(
+            BigQueryCredentialsSupplier.resolveEffectiveAccessTokenProviderFQCN(
+                Optional.of("com.example.Provider"), Optional.of("config")))
+        .hasValue("com.example.Provider");
+    assertThat(
+            BigQueryCredentialsSupplier.resolveEffectiveAccessTokenProviderFQCN(
+                Optional.empty(), Optional.of("config")))
+        .hasValue(FileCredentialsAccessTokenProvider.class.getName());
+    assertThat(
+            BigQueryCredentialsSupplier.resolveEffectiveAccessTokenProviderFQCN(
+                Optional.empty(), Optional.empty()))
+        .isEmpty();
   }
 }
