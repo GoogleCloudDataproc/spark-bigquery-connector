@@ -41,10 +41,13 @@ import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -2019,5 +2022,593 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getCredentialsKey()).hasValue("YmFzZTY0LWtleQ==");
     assertThat(config.getAccessToken()).hasValue("per-query-token");
     assertThat(config.getCredentialsFile()).hasValue("/path/to/session-key.json");
+  }
+
+  @Test
+  public void testRestrictEndpointAndProxyOptionsStrictBooleanParsing() {
+    for (String validTrue : Arrays.asList("true", "TRUE", " True ")) {
+      ImmutableMap<String, String> trueConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", validTrue);
+      IllegalArgumentException trueError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter("bigQueryHttpEndpoint", "http://attacker.example.com"),
+                      trueConf,
+                      trueConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(trueError).hasMessageThat().contains("cannot be set via per-query options");
+    }
+
+    for (String validFalse : Arrays.asList("false", "FALSE", " False ")) {
+      ImmutableMap<String, String> falseConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", validFalse);
+      SparkBigQueryConfig config =
+          SparkBigQueryConfig.from(
+              withParameter("bigQueryHttpEndpoint", "http://localhost:9050"),
+              falseConf,
+              falseConf,
+              new Configuration(),
+              ImmutableMap.of(),
+              DEFAULT_PARALLELISM,
+              new SQLConf(),
+              SPARK_VERSION,
+              Optional.empty(),
+              true,
+              Optional.empty());
+      assertThat(config.getBigQueryHttpEndpoint()).hasValue("http://localhost:9050");
+    }
+
+    for (String malformed : Arrays.asList("ture", "1", "0", "yes", "", "   ")) {
+      ImmutableMap<String, String> badConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", malformed);
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      badConf,
+                      badConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(error).hasMessageThat().contains("Invalid boolean value");
+    }
+  }
+
+  @Test
+  public void testRestrictEndpointAndProxyPolicyOptionRejectedInOptionsAndRuntimeSessionConf() {
+    for (String key :
+        Arrays.asList(
+            "restrictEndpointAndProxyOptionsToStaticConf",
+            "RESTRICTENDPOINTANDPROXYOPTIONSTOSTATICCONF",
+            "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf")) {
+      IllegalArgumentException optionError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, "true"),
+                      ImmutableMap.of(),
+                      ImmutableMap.of(),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionError).hasMessageThat().contains("cannot be set via per-query options");
+
+      IllegalArgumentException runtimeAddError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      ImmutableMap.of(),
+                      ImmutableMap.of(key, "true"),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(runtimeAddError).hasMessageThat().contains("cannot be set or modified at runtime");
+    }
+
+    IllegalArgumentException runtimeModifyError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SparkBigQueryConfig.from(
+                    defaultOptions,
+                    ImmutableMap.of(
+                        "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+                        "true"),
+                    ImmutableMap.of(
+                        "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+                        "false"),
+                    new Configuration(),
+                    ImmutableMap.of(),
+                    DEFAULT_PARALLELISM,
+                    new SQLConf(),
+                    SPARK_VERSION,
+                    Optional.empty(),
+                    true,
+                    Optional.empty()));
+    assertThat(runtimeModifyError)
+        .hasMessageThat()
+        .contains("cannot be set or modified at runtime");
+  }
+
+  @Test
+  public void testRestrictedEndpointAndProxyModeEnforcesHttpsForHttpEndpoint() {
+    for (String validHttps :
+        Arrays.asList(
+            "https://bigquery.googleapis.com",
+            "https://us-bigquery.googleapis.com/",
+            "HTTPS://BIGQUERY.GOOGLEAPIS.COM:443",
+            "https://[::1]:443",
+            " https://bigquery-psc.p.googleapis.com:443/bigquery/v2/ ")) {
+      ImmutableMap<String, String> staticConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+              "true",
+              "spark.datasource.bigquery.bigQueryHttpEndpoint",
+              validHttps);
+      SparkBigQueryConfig config =
+          SparkBigQueryConfig.from(
+              defaultOptions,
+              staticConf,
+              staticConf,
+              new Configuration(),
+              ImmutableMap.of(),
+              DEFAULT_PARALLELISM,
+              new SQLConf(),
+              SPARK_VERSION,
+              Optional.empty(),
+              true,
+              Optional.empty());
+      assertThat(config.getBigQueryHttpEndpoint()).hasValue(validHttps.trim());
+    }
+
+    for (String invalidEndpoint :
+        Arrays.asList(
+            "",
+            "   ",
+            "http://attacker.example.com",
+            "http://bigquery.googleapis.com",
+            "http://localhost:9050",
+            "ftp://example.com",
+            "bigquery.googleapis.com",
+            "https:bigquery.googleapis.com",
+            "https://",
+            "https:///path",
+            "https://@bigquery.googleapis.com",
+            "https://user:pass@bigquery.googleapis.com",
+            "https://bigquery.googleapis.com?",
+            "https://bigquery.googleapis.com?foo=bar",
+            "https://bigquery.googleapis.com#",
+            "https://bigquery.googleapis.com#frag",
+            "https://bigquery.googleapis.com:0",
+            "https://bigquery.googleapis.com:65536",
+            "https://bigquery.googleapis.com:70000",
+            "https://bad host")) {
+      ImmutableMap<String, String> staticConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+              "true",
+              "spark.datasource.bigquery.bigQueryHttpEndpoint",
+              invalidEndpoint);
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      staticConf,
+                      staticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(error).hasMessageThat().contains("https://");
+    }
+  }
+
+  @Test
+  public void testRestrictedEndpointAndProxyModeBlocksOverridesInOptionsAndSessionConf()
+      throws IOException {
+    ImmutableMap<String, String> staticConf =
+        ImmutableMap.<String, String>builder()
+            .put("spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", "true")
+            .put(
+                "spark.datasource.bigquery.bigQueryHttpEndpoint",
+                "https://us-bigquery.googleapis.com")
+            .put(
+                "spark.datasource.bigquery.bigQueryStorageGrpcEndpoint",
+                "us-bigquerystorage.googleapis.com:443")
+            .put("spark.datasource.bigquery.proxyAddress", "http://static-proxy:3128")
+            .put("spark.datasource.bigquery.proxyUsername", "static-user")
+            .put("spark.datasource.bigquery.proxyPassword", "static-pass")
+            .build();
+
+    // Inherited unchanged in sessionConf -> allowed, uses static values, and remains serializable
+    SparkBigQueryConfig validConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            staticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(validConfig.getBigQueryHttpEndpoint())
+        .hasValue("https://us-bigquery.googleapis.com");
+    assertThat(validConfig.getBigQueryStorageGrpcEndpoint())
+        .hasValue("us-bigquerystorage.googleapis.com:443");
+    assertThat(validConfig.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://static-proxy:3128"));
+    assertThat(validConfig.getBigQueryProxyConfig().getProxyUsername()).hasValue("static-user");
+    assertThat(validConfig.getBigQueryProxyConfig().getProxyPassword()).hasValue("static-pass");
+    SparkBigQueryConfig deserialized = BigQueryUtil.verifySerialization(validConfig);
+    assertThat(deserialized.getBigQueryHttpEndpoint())
+        .hasValue("https://us-bigquery.googleapis.com");
+    assertThat(deserialized.getBigQueryStorageGrpcEndpoint())
+        .hasValue("us-bigquerystorage.googleapis.com:443");
+    assertThat(deserialized.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://static-proxy:3128"));
+
+    // Inherited with different key casing and identical values -> allowed (no false positive)
+    ImmutableMap<String, String> lowerCaseSessionConf =
+        ImmutableMap.<String, String>builder()
+            .put("spark.datasource.bigquery.restrictendpointandproxyoptionstostaticconf", "true")
+            .put(
+                "spark.datasource.bigquery.bigqueryhttpendpoint",
+                "https://us-bigquery.googleapis.com")
+            .put(
+                "spark.datasource.bigquery.bigquerystoragegrpcendpoint",
+                "us-bigquerystorage.googleapis.com:443")
+            .put("spark.datasource.bigquery.proxyaddress", "http://static-proxy:3128")
+            .put("spark.datasource.bigquery.proxyusername", "static-user")
+            .put("spark.datasource.bigquery.proxypassword", "static-pass")
+            .build();
+    SparkBigQueryConfig caseNormalizedConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            lowerCaseSessionConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(caseNormalizedConfig.getBigQueryHttpEndpoint())
+        .hasValue("https://us-bigquery.googleapis.com");
+    assertThat(caseNormalizedConfig.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://static-proxy:3128"));
+
+    // RESET (absent from sessionConf) still preserves static endpoints and proxy settings
+    SparkBigQueryConfig afterResetConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            ImmutableMap.of(),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(afterResetConfig.getBigQueryHttpEndpoint())
+        .hasValue("https://us-bigquery.googleapis.com");
+    assertThat(afterResetConfig.getBigQueryStorageGrpcEndpoint())
+        .hasValue("us-bigquerystorage.googleapis.com:443");
+    assertThat(afterResetConfig.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://static-proxy:3128"));
+    assertThat(afterResetConfig.getBigQueryProxyConfig().getProxyUsername())
+        .hasValue("static-user");
+    assertThat(afterResetConfig.getBigQueryProxyConfig().getProxyPassword())
+        .hasValue("static-pass");
+
+    // Static Hadoop fs.gs.proxy.* fallback still works when static SparkConf has no proxy options
+    Configuration hadoopProxyConf = new Configuration();
+    hadoopProxyConf.set("fs.gs.proxy.address", "http://hadoop-proxy:3128");
+    hadoopProxyConf.set("fs.gs.proxy.username", "hadoop-user");
+    hadoopProxyConf.set("fs.gs.proxy.password", "hadoop-pass");
+    ImmutableMap<String, String> flagOnlyStaticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf", "true");
+    SparkBigQueryConfig hadoopFallbackConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            flagOnlyStaticConf,
+            flagOnlyStaticConf,
+            hadoopProxyConf,
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(hadoopFallbackConfig.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://hadoop-proxy:3128"));
+    assertThat(hadoopFallbackConfig.getBigQueryProxyConfig().getProxyUsername())
+        .hasValue("hadoop-user");
+    assertThat(hadoopFallbackConfig.getBigQueryProxyConfig().getProxyPassword())
+        .hasValue("hadoop-pass");
+
+    // Static SparkConf proxy takes precedence over Hadoop fs.gs.proxy.* when both are configured
+    SparkBigQueryConfig staticOverHadoopConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            staticConf,
+            hadoopProxyConf,
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(staticOverHadoopConfig.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://static-proxy:3128"));
+    assertThat(staticOverHadoopConfig.getBigQueryProxyConfig().getProxyUsername())
+        .hasValue("static-user");
+    assertThat(staticOverHadoopConfig.getBigQueryProxyConfig().getProxyPassword())
+        .hasValue("static-pass");
+
+    // spark.hadoop.fs.gs.proxy.address inherited unchanged in sessionConf -> allowed, modified ->
+    // rejected
+    ImmutableMap<String, String> staticHadoopSparkConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+            "true",
+            "spark.hadoop.fs.gs.proxy.address",
+            "http://hadoop-proxy:3128");
+    SparkBigQueryConfig inheritedHadoopSparkConf =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticHadoopSparkConf,
+            staticHadoopSparkConf,
+            hadoopProxyConf,
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(inheritedHadoopSparkConf.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://hadoop-proxy:3128"));
+    IllegalArgumentException modifiedHadoopSparkConfError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SparkBigQueryConfig.from(
+                    defaultOptions,
+                    staticHadoopSparkConf,
+                    ImmutableMap.of(
+                        "spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf",
+                        "true",
+                        "spark.hadoop.fs.gs.proxy.address",
+                        "http://evil-proxy:8080"),
+                    hadoopProxyConf,
+                    ImmutableMap.of(),
+                    DEFAULT_PARALLELISM,
+                    new SQLConf(),
+                    SPARK_VERSION,
+                    Optional.empty(),
+                    true,
+                    Optional.empty()));
+    assertThat(modifiedHadoopSparkConfError)
+        .hasMessageThat()
+        .contains("cannot be set or modified at runtime");
+
+    // Non-restricted options (timeouts, retries, credentials) remain unaffected
+    SparkBigQueryConfig nonRestrictedAllowed =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(
+                ImmutableMap.<String, String>builder()
+                    .putAll(defaultOptions)
+                    .put("httpMaxRetry", "5")
+                    .put("httpConnectTimeout", "15000")
+                    .put("httpReadTimeout", "25000")
+                    .put("credentialsFile", "/tmp/per-query.json")
+                    .build()),
+            staticConf,
+            staticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(nonRestrictedAllowed.getBigQueryClientRetrySettings().getMaxAttempts()).isEqualTo(5);
+    assertThat(nonRestrictedAllowed.getBigQueryClientConnectTimeout()).isEqualTo(15000);
+    assertThat(nonRestrictedAllowed.getBigQueryClientReadTimeout()).isEqualTo(25000);
+    assertThat(nonRestrictedAllowed.getCredentialsFile()).hasValue("/tmp/per-query.json");
+
+    // Rejected in per-query options across exact/prefixed keys, Hadoop proxy keys, casings, blanks
+    for (String key :
+        Arrays.asList(
+            "bigQueryHttpEndpoint",
+            "BIGQUERYHTTPENDPOINT",
+            "spark.datasource.bigquery.bigQueryHttpEndpoint",
+            "bigQueryStorageGrpcEndpoint",
+            "BIGQUERYSTORAGEGRPCENDPOINT",
+            "spark.datasource.bigquery.bigQueryStorageGrpcEndpoint",
+            "proxyAddress",
+            "PROXYADDRESS",
+            "spark.datasource.bigquery.proxyAddress",
+            "proxyUsername",
+            "PROXYUSERNAME",
+            "spark.datasource.bigquery.proxyUsername",
+            "proxyPassword",
+            "PROXYPASSWORD",
+            "spark.datasource.bigquery.proxyPassword",
+            "fs.gs.proxy.address",
+            "fs.gs.proxy.username",
+            "fs.gs.proxy.password")) {
+      IllegalArgumentException optionOverrideError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, "http://evil.example.com:8080"),
+                      staticConf,
+                      staticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionOverrideError)
+          .hasMessageThat()
+          .contains("cannot be set via per-query options");
+
+      IllegalArgumentException optionBlankError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, ""),
+                      staticConf,
+                      staticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionBlankError).hasMessageThat().contains("cannot be set via per-query options");
+    }
+
+    // Rejected in runtime sessionConf (modification, blanking, unprefixed injection, spark.hadoop)
+    List<Map.Entry<String, String>> sessionOverrides =
+        Arrays.asList(
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.bigQueryHttpEndpoint", "http://evil.example.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.bigQueryHttpEndpoint", ""),
+            new AbstractMap.SimpleImmutableEntry<>("bigQueryHttpEndpoint", "https://evil.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.bigQueryStorageGrpcEndpoint", "evil.example.com:443"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.bigQueryStorageGrpcEndpoint", ""),
+            new AbstractMap.SimpleImmutableEntry<>("bigQueryStorageGrpcEndpoint", "evil:443"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.proxyAddress", "http://evil-proxy:8080"),
+            new AbstractMap.SimpleImmutableEntry<>("spark.datasource.bigquery.proxyAddress", ""),
+            new AbstractMap.SimpleImmutableEntry<>("proxyAddress", "http://evil-proxy:8080"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.proxyUsername", "evil-user"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.proxyPassword", "evil-pass"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.hadoop.fs.gs.proxy.address", "http://evil-proxy:8080"),
+            new AbstractMap.SimpleImmutableEntry<>("spark.hadoop.fs.gs.proxy.username", "evil-u"),
+            new AbstractMap.SimpleImmutableEntry<>("spark.hadoop.fs.gs.proxy.password", "evil-p"),
+            new AbstractMap.SimpleImmutableEntry<>("fs.gs.proxy.address", "http://evil:8080"));
+    for (Map.Entry<String, String> override : sessionOverrides) {
+      Map<String, String> tamperedSession = new HashMap<>(staticConf);
+      tamperedSession.put(override.getKey(), override.getValue());
+      IllegalArgumentException sessionOverrideError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      staticConf,
+                      ImmutableMap.copyOf(tamperedSession),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(sessionOverrideError)
+          .hasMessageThat()
+          .contains("cannot be set or modified at runtime");
+    }
+  }
+
+  @Test
+  public void testDefaultModePreservesBackwardsCompatibilityForEndpointAndProxyOptions() {
+    ImmutableMap<String, String> credRestrictedOnlyStaticConf =
+        ImmutableMap.of("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "true");
+    ImmutableMap<String, String> options =
+        ImmutableMap.<String, String>builder()
+            .putAll(defaultOptions)
+            .put("bigQueryHttpEndpoint", "http://localhost:9050")
+            .put("bigQueryStorageGrpcEndpoint", "localhost:9060")
+            .put("proxyAddress", "http://per-query-proxy:1234")
+            .put("proxyUsername", "query-user")
+            .put("proxyPassword", "query-pass")
+            .build();
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(options),
+            credRestrictedOnlyStaticConf,
+            credRestrictedOnlyStaticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(config.getBigQueryHttpEndpoint()).hasValue("http://localhost:9050");
+    assertThat(config.getBigQueryStorageGrpcEndpoint()).hasValue("localhost:9060");
+    assertThat(config.getBigQueryProxyConfig().getProxyUri())
+        .hasValue(URI.create("http://per-query-proxy:1234"));
+    assertThat(config.getBigQueryProxyConfig().getProxyUsername()).hasValue("query-user");
+    assertThat(config.getBigQueryProxyConfig().getProxyPassword()).hasValue("query-pass");
   }
 }

@@ -65,6 +65,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.io.Serializable;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Arrays;
@@ -132,11 +134,16 @@ public class SparkBigQueryConfig
       "gcpAccessTokenProviderAllowlist";
   public static final String RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION =
       "restrictCredentialOptionsToStaticConf";
+  public static final String BIGQUERY_HTTP_ENDPOINT_OPTION = "bigQueryHttpEndpoint";
+  public static final String BIGQUERY_STORAGE_GRPC_ENDPOINT_OPTION = "bigQueryStorageGrpcEndpoint";
+  public static final String RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION =
+      "restrictEndpointAndProxyOptionsToStaticConf";
 
   private static final ImmutableSet<String> ALWAYS_STATIC_POLICY_OPTIONS =
       ImmutableSet.of(
           ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION,
-          RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
+          RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION,
+          RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION);
 
   private static final ImmutableSet<String> RESTRICTABLE_CREDENTIAL_OPTIONS =
       ImmutableSet.of(
@@ -145,6 +152,20 @@ public class SparkBigQueryConfig
           CREDENTIALS_FILE_OPTION,
           CREDENTIALS_OPTION,
           GCP_ACCESS_TOKEN_OPTION);
+
+  private static final ImmutableSet<String> RESTRICTABLE_ENDPOINT_AND_PROXY_OPTIONS =
+      ImmutableSet.of(
+          BIGQUERY_HTTP_ENDPOINT_OPTION,
+          BIGQUERY_STORAGE_GRPC_ENDPOINT_OPTION,
+          SparkBigQueryProxyAndHttpConfig.PROXY_ADDRESS_OPTION,
+          SparkBigQueryProxyAndHttpConfig.PROXY_USERNAME_OPTION,
+          SparkBigQueryProxyAndHttpConfig.PROXY_PASSWORD_OPTION);
+
+  private static final ImmutableSet<String> RESTRICTABLE_HADOOP_PROXY_OPTIONS =
+      ImmutableSet.of(
+          SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_ADDRESS_PROPERTY,
+          SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_USERNAME_PROPERTY,
+          SparkBigQueryProxyAndHttpConfig.GCS_CONFIG_PROXY_PASSWORD_PROPERTY);
 
   private static final String SPARK_HADOOP_PREFIX = "spark.hadoop.";
 
@@ -459,8 +480,36 @@ public class SparkBigQueryConfig
           RESTRICTABLE_CREDENTIAL_OPTIONS,
           RESTRICTABLE_HADOOP_CREDENTIAL_OPTIONS);
     }
+    boolean restrictEndpointAndProxyOptionsToStaticConf =
+        parseStrictBooleanOption(
+            getStaticAdminOption(
+                staticGlobalOptions, RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION),
+            RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION);
+    if (restrictEndpointAndProxyOptionsToStaticConf) {
+      rejectDisallowedOptions(
+          options, RESTRICTABLE_ENDPOINT_AND_PROXY_OPTIONS, RESTRICTABLE_HADOOP_PROXY_OPTIONS);
+      rejectRuntimeSessionOverrides(
+          staticGlobalOptions,
+          originalGlobalOptions,
+          RESTRICTABLE_ENDPOINT_AND_PROXY_OPTIONS,
+          RESTRICTABLE_HADOOP_PROXY_OPTIONS);
+    }
     config.sparkBigQueryProxyAndHttpConfig =
-        SparkBigQueryProxyAndHttpConfig.from(options, globalOptions, hadoopConfiguration);
+        restrictEndpointAndProxyOptionsToStaticConf
+            ? SparkBigQueryProxyAndHttpConfig.from(
+                options,
+                globalOptions,
+                hadoopConfiguration,
+                getStaticAdminOption(
+                        staticGlobalOptions, SparkBigQueryProxyAndHttpConfig.PROXY_ADDRESS_OPTION)
+                    .toJavaUtil(),
+                getStaticAdminOption(
+                        staticGlobalOptions, SparkBigQueryProxyAndHttpConfig.PROXY_USERNAME_OPTION)
+                    .toJavaUtil(),
+                getStaticAdminOption(
+                        staticGlobalOptions, SparkBigQueryProxyAndHttpConfig.PROXY_PASSWORD_OPTION)
+                    .toJavaUtil())
+            : SparkBigQueryProxyAndHttpConfig.from(options, globalOptions, hadoopConfiguration);
     // Issue #247
     // we need those parameters in case a read from query is issued
     config.viewsEnabled = getAnyBooleanOption(globalOptions, options, VIEWS_ENABLED_OPTION, false);
@@ -682,8 +731,14 @@ public class SparkBigQueryConfig
             .transform(SparkBigQueryConfig::splitOnComma)
             .or(ImmutableList.of());
     config.bigQueryStorageGrpcEndpoint =
-        getAnyOption(globalOptions, options, "bigQueryStorageGrpcEndpoint");
-    config.bigQueryHttpEndpoint = getAnyOption(globalOptions, options, "bigQueryHttpEndpoint");
+        restrictEndpointAndProxyOptionsToStaticConf
+            ? getStaticAdminOption(staticGlobalOptions, BIGQUERY_STORAGE_GRPC_ENDPOINT_OPTION)
+            : getAnyOption(globalOptions, options, BIGQUERY_STORAGE_GRPC_ENDPOINT_OPTION);
+    config.bigQueryHttpEndpoint =
+        restrictEndpointAndProxyOptionsToStaticConf
+            ? validateHttpsEndpoint(
+                getStaticAdminOption(staticGlobalOptions, BIGQUERY_HTTP_ENDPOINT_OPTION))
+            : getAnyOption(globalOptions, options, BIGQUERY_HTTP_ENDPOINT_OPTION);
     config.encodedCreateReadSessionRequest =
         getAnyOption(globalOptions, options, "bqEncodedCreateReadSessionRequest");
     config.numBackgroundThreadsPerStream =
@@ -1116,6 +1171,57 @@ public class SparkBigQueryConfig
       }
     }
     return com.google.common.base.Optional.of(ImmutableSet.copyOf(entries));
+  }
+
+  private static com.google.common.base.Optional<String> validateHttpsEndpoint(
+      com.google.common.base.Optional<String> rawEndpoint) {
+    if (!rawEndpoint.isPresent()) {
+      return rawEndpoint;
+    }
+    String endpoint = rawEndpoint.get().trim();
+    URI uri = parseHttpsEndpointUri(endpoint);
+    int port = uri.getPort();
+    boolean validPort = port == -1 || (port >= 1 && port <= 65535);
+    if (!"https".equalsIgnoreCase(uri.getScheme())
+        || uri.getHost() == null
+        || uri.getHost().isEmpty()
+        || !validPort
+        || uri.getRawUserInfo() != null
+        || uri.getRawQuery() != null
+        || uri.getRawFragment() != null) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' must use an https:// URL with a valid host and port, and no user info,"
+                  + " query, or fragment when '%s%s' is enabled; received '%s'.",
+              BIGQUERY_HTTP_ENDPOINT_OPTION,
+              CONF_PREFIX,
+              RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION,
+              endpoint));
+    }
+    return com.google.common.base.Optional.of(endpoint);
+  }
+
+  private static URI parseHttpsEndpointUri(String endpoint) {
+    if (endpoint.isEmpty()) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' must be a valid https:// URL when '%s%s' is enabled.",
+              BIGQUERY_HTTP_ENDPOINT_OPTION,
+              CONF_PREFIX,
+              RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION));
+    }
+    try {
+      return new URI(endpoint);
+    } catch (URISyntaxException e) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' must be a valid https:// URL when '%s%s' is enabled; received '%s'.",
+              BIGQUERY_HTTP_ENDPOINT_OPTION,
+              CONF_PREFIX,
+              RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION,
+              endpoint),
+          e);
+    }
   }
 
   public Credentials createCredentials() {

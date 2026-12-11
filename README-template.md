@@ -1552,10 +1552,10 @@ other JVM language such as Scala or Kotlin. The jar containing the implementatio
 #### Multi-Tenant Security Hardening
 
 On shared multi-tenant SQL servers (such as Spark Thrift Server, Apache Kyuubi, or Spark Connect),
-administrators can lock down credential file and custom `AccessTokenProvider` options using static
-Spark configuration (`spark-defaults.conf` or `spark-submit --conf`). These policy properties are
-read exclusively from static `SparkConf` and cannot be set or modified via per-query `OPTIONS`,
-table properties, or runtime `SET` / `spark.conf.set`:
+administrators can lock down credential, endpoint, proxy, and custom `AccessTokenProvider` options
+using static Spark configuration (`spark-defaults.conf` or `spark-submit --conf`). These policy
+properties are read exclusively from static `SparkConf` and cannot be set or modified via per-query
+`OPTIONS`, table properties, or runtime `SET` / `spark.conf.set`:
 
 * `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
@@ -1564,6 +1564,16 @@ table properties, or runtime `SET` / `spark.conf.set`:
   configuration for `google.cloud.auth.service.account.json.keyfile`). When enabled,
   `BigQueryCatalog` credential properties configured under `spark.sql.catalog.<name>.*` are also
   rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
+  instead. Non-boolean values fail fast with `IllegalArgumentException`.
+* `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` (default: `false`): When
+  set to `true`, rejects `bigQueryHttpEndpoint`, `bigQueryStorageGrpcEndpoint`, `proxyAddress`,
+  `proxyUsername`, `proxyPassword`, `fs.gs.proxy.address`, `fs.gs.proxy.username`, and
+  `fs.gs.proxy.password` in per-query options, table properties, and runtime `SQLConf` (`SET` /
+  `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
+  configuration for `fs.gs.proxy.*`). Also requires any configured `bigQueryHttpEndpoint` to use an
+  `https://` URL with a valid host and port, and no user info, query, or fragment. When enabled,
+  `BigQueryCatalog` endpoint and proxy properties configured under `spark.sql.catalog.<name>.*` are
+  also rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
   instead. Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
   comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
