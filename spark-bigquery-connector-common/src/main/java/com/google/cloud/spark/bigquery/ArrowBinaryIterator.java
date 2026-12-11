@@ -48,7 +48,7 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnVector;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 
-public class ArrowBinaryIterator implements Iterator<InternalRow> {
+public class ArrowBinaryIterator implements Iterator<InternalRow>, AutoCloseable {
 
   @VisibleForTesting static final long DEFAULT_MAX_ALLOCATION = 500L * 1024 * 1024;
   private final Optional<BigQueryStorageReadRowsTracer> bigQueryStorageReadRowsTracer;
@@ -152,7 +152,11 @@ public class ArrowBinaryIterator implements Iterator<InternalRow> {
       this.bigQueryStorageReadRowsTracer = bigQueryStorageReadRowsTracer;
       this.enableTimestampRebase = enableTimestampRebase;
     } catch (RuntimeException e) {
-      closeQuietly(createdStreamReader, e);
+      if (createdStreamReader != null) {
+        closeQuietly(createdStreamReader, e);
+      } else {
+        closeQuietly(decompressedBatch, e);
+      }
       closeQuietly(createdChildAllocator, e);
       closeQuietly(createdRootAllocator, e);
       throw e;
@@ -177,7 +181,7 @@ public class ArrowBinaryIterator implements Iterator<InternalRow> {
     while (!currentIterator.hasNext()) {
       try {
         if (!arrowReaderIterator.hasNext()) {
-          closeResources();
+          close();
           return false;
         }
         currentIterator = toArrowRows(arrowReaderIterator.next(), columnsInOrder);
@@ -195,7 +199,8 @@ public class ArrowBinaryIterator implements Iterator<InternalRow> {
     return currentIterator.next();
   }
 
-  private void closeResources() {
+  @Override
+  public void close() {
     if (closed) {
       return;
     }

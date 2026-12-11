@@ -219,6 +219,39 @@ public class ArrowBinaryIteratorTest {
   }
 
   @Test
+  public void testEarlyCloseReleasesResourcesCleanly() throws IOException {
+    SerializedArrowData data = createBigIntArrowBatch(100L, 200L, 300L);
+    ReadRowsResponse response =
+        ReadRowsResponse.newBuilder()
+            .setArrowRecordBatch(
+                ArrowRecordBatch.newBuilder()
+                    .setSerializedRecordBatch(ByteString.copyFrom(data.batchBytes))
+                    .build())
+            .build();
+
+    try (ArrowBinaryIterator iterator =
+        new ArrowBinaryIterator(
+            ImmutableList.of("int_col"),
+            data.schema,
+            response,
+            Optional.empty(),
+            Optional.empty(),
+            ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED)) {
+      assertThat(iterator.hasNext()).isTrue();
+      assertThat(iterator.next().getLong(0)).isEqualTo(100L);
+      assertThat(iterator.isClosed()).isFalse();
+
+      // Close before exhausting remaining rows; should release Arrow buffers and allocators
+      // cleanly.
+      iterator.close();
+      assertThat(iterator.isClosed()).isTrue();
+      assertThat(iterator.hasNext()).isFalse();
+      // Repeated close is idempotent.
+      iterator.close();
+    }
+  }
+
+  @Test
   public void testNonPositiveMaxAllocationRejected() throws IOException {
     SerializedArrowData data = createBigIntArrowBatch(1L);
     ReadRowsResponse response =
