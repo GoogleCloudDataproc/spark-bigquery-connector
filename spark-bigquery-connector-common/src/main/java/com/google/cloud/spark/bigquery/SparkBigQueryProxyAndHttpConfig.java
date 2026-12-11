@@ -197,9 +197,9 @@ public class SparkBigQueryProxyAndHttpConfig implements BigQueryProxyConfig, Ser
 
   private static com.google.common.base.Optional<String> getStaticOrHadoopProperty(
       Optional<String> staticOption, Configuration hadoopConfiguration, String gcsProperty) {
-    return fromJavaUtil(
-        firstPresent(
-            staticOption, fromNullable(hadoopConfiguration.get(gcsProperty)).toJavaUtil()));
+    Optional<String> hadoopOption =
+        Optional.ofNullable(hadoopConfiguration).map(conf -> conf.get(gcsProperty));
+    return fromJavaUtil(firstPresent(staticOption, hadoopOption));
   }
 
   private static com.google.common.base.Optional<String> getProperty(
