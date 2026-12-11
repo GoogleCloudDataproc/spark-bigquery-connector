@@ -26,6 +26,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 import com.google.api.core.ApiFunction;
+import com.google.api.gax.core.BackgroundResource;
 import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.FixedHeaderProvider;
@@ -40,6 +41,7 @@ import com.google.cloud.bigquery.storage.v1.BigQueryWriteClient;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Sets;
 import io.grpc.HttpConnectProxiedSocketAddress;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.ProxiedSocketAddress;
@@ -50,6 +52,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.PrivateKey;
@@ -57,10 +60,17 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.After;
 import org.junit.Test;
 import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
@@ -100,6 +110,12 @@ public class BigQueryClientFactoryTest {
   public BigQueryClientFactoryTest() {
     when(bigQueryConfig.useParentProjectForMetadataOperations()).thenReturn(false);
     this.headerProvider = HttpUtil.createHeaderProvider(bigQueryConfig, "test-agent");
+  }
+
+  @After
+  public void shutDownClients() {
+    // The clients are cached JVM-wide, so that each test starts with empty caches
+    BigQueryClientFactory.shutdownAllClients();
   }
 
   @Test
@@ -812,6 +828,279 @@ public class BigQueryClientFactoryTest {
     assertThat(connectAddress.getTargetAddress()).isEqualTo(target);
     assertThat(connectAddress.getUsername()).isEqualTo(expectedUsername);
     assertThat(connectAddress.getPassword()).isEqualTo(expectedPassword);
+  }
+
+  @Test
+  public void testClientsAreNotSharedAcrossDistinctAccessTokens() {
+    // GoogleCredentials.equals() ignores the access token
+    BigQueryClientFactory factoryA =
+        factoryWithCredentials(GoogleCredentials.create(new AccessToken("token-a", null)));
+    BigQueryClientFactory factoryB =
+        factoryWithCredentials(GoogleCredentials.create(new AccessToken("token-b", null)));
+    BigQueryClientFactory otherFactoryA =
+        factoryWithCredentials(GoogleCredentials.create(new AccessToken("token-a", null)));
+
+    assertThat(factoryB.getBigQueryReadClient())
+        .isNotSameInstanceAs(factoryA.getBigQueryReadClient());
+    assertThat(factoryB.getBigQueryWriteClient())
+        .isNotSameInstanceAs(factoryA.getBigQueryWriteClient());
+    assertThat(otherFactoryA.getBigQueryReadClient())
+        .isSameInstanceAs(factoryA.getBigQueryReadClient());
+    assertThat(otherFactoryA.getBigQueryWriteClient())
+        .isSameInstanceAs(factoryA.getBigQueryWriteClient());
+    // Factories are equal if and only if they share clients
+    assertThat(factoryB).isNotEqualTo(factoryA);
+    assertThat(otherFactoryA).isEqualTo(factoryA);
+    assertThat(otherFactoryA.hashCode()).isEqualTo(factoryA.hashCode());
+  }
+
+  @Test
+  public void testClientsAreNotSharedAcrossUsersOfACustomAccessTokenProvider() {
+    // A custom provider may resolve its principal from the current user
+    Credentials credentials =
+        new AccessTokenProviderCredentials(
+            new ClientCacheKeyTest.TestAccessTokenProvider("current-user"));
+    BigQueryClientFactory alice =
+        new BigQueryClientFactory(
+            supplierOf(credentials), headerProvider, customAccessTokenProviderConfig("alice"));
+    BigQueryClientFactory bob =
+        new BigQueryClientFactory(
+            supplierOf(credentials), headerProvider, customAccessTokenProviderConfig("bob"));
+    BigQueryClientFactory otherAlice =
+        new BigQueryClientFactory(
+            supplierOf(credentials), headerProvider, customAccessTokenProviderConfig("alice"));
+
+    assertThat(bob.getBigQueryWriteClient()).isNotSameInstanceAs(alice.getBigQueryWriteClient());
+    assertThat(bob.getBigQueryReadClient()).isNotSameInstanceAs(alice.getBigQueryReadClient());
+    assertThat(otherAlice.getBigQueryWriteClient())
+        .isSameInstanceAs(alice.getBigQueryWriteClient());
+    assertThat(otherAlice.getBigQueryReadClient()).isSameInstanceAs(alice.getBigQueryReadClient());
+  }
+
+  @Test
+  public void testClientsAreNotSharedAcrossDistinctSourcesOfImpersonatedCredentials()
+      throws Exception {
+    String target = "target@project.iam.gserviceaccount.com";
+    BigQueryClientFactory poolA =
+        factoryWithCredentials(
+            ClientCacheKeyTest.impersonated(
+                ClientCacheKeyTest.externalAccount("//iam.googleapis.com/pools/pool-a"), target));
+    BigQueryClientFactory poolB =
+        factoryWithCredentials(
+            ClientCacheKeyTest.impersonated(
+                ClientCacheKeyTest.externalAccount("//iam.googleapis.com/pools/pool-b"), target));
+
+    assertThat(poolB.getBigQueryReadClient()).isNotSameInstanceAs(poolA.getBigQueryReadClient());
+    assertThat(poolB.getBigQueryWriteClient()).isNotSameInstanceAs(poolA.getBigQueryWriteClient());
+  }
+
+  @Test
+  public void testClientIsSharedWithCredentialsThatRefreshedTheirToken() {
+    ServiceAccountCredentials.Builder refreshed =
+        createServiceAccountCredentials("test-client-id").toBuilder();
+    refreshed.setAccessToken(
+        new AccessToken("refreshed-token", new Date(System.currentTimeMillis() + 3_600_000)));
+    BigQueryClientFactory factory =
+        factoryWithCredentials(createServiceAccountCredentials("test-client-id"));
+    BigQueryClientFactory refreshedFactory = factoryWithCredentials(refreshed.build());
+
+    assertThat(refreshedFactory.getBigQueryReadClient())
+        .isSameInstanceAs(factory.getBigQueryReadClient());
+    assertThat(refreshedFactory.getBigQueryWriteClient())
+        .isSameInstanceAs(factory.getBigQueryWriteClient());
+  }
+
+  @Test
+  public void testClientCacheKeyIsComputedInEachJvm() throws Exception {
+    Field keyField = BigQueryClientFactory.class.getDeclaredField("clientCacheKey");
+    assertThat(Modifier.isTransient(keyField.getModifiers())).isTrue();
+    keyField.setAccessible(true);
+    BigQueryConfig serializableConfig =
+        mock(
+            BigQueryConfig.class,
+            withSettings().serializable().defaultAnswer(Answers.RETURNS_DEEP_STUBS));
+    BigQueryClientFactory factory =
+        new BigQueryClientFactory(
+            supplierOf(GoogleCredentials.create(new AccessToken("token", null))),
+            FixedHeaderProvider.create("user-agent", "test-agent"),
+            serializableConfig);
+    BigQueryWriteClient writeClient = factory.getBigQueryWriteClient();
+
+    BigQueryClientFactory deserializedFactory = serializeAndDeserialize(factory);
+
+    // The key is not serialized, as its digests are only valid in the JVM that computed them
+    assertThat(keyField.get(deserializedFactory)).isNull();
+    assertThat(deserializedFactory.getBigQueryWriteClient()).isSameInstanceAs(writeClient);
+    assertThat(keyField.get(deserializedFactory)).isEqualTo(factory.getClientCacheKey());
+    assertThat(deserializedFactory).isEqualTo(factory);
+  }
+
+  @Test
+  public void testDeserializedFactoryWithImpersonatedCredentialsSharesTheClient() throws Exception {
+    // For example a task running in the driver's JVM, as in local mode
+    BigQueryConfig serializableConfig =
+        mock(
+            BigQueryConfig.class,
+            withSettings().serializable().defaultAnswer(Answers.RETURNS_DEEP_STUBS));
+    BigQueryClientFactory factory =
+        new BigQueryClientFactory(
+            supplierOf(
+                ClientCacheKeyTest.impersonated(
+                    GoogleCredentials.create(new AccessToken("source-token", null)),
+                    "target@project.iam.gserviceaccount.com")),
+            FixedHeaderProvider.create("user-agent", "test-agent"),
+            serializableConfig);
+
+    BigQueryClientFactory deserializedFactory = serializeAndDeserialize(factory);
+
+    assertThat(deserializedFactory.getBigQueryWriteClient())
+        .isSameInstanceAs(factory.getBigQueryWriteClient());
+  }
+
+  @Test
+  public void testConcurrentRequestsOfEqualFactoriesShareASingleClient() throws Exception {
+    int threads = 16;
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService executor = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<BigQueryReadClient>> readClients = new ArrayList<>();
+      List<Future<BigQueryWriteClient>> writeClients = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        BigQueryClientFactory factory =
+            new BigQueryClientFactory(
+                bigQueryCredentialsSupplier,
+                headerProvider,
+                new TestBigQueryConfig(Optional.of("localhost:9999")));
+        readClients.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  return factory.getBigQueryReadClient();
+                }));
+        writeClients.add(
+            executor.submit(
+                () -> {
+                  start.await();
+                  return factory.getBigQueryWriteClient();
+                }));
+      }
+      start.countDown();
+
+      Set<BigQueryReadClient> distinctReadClients = Sets.newIdentityHashSet();
+      for (Future<BigQueryReadClient> readClient : readClients) {
+        distinctReadClients.add(readClient.get(30, TimeUnit.SECONDS));
+      }
+      Set<BigQueryWriteClient> distinctWriteClients = Sets.newIdentityHashSet();
+      for (Future<BigQueryWriteClient> writeClient : writeClients) {
+        distinctWriteClients.add(writeClient.get(30, TimeUnit.SECONDS));
+      }
+      assertThat(distinctReadClients).hasSize(1);
+      assertThat(distinctWriteClients).hasSize(1);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testEvictedClientIsShutDownOnlyOnceNoLongerUsed() throws Exception {
+    BigQueryClientFactory factory =
+        new BigQueryClientFactory(
+            bigQueryCredentialsSupplier,
+            headerProvider,
+            new TestBigQueryConfig(Optional.of("localhost:9999")));
+
+    BackgroundResource evictedClientStub = evictReadClientWhileInUse(factory);
+
+    // Once no caller references the evicted client anymore, it is shut down
+    ClientCacheTest.awaitShutdown(BigQueryClientFactory.getReadClientCache(), evictedClientStub);
+    assertThat(factory.getBigQueryReadClient().isShutdown()).isFalse();
+  }
+
+  @Test
+  public void testShutdownAllClientsShutsDownCachedAndEvictedClients() {
+    BigQueryClientFactory factory =
+        new BigQueryClientFactory(
+            bigQueryCredentialsSupplier,
+            headerProvider,
+            new TestBigQueryConfig(Optional.of("localhost:9999")));
+    BigQueryReadClient evictedReadClient = factory.getBigQueryReadClient();
+    BigQueryClientFactory.getReadClientCache().invalidateAll();
+    BigQueryReadClient readClient = factory.getBigQueryReadClient();
+    BigQueryWriteClient writeClient = factory.getBigQueryWriteClient();
+
+    // What the JVM shutdown hook does
+    BigQueryClientFactory.shutdownAllClients();
+
+    assertThat(evictedReadClient.isShutdown()).isTrue();
+    assertThat(readClient.isShutdown()).isTrue();
+    assertThat(writeClient.isShutdown()).isTrue();
+  }
+
+  @Test
+  public void testClientShutDownByACallerIsReplaced() {
+    BigQueryClientFactory factory =
+        new BigQueryClientFactory(
+            bigQueryCredentialsSupplier,
+            headerProvider,
+            new TestBigQueryConfig(Optional.of("localhost:9999")));
+    BigQueryWriteClient writeClient = factory.getBigQueryWriteClient();
+
+    writeClient.shutdown();
+
+    BigQueryWriteClient replacement = factory.getBigQueryWriteClient();
+    assertThat(replacement).isNotSameInstanceAs(writeClient);
+    assertThat(replacement.isShutdown()).isFalse();
+  }
+
+  // Returns the stub of the evicted client only, so that the caller does not reference the client
+  private static BackgroundResource evictReadClientWhileInUse(BigQueryClientFactory factory) {
+    // For example a client serving a ReadRows stream
+    BigQueryReadClient inUse = factory.getBigQueryReadClient();
+
+    BigQueryClientFactory.getReadClientCache().invalidateAll();
+
+    // Eviction does not break the work in progress, and new requests get a new client
+    assertThat(inUse.isShutdown()).isFalse();
+    BigQueryReadClient replacement = factory.getBigQueryReadClient();
+    assertThat(replacement).isNotSameInstanceAs(inUse);
+    assertThat(inUse.isShutdown()).isFalse();
+    return inUse.getStub();
+  }
+
+  private BigQueryClientFactory factoryWithCredentials(Credentials credentials) {
+    return new BigQueryClientFactory(
+        supplierOf(credentials),
+        headerProvider,
+        new TestBigQueryConfig(Optional.of("localhost:9999")));
+  }
+
+  private static BigQueryCredentialsSupplier supplierOf(Credentials credentials) {
+    BigQueryCredentialsSupplier supplier = mock(BigQueryCredentialsSupplier.class);
+    when(supplier.getCredentials()).thenReturn(credentials);
+    when(supplier.getUniverseDomain()).thenReturn(Credentials.GOOGLE_DEFAULT_UNIVERSE);
+    return supplier;
+  }
+
+  private BigQueryConfig customAccessTokenProviderConfig(String userName) {
+    BigQueryConfig config = mock(BigQueryConfig.class);
+    when(config.getBigQueryProxyConfig()).thenReturn(bigQueryProxyConfig);
+    when(config.getChannelPoolSize()).thenReturn(1);
+    when(config.getAccessTokenProviderFQCN())
+        .thenReturn(Optional.of(ClientCacheKeyTest.TestAccessTokenProvider.class.getName()));
+    when(config.getLoggedInUserName()).thenReturn(userName);
+    return config;
+  }
+
+  private static BigQueryClientFactory serializeAndDeserialize(BigQueryClientFactory factory)
+      throws Exception {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+      out.writeObject(factory);
+    }
+    try (ObjectInputStream in =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      return (BigQueryClientFactory) in.readObject();
+    }
   }
 
   private ServiceAccountCredentials createServiceAccountCredentials(String clientId) {

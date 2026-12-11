@@ -56,10 +56,13 @@ import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.http.BaseHttpServiceException;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -73,6 +76,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -89,18 +93,38 @@ public class BigQueryClient {
 
   private static final List<Runnable> CLEANUP_JOBS = new ArrayList<>();
 
+  private static final int DESTINATION_TABLE_CACHE_MAX_SIZE = 1000;
+
+  /*
+   * Materialized query results, shared by the clients of the JVM. The key includes the caller
+   * identity, so a client never reuses a table materialized with other credentials, and every
+   * client applies its own cacheExpirationTimeInMinutes to the entries it reads.
+   */
+  private static final Cache<DestinationTableCacheKey, CachedEntry<TableInfo>>
+      DESTINATION_TABLE_CACHE =
+          CacheBuilder.newBuilder().maximumSize(DESTINATION_TABLE_CACHE_MAX_SIZE).build();
+
   private final BigQuery bigQuery;
   // The rest client is generated directly from the API, and therefore returns more metadata than
   // the
   // google-cloud-bigquery client above,
   private final Bigquery bigqueryRestClient;
-  private final Cache<String, TableInfo> destinationTableCache;
+  private final Cache<DestinationTableCacheKey, CachedEntry<TableInfo>> destinationTableCache;
+  private final Ticker ticker;
+  private final Optional<BigQueryCallerIdentity> callerIdentity;
+  private final int cacheExpirationTimeInMinutes;
   private final Optional<String> materializationProject;
   private final Optional<String> materializationDataset;
   private final JobConfigurationFactory jobConfigurationFactory;
   private final Optional<BigQueryJobCompletionListener> jobCompletionListener;
   private final long bigQueryJobTimeoutInMinutes;
 
+  /**
+   * @deprecated Use {@link #BigQueryClient(BigQuery, Optional, Optional, Map, Priority, Optional,
+   *     long, Optional, int)}. The given cache is ignored, and materialized query results are not
+   *     cached, as this constructor does not know which principal the client authenticates as.
+   */
+  @Deprecated
   public BigQueryClient(
       BigQuery bigQuery,
       Optional<String> materializationProject,
@@ -110,11 +134,70 @@ public class BigQueryClient {
       Priority queryJobPriority,
       Optional<BigQueryJobCompletionListener> jobCompletionListener,
       long bigQueryJobTimeoutInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        labels,
+        queryJobPriority,
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes,
+        Optional.empty(),
+        0);
+  }
+
+  /**
+   * @param callerIdentity the identity of the principal the client authenticates as, see {@link
+   *     BigQueryCredentialsSupplier#getCallerIdentity()}. Materialized query results are only
+   *     cached and reused when it is present.
+   * @param cacheExpirationTimeInMinutes how long a materialized query result can be reused, 0
+   *     disables the cache
+   */
+  public BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes,
+      Optional<BigQueryCallerIdentity> callerIdentity,
+      int cacheExpirationTimeInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        labels,
+        queryJobPriority,
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes,
+        callerIdentity,
+        cacheExpirationTimeInMinutes,
+        DESTINATION_TABLE_CACHE,
+        Ticker.systemTicker());
+  }
+
+  // VisibleForTesting
+  BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes,
+      Optional<BigQueryCallerIdentity> callerIdentity,
+      int cacheExpirationTimeInMinutes,
+      Cache<DestinationTableCacheKey, CachedEntry<TableInfo>> destinationTableCache,
+      Ticker ticker) {
     this.bigQuery = bigQuery;
     this.bigqueryRestClient = createRestClient(bigQuery);
     this.materializationProject = materializationProject;
     this.materializationDataset = materializationDataset;
     this.destinationTableCache = destinationTableCache;
+    this.ticker = ticker;
+    this.callerIdentity = Preconditions.checkNotNull(callerIdentity, "callerIdentity");
+    this.cacheExpirationTimeInMinutes = cacheExpirationTimeInMinutes;
     this.jobConfigurationFactory = new JobConfigurationFactory(labels, queryJobPriority);
     this.jobCompletionListener = jobCompletionListener;
     this.bigQueryJobTimeoutInMinutes = bigQueryJobTimeoutInMinutes;
@@ -541,6 +624,11 @@ public class BigQueryClient {
     return bigQuery.getOptions().getProjectId();
   }
 
+  /** Returns the identity of the principal the client authenticates as, if known. */
+  Optional<BigQueryCallerIdentity> getCallerIdentity() {
+    return callerIdentity;
+  }
+
   public Iterable<Dataset> listDatasets() {
     return listDatasetsForProject(getProjectId());
   }
@@ -828,7 +916,7 @@ public class BigQueryClient {
             queryParameterHelper,
             kmsKeyName);
 
-    return materializeTable(querySql, tableBuilder);
+    return materializeTable(tableBuilder);
   }
 
   /**
@@ -906,37 +994,73 @@ public class BigQueryClient {
       int expirationTimeInMinutes,
       QueryParameterHelper queryParameterHelper,
       Optional<String> kmsKeyName) {
+    return materializeTable(
+        new TempTableBuilder(
+            this,
+            querySql,
+            destinationTableId,
+            expirationTimeInMinutes,
+            jobConfigurationFactory,
+            Collections.emptyMap(),
+            queryParameterHelper,
+            kmsKeyName));
+  }
+
+  private TableInfo materializeTable(TempTableBuilder tmpTableBuilder) {
     try {
-      return destinationTableCache.get(
-          querySql,
-          new TempTableBuilder(
-              this,
-              querySql,
-              destinationTableId,
-              expirationTimeInMinutes,
-              jobConfigurationFactory,
-              Collections.emptyMap(),
-              queryParameterHelper,
-              kmsKeyName));
+      Optional<DestinationTableCacheKey> cacheKey = createDestinationTableCacheKey(tmpTableBuilder);
+      if (!cacheKey.isPresent()) {
+        return tmpTableBuilder.call();
+      }
+      CachedEntry<TableInfo> cachedEntry = destinationTableCache.getIfPresent(cacheKey.get());
+      if (cachedEntry != null) {
+        if (cachedEntry.isFresh(ticker.read(), cacheExpirationTimeInMinutes)) {
+          return cachedEntry.getValue();
+        }
+        // Older than this client accepts, even if it may still be fresh for its writer.
+        destinationTableCache.asMap().remove(cacheKey.get(), cachedEntry);
+      }
+      // Concurrent clients with the same key wait for a single materialization.
+      return destinationTableCache
+          .get(cacheKey.get(), () -> new CachedEntry<>(tmpTableBuilder.call(), ticker.read()))
+          .getValue();
+    } catch (ExecutionException | UncheckedExecutionException e) {
+      throw destinationTableCreationFailed(tmpTableBuilder.querySql, e.getCause());
     } catch (Exception e) {
-      throw new BigQueryConnectorException(
-          BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
-          String.format(
-              "Error creating destination table using the following query: [%s]", querySql),
-          e);
+      throw destinationTableCreationFailed(tmpTableBuilder.querySql, e);
     }
   }
 
-  private TableInfo materializeTable(String querySql, TempTableBuilder tmpTableBuilder) {
-    try {
-      return destinationTableCache.get(querySql, tmpTableBuilder);
-    } catch (Exception e) {
-      throw new BigQueryConnectorException(
-          BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
-          String.format(
-              "Error creating destination table using the following query: [%s]", querySql),
-          e);
+  private static BigQueryConnectorException destinationTableCreationFailed(
+      String querySql, Throwable cause) {
+    return new BigQueryConnectorException(
+        BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
+        String.format("Error creating destination table using the following query: [%s]", querySql),
+        cause);
+  }
+
+  /**
+   * Returns the key of the materialized query result in the destination table cache, or empty if
+   * the result must not be cached.
+   */
+  private Optional<DestinationTableCacheKey> createDestinationTableCacheKey(
+      TempTableBuilder tmpTableBuilder) {
+    if (cacheExpirationTimeInMinutes <= 0 || !callerIdentity.isPresent()) {
+      return Optional.empty();
     }
+    BigQueryOptions options = bigQuery.getOptions();
+    return Optional.of(
+        new DestinationTableCacheKey(
+            callerIdentity.get(),
+            Optional.ofNullable(options.getProjectId()),
+            Optional.ofNullable(options.getLocation()),
+            Optional.ofNullable(options.getHost()),
+            tmpTableBuilder.tempTable.map(TableId::getProject),
+            tmpTableBuilder.tempTable.map(TableId::getDataset),
+            tmpTableBuilder.kmsKeyName,
+            tmpTableBuilder.expirationTimeInMinutes,
+            tmpTableBuilder.querySql,
+            tmpTableBuilder.queryParameterHelper));
   }
 
   public JobStatistics.LoadStatistics loadDataIntoTable(

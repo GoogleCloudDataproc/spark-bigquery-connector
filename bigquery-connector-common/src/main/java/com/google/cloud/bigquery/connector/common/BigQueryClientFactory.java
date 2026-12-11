@@ -22,7 +22,6 @@ import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
 import com.google.api.gax.rpc.HeaderProvider;
 import com.google.api.gax.rpc.UnaryCallSettings;
 import com.google.auth.Credentials;
-import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadClient;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadSettings;
@@ -31,18 +30,17 @@ import com.google.cloud.bigquery.storage.v1.BigQueryWriteSettings;
 import com.google.cloud.bigquery.storage.v1.CreateReadSessionRequest;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Objects;
+import com.google.common.base.Ticker;
 import com.google.inject.Inject;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.netty.NettyChannelBuilder;
 import java.io.IOException;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
-import java.util.Arrays;
 import java.util.Calendar;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.threeten.bp.Duration;
@@ -51,20 +49,41 @@ import org.threeten.bp.Duration;
  * Since Guice recommends to avoid injecting closeable resources (see
  * https://github.com/google/guice/wiki/Avoid-Injecting-Closable-Resources), this factory creates
  * and caches clients and also closes them during JVM shutdown.
+ *
+ * <p>The clients are cached in bounded JVM-wide caches, and shared by all the factories with the
+ * same {@link ClientCacheKey}, so that distinct credentials never share a client. Callers must not
+ * close the returned clients. A client evicted from a cache is only shut down once no caller uses
+ * it anymore, see {@link ClientCache}.
  */
 public class BigQueryClientFactory implements Serializable {
 
   private static final long serialVersionUID = 7960760163401041247L;
 
   private static final Logger log = LoggerFactory.getLogger(BigQueryClientFactory.class);
-  private static final Map<BigQueryClientFactory, BigQueryReadClient> readClientMap =
-      new HashMap<>();
-  // Guarded by readClientMap. Created together with the read client, so that the number of
-  // channels matches the client's channel pool.
-  private static final Map<BigQueryClientFactory, ReadRowsChannelSelector>
-      readRowsChannelSelectorMap = new HashMap<>();
-  private static final Map<BigQueryClientFactory, BigQueryWriteClient> writeClientMap =
-      new HashMap<>();
+
+  // The limits of each client cache. A JVM usually needs a few clients, one per distinct
+  // credentials and settings. These generous limits only matter when the credentials keep changing,
+  // for example with short-lived access tokens or many users.
+  private static final int MAX_CACHED_CLIENTS = 256;
+  private static final long CLIENT_IDLE_TIMEOUT_MINUTES = 60;
+
+  private static final ClientCache<ClientCacheKey, ReadClientEntry> readClientCache =
+      new ClientCache<>(
+          MAX_CACHED_CLIENTS,
+          CLIENT_IDLE_TIMEOUT_MINUTES,
+          TimeUnit.MINUTES,
+          Ticker.systemTicker(),
+          entry -> entry.client,
+          entry -> entry.client.getStub());
+  private static final ClientCache<ClientCacheKey, BigQueryWriteClient> writeClientCache =
+      new ClientCache<>(
+          MAX_CACHED_CLIENTS,
+          CLIENT_IDLE_TIMEOUT_MINUTES,
+          TimeUnit.MINUTES,
+          Ticker.systemTicker(),
+          client -> client,
+          BigQueryWriteClient::getStub);
+  private static final AtomicBoolean shutdownHookRegistered = new AtomicBoolean();
 
   // using the user agent as HeaderProvider is not serializable
   private final HeaderProvider headerProvider;
@@ -74,8 +93,9 @@ public class BigQueryClientFactory implements Serializable {
   // when needed
   private final byte[] serializedCredentials;
   private transient volatile Credentials credentials;
+  // Computed in each JVM, as its digests can only be compared within the JVM that computed them
+  private transient volatile ClientCacheKey clientCacheKey;
 
-  private int cachedHashCode = 0;
   private String universeDomain;
 
   @Inject
@@ -92,22 +112,7 @@ public class BigQueryClientFactory implements Serializable {
   }
 
   public BigQueryReadClient getBigQueryReadClient() {
-    synchronized (readClientMap) {
-      if (!readClientMap.containsKey(this)) {
-        int channelPoolSize = this.bqConfig.getChannelPoolSize();
-        BigQueryReadClient bigQueryReadClient =
-            createBigQueryReadClient(
-                this.bqConfig.getBigQueryStorageGrpcEndpoint(),
-                channelPoolSize,
-                this.bqConfig.getFlowControlWindowBytes());
-        ReadRowsChannelSelector selector = new ReadRowsChannelSelector(channelPoolSize);
-        Runtime.getRuntime()
-            .addShutdownHook(new Thread(() -> shutdownBigQueryReadClient(bigQueryReadClient)));
-        readClientMap.put(this, bigQueryReadClient);
-        readRowsChannelSelectorMap.put(this, selector);
-      }
-      return readClientMap.get(this);
-    }
+    return getReadClientEntry().client;
   }
 
   /**
@@ -115,49 +120,43 @@ public class BigQueryClientFactory implements Serializable {
    * {@link #getBigQueryReadClient()}, creating the client if needed.
    */
   public ReadRowsChannelSelector getReadRowsChannelSelector() {
-    synchronized (readClientMap) {
-      getBigQueryReadClient();
-      return readRowsChannelSelectorMap.get(this);
-    }
+    // If the client was evicted from the cache since getBigQueryReadClient() returned it, this
+    // returns the selector of the new client. Channel affinities wrap around the size of a channel
+    // pool, so this only affects how evenly the streams are spread.
+    return getReadClientEntry().selector;
   }
 
   public BigQueryWriteClient getBigQueryWriteClient() {
-    synchronized (writeClientMap) {
-      if (!writeClientMap.containsKey(this)) {
-        BigQueryWriteClient bigQueryWriteClient =
-            createBigQueryWriteClient(this.bqConfig.getBigQueryStorageGrpcEndpoint());
-        Runtime.getRuntime()
-            .addShutdownHook(new Thread(() -> shutdownBigQueryWriteClient(bigQueryWriteClient)));
-        writeClientMap.put(this, bigQueryWriteClient);
-      }
-    }
-
-    return writeClientMap.get(this);
+    return writeClientCache.get(
+        getClientCacheKey(),
+        () -> {
+          registerShutdownHook();
+          return createBigQueryWriteClient(this.bqConfig.getBigQueryStorageGrpcEndpoint());
+        });
   }
 
+  private ReadClientEntry getReadClientEntry() {
+    return readClientCache.get(
+        getClientCacheKey(),
+        () -> {
+          registerShutdownHook();
+          int channelPoolSize = this.bqConfig.getChannelPoolSize();
+          // Created together with the read client, so that the number of channels matches the
+          // client's channel pool.
+          ReadRowsChannelSelector selector = new ReadRowsChannelSelector(channelPoolSize);
+          BigQueryReadClient bigQueryReadClient =
+              createBigQueryReadClient(
+                  this.bqConfig.getBigQueryStorageGrpcEndpoint(),
+                  channelPoolSize,
+                  this.bqConfig.getFlowControlWindowBytes());
+          return new ReadClientEntry(bigQueryReadClient, selector);
+        });
+  }
+
+  /** Two factories are equal if and only if they share the same clients. */
   @Override
   public int hashCode() {
-    // caching the hash code, as we use it 3 times (potentially) get*Client() method
-    if (cachedHashCode == 0) {
-      // Here, credentials is an instance of GoogleCredentials which can be one out of
-      // GoogleCredentials, UserCredentials, ServiceAccountCredentials, ExternalAccountCredentials
-      // or ImpersonatedCredentials (See the class BigQueryCredentialsSupplier which supplies these
-      // Credentials). Subclasses of the abstract class ExternalAccountCredentials do not have the
-      // hashCode method defined on them and hence we get the byte array of the
-      // ExternalAccountCredentials first and then compare their hashCodes.
-      if (getCredentials() instanceof ExternalAccountCredentials) {
-        cachedHashCode =
-            Objects.hashCode(
-                Arrays.hashCode(serializedCredentials),
-                headerProvider,
-                bqConfig.getClientCreationHashCode());
-      } else {
-        cachedHashCode =
-            Objects.hashCode(
-                getCredentials(), headerProvider, bqConfig.getClientCreationHashCode());
-      }
-    }
-    return cachedHashCode;
+    return getClientCacheKey().hashCode();
   }
 
   @Override
@@ -168,22 +167,21 @@ public class BigQueryClientFactory implements Serializable {
     if (!(o instanceof BigQueryClientFactory)) {
       return false;
     }
+    return getClientCacheKey().equals(((BigQueryClientFactory) o).getClientCacheKey());
+  }
 
-    BigQueryClientFactory that = (BigQueryClientFactory) o;
-
-    if (Objects.equal(headerProvider, that.headerProvider)
-        && bqConfig.areClientCreationConfigsEqual(that.bqConfig)) {
-      // Here, credentials and that.credentials are instances of GoogleCredentials which can be one
-      // of GoogleCredentials, UserCredentials, ServiceAccountCredentials,
-      // ExternalAccountCredentials or ImpersonatedCredentials (See the class
-      // BigQueryCredentialsSupplier which supplies these Credentials). Subclasses of
-      // ExternalAccountCredentials do not have an equals method defined on them and hence we
-      // serialize and compare byte arrays if either of the credentials are instances of
-      // ExternalAccountCredentials
-      return BigQueryUtil.areCredentialsEqual(getCredentials(), that.getCredentials());
+  @VisibleForTesting
+  ClientCacheKey getClientCacheKey() {
+    ClientCacheKey key = clientCacheKey;
+    if (key == null) {
+      // Computed from the serialized credentials, like the credentials of a deserialized factory,
+      // so that the factories deserialized in the JVM that created this one share its clients.
+      // Concurrent callers may each compute the key, which is harmless as the keys are equal.
+      key =
+          ClientCacheKey.create(deserializeCredentials(), universeDomain, headerProvider, bqConfig);
+      clientCacheKey = key;
     }
-
-    return false;
+    return key;
   }
 
   @VisibleForTesting
@@ -191,18 +189,24 @@ public class BigQueryClientFactory implements Serializable {
     if (credentials == null) {
       synchronized (this) {
         if (credentials == null) {
-          credentials = BigQueryUtil.getCredentialsFromByteArray(serializedCredentials);
-          if (credentials instanceof ImpersonatedCredentials) {
-            // ImpersonatedCredentials does not serialize the internal calendar object, so we're
-            // mimicking the builder's behaviour
-            credentials =
-                ((ImpersonatedCredentials) credentials)
-                    .createWithCustomCalendar(Calendar.getInstance());
-          }
+          credentials = deserializeCredentials();
         }
       }
     }
     return credentials;
+  }
+
+  private Credentials deserializeCredentials() {
+    Credentials deserializedCredentials =
+        BigQueryUtil.getCredentialsFromByteArray(serializedCredentials);
+    if (deserializedCredentials instanceof ImpersonatedCredentials) {
+      // ImpersonatedCredentials does not serialize the internal calendar object, so we're
+      // mimicking the builder's behaviour
+      deserializedCredentials =
+          ((ImpersonatedCredentials) deserializedCredentials)
+              .createWithCustomCalendar(Calendar.getInstance());
+    }
+    return deserializedCredentials;
   }
 
   private BigQueryReadClient createBigQueryReadClient(
@@ -317,15 +321,42 @@ public class BigQueryClientFactory implements Serializable {
     }
   }
 
-  private void shutdownBigQueryReadClient(BigQueryReadClient bigQueryReadClient) {
-    if (bigQueryReadClient != null && !bigQueryReadClient.isShutdown()) {
-      bigQueryReadClient.shutdown();
+  private static void registerShutdownHook() {
+    if (shutdownHookRegistered.compareAndSet(false, true)) {
+      try {
+        // A single hook for all the clients, rather than one per client
+        Runtime.getRuntime()
+            .addShutdownHook(
+                new Thread(
+                    BigQueryClientFactory::shutdownAllClients, "bigquery-client-factory-shutdown"));
+      } catch (IllegalStateException | SecurityException e) {
+        // The JVM is already shutting down or hook registration is restricted
+        log.debug("Could not register the shutdown hook of the BigQuery Storage clients", e);
+      }
     }
   }
 
-  private void shutdownBigQueryWriteClient(BigQueryWriteClient bigQueryWriteClient) {
-    if (bigQueryWriteClient != null && !bigQueryWriteClient.isShutdown()) {
-      bigQueryWriteClient.shutdown();
+  /** Shuts down all the clients created by this class, including the evicted ones still in use. */
+  @VisibleForTesting
+  static void shutdownAllClients() {
+    readClientCache.shutdownAll();
+    writeClientCache.shutdownAll();
+  }
+
+  @VisibleForTesting
+  static ClientCache<ClientCacheKey, ReadClientEntry> getReadClientCache() {
+    return readClientCache;
+  }
+
+  /** A cached read client, together with the selector of the channels of its pool. */
+  @VisibleForTesting
+  static final class ReadClientEntry {
+    final BigQueryReadClient client;
+    final ReadRowsChannelSelector selector;
+
+    ReadClientEntry(BigQueryReadClient client, ReadRowsChannelSelector selector) {
+      this.client = client;
+      this.selector = selector;
     }
   }
 }

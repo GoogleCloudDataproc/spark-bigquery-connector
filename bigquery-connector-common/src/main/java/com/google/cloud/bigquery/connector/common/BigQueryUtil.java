@@ -21,7 +21,6 @@ import static com.google.common.base.Throwables.getCausalChain;
 import static java.lang.String.format;
 
 import com.google.auth.Credentials;
-import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.cloud.bigquery.BigQueryError;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.Clustering;
@@ -349,16 +348,6 @@ public class BigQueryUtil {
 
   static BigQueryException convertToBigQueryException(BigQueryError error) {
     return new BigQueryException(UNKNOWN_CODE, error.getMessage(), error);
-  }
-
-  static boolean areCredentialsEqual(Credentials credentials1, Credentials credentials2) {
-    if (!(credentials1 instanceof ExternalAccountCredentials)
-        && !(credentials2 instanceof ExternalAccountCredentials)) {
-      return Objects.equal(credentials1, credentials2);
-    }
-
-    return Arrays.equals(
-        getCredentialsByteArray(credentials1), getCredentialsByteArray(credentials2));
   }
 
   static byte[] getCredentialsByteArray(Credentials credentials) {

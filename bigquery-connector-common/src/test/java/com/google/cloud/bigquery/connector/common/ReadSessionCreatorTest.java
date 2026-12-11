@@ -58,6 +58,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -65,7 +66,6 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
-import org.mockito.Mockito;
 
 public class ReadSessionCreatorTest {
   EnhancedBigQueryReadStub stub = mock(EnhancedBigQueryReadStub.class);
@@ -429,6 +429,61 @@ public class ReadSessionCreatorTest {
     assertThat(columnsCaptor.getValue()).containsExactly("repository", "url").inOrder();
   }
 
+  private static final BigQueryCallerIdentity IDENTITY_A = identityForToken("token-a");
+  private static final BigQueryCallerIdentity IDENTITY_B = identityForToken("token-b");
+
+  static BigQueryCallerIdentity identityForToken(String token) {
+    return BigQueryCallerIdentity.create(
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(token),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty())
+        .get();
+  }
+
+  private ReadSessionCreatorConfig cachingConfig(long cacheDurationMins) {
+    return new ReadSessionCreatorConfigBuilder()
+        .setMaxParallelism(OptionalInt.of(10))
+        .setReadDataFormat(DataFormat.ARROW)
+        .setEnableReadSessionCaching(true)
+        .setReadSessionCacheDurationMins(cacheDurationMins)
+        .build();
+  }
+
+  private ReadSessionCreator cachingCreator(
+      ReadSessionCreatorConfig config,
+      BigQueryClient bigQueryClientWithIdentity,
+      Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache,
+      FakeTicker ticker) {
+    BigQueryClientFactory factory = mock(BigQueryClientFactory.class);
+    when(factory.getBigQueryReadClient()).thenReturn(client);
+    return new ReadSessionCreator(config, bigQueryClientWithIdentity, factory, cache, ticker);
+  }
+
+  private BigQueryClient clientWithIdentity(Optional<BigQueryCallerIdentity> identity) {
+    BigQueryClient bigQueryClientWithIdentity = mock(BigQueryClient.class);
+    when(bigQueryClientWithIdentity.getTable(any())).thenReturn(table);
+    when(bigQueryClientWithIdentity.getCallerIdentity()).thenReturn(identity);
+    return bigQueryClientWithIdentity;
+  }
+
+  /** Makes the BigQuery Storage server return a new session with the given name. */
+  private static void expectSessionCreation(String name) {
+    mockBigQueryRead.addResponse(ReadSession.newBuilder().setName(name).build());
+  }
+
+  private String createSession(ReadSessionCreator creator) {
+    return creator
+        .create(table.getTableId(), ImmutableList.of("foo"), Optional.empty())
+        .getReadSession()
+        .getName();
+  }
+
   private void testCacheMissScenario(
       ReadSessionCreator creator,
       String readSessionName,
@@ -437,28 +492,24 @@ public class ReadSessionCreatorTest {
     ReadSession readSession = ReadSession.newBuilder().setName(readSessionName).build();
     mockBigQueryRead.addResponse(readSession);
     ReadSessionResponse response = creator.create(table.getTableId(), fields, filter);
-    assertThat(creator.getReadSessionCache().asMap().values()).contains(readSession);
+    assertThat(
+            creator.getReadSessionCache().asMap().values().stream()
+                .map(CachedEntry::getValue)
+                .collect(ImmutableList.toImmutableList()))
+        .contains(readSession);
     assertThat(response.getReadSession()).isEqualTo(readSession);
   }
 
   @Test
   public void testReadSessionCacheMiss() {
     // setting up
-    when(bigQueryClient.getTable(any())).thenReturn(table);
     mockBigQueryRead.reset();
-    BigQueryClientFactory mockBigQueryClientFactory = mock(BigQueryClientFactory.class);
-    when(mockBigQueryClientFactory.getBigQueryReadClient()).thenReturn(client);
-    ReadSessionCreatorConfig config =
-        new ReadSessionCreatorConfigBuilder()
-            .setMaxParallelism(OptionalInt.of(10))
-            .setReadDataFormat(DataFormat.ARROW)
-            .setEnableReadSessionCaching(true)
-            .build();
     ReadSessionCreator creator =
-        new ReadSessionCreator(config, bigQueryClient, mockBigQueryClientFactory);
-    creator = Mockito.spy(creator);
-    Cache<CreateReadSessionRequest, ReadSession> cache = CacheBuilder.newBuilder().build();
-    Mockito.doReturn(cache).when(creator).getReadSessionCache();
+        cachingCreator(
+            cachingConfig(5),
+            clientWithIdentity(Optional.of(IDENTITY_A)),
+            CacheBuilder.newBuilder().build(),
+            new FakeTicker());
     int counter = 0;
     testCacheMissScenario(creator, "rs" + ++counter, ImmutableList.of(), Optional.empty());
     testCacheMissScenario(
@@ -478,7 +529,8 @@ public class ReadSessionCreatorTest {
       String readSessionName,
       ImmutableList<String> fields,
       Optional<String> filter,
-      ReadSessionCreatorConfig config) {
+      ReadSessionCreatorConfig config,
+      BigQueryCallerIdentity callerIdentity) {
     ReadSession readSession = ReadSession.newBuilder().setName(readSessionName).build();
     CreateReadSessionRequest request = CreateReadSessionRequest.newBuilder().build();
     ReadSession.Builder requestedSession = request.getReadSession().toBuilder();
@@ -503,7 +555,11 @@ public class ReadSessionCreatorTest {
             .setMaxStreamCount(config.getMaxParallelism().getAsInt())
             .setPreferredMinStreamCount(3 * config.getDefaultParallelism())
             .build();
-    creator.getReadSessionCache().put(key, readSession);
+    creator
+        .getReadSessionCache()
+        .put(
+            new ReadSessionCacheKey(callerIdentity, config.getBigQueryStorageGrpcEndpoint(), key),
+            new CachedEntry<>(readSession, 0));
     return readSession;
   }
 
@@ -519,12 +575,8 @@ public class ReadSessionCreatorTest {
   @Test
   public void testReadSessionCacheHit() {
     // setting up
-    when(bigQueryClient.getTable(any())).thenReturn(table);
     mockBigQueryRead.reset();
     mockBigQueryRead.addResponse(ReadSession.newBuilder().setName("wrong-name").build());
-    // mockBigQueryRead.addException(new RuntimeException("Test: Cached ReadSession not used"));
-    BigQueryClientFactory mockBigQueryClientFactory = mock(BigQueryClientFactory.class);
-    when(mockBigQueryClientFactory.getBigQueryReadClient()).thenReturn(client);
     int maxStreamCount = 20_000;
     int defaultParallelism = 10;
     ReadSessionCreatorConfig config =
@@ -538,22 +590,33 @@ public class ReadSessionCreatorTest {
                 ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED)
             .build();
     ReadSessionCreator creator =
-        new ReadSessionCreator(config, bigQueryClient, mockBigQueryClientFactory);
-    creator = Mockito.spy(creator);
-    Cache<CreateReadSessionRequest, ReadSession> cache = CacheBuilder.newBuilder().build();
-    Mockito.doReturn(cache).when(creator).getReadSessionCache();
+        cachingCreator(
+            config,
+            clientWithIdentity(Optional.of(IDENTITY_A)),
+            CacheBuilder.newBuilder().build(),
+            new FakeTicker());
     // test cache hits
     ReadSession expected1 =
-        addCacheEntry(creator, "r1", ImmutableList.of(), Optional.empty(), config);
+        addCacheEntry(creator, "r1", ImmutableList.of(), Optional.empty(), config, IDENTITY_A);
     testCacheHitScenario(creator, expected1, ImmutableList.of(), Optional.empty());
     ReadSession expected2 =
         addCacheEntry(
-            creator, "r2", ImmutableList.of("foo", "bar"), Optional.of("filter1"), config);
+            creator,
+            "r2",
+            ImmutableList.of("foo", "bar"),
+            Optional.of("filter1"),
+            config,
+            IDENTITY_A);
     testCacheHitScenario(
         creator, expected2, ImmutableList.of("foo", "bar"), Optional.of("filter1"));
     ReadSession expected3 =
         addCacheEntry(
-            creator, "r3", ImmutableList.of("foo", "bar"), Optional.of("filter2"), config);
+            creator,
+            "r3",
+            ImmutableList.of("foo", "bar"),
+            Optional.of("filter2"),
+            config,
+            IDENTITY_A);
     testCacheHitScenario(
         creator, expected3, ImmutableList.of("foo", "bar"), Optional.of("filter2"));
     // re-test previous cache hits
@@ -562,6 +625,135 @@ public class ReadSessionCreatorTest {
         creator, expected2, ImmutableList.of("foo", "bar"), Optional.of("filter1"));
     testCacheHitScenario(
         creator, expected3, ImmutableList.of("foo", "bar"), Optional.of("filter2"));
+    assertThat(mockBigQueryRead.getRequests()).isEmpty();
+  }
+
+  @Test
+  public void testReadSessionCacheIsScopedByCallerIdentity() {
+    mockBigQueryRead.reset();
+    Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache = CacheBuilder.newBuilder().build();
+    FakeTicker ticker = new FakeTicker();
+    ReadSessionCreatorConfig config = cachingConfig(5);
+    ReadSessionCreator creatorA =
+        cachingCreator(config, clientWithIdentity(Optional.of(IDENTITY_A)), cache, ticker);
+    ReadSessionCreator creatorB =
+        cachingCreator(config, clientWithIdentity(Optional.of(IDENTITY_B)), cache, ticker);
+
+    expectSessionCreation("session-a");
+    assertThat(createSession(creatorA)).isEqualTo("session-a");
+    // The same request with other credentials creates its own session.
+    expectSessionCreation("session-b");
+    assertThat(createSession(creatorB)).isEqualTo("session-b");
+    assertThat(createSession(creatorA)).isEqualTo("session-a");
+    assertThat(createSession(creatorB)).isEqualTo("session-b");
+    assertThat(mockBigQueryRead.getRequests()).hasSize(2);
+    assertThat(cache.size()).isEqualTo(2);
+  }
+
+  @Test
+  public void testReadSessionCacheIsScopedByStorageEndpoint() {
+    mockBigQueryRead.reset();
+    Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache = CacheBuilder.newBuilder().build();
+    FakeTicker ticker = new FakeTicker();
+    BigQueryClient clientA = clientWithIdentity(Optional.of(IDENTITY_A));
+    ReadSessionCreator defaultEndpoint = cachingCreator(cachingConfig(5), clientA, cache, ticker);
+    ReadSessionCreator otherEndpoint =
+        cachingCreator(
+            new ReadSessionCreatorConfigBuilder()
+                .setMaxParallelism(OptionalInt.of(10))
+                .setReadDataFormat(DataFormat.ARROW)
+                .setEnableReadSessionCaching(true)
+                .setReadSessionCacheDurationMins(5)
+                .setBigQueryStorageGrpcEndpoint(Optional.of("other-endpoint:443"))
+                .build(),
+            clientA,
+            cache,
+            ticker);
+
+    expectSessionCreation("default");
+    assertThat(createSession(defaultEndpoint)).isEqualTo("default");
+    expectSessionCreation("other");
+    assertThat(createSession(otherEndpoint)).isEqualTo("other");
+    assertThat(createSession(defaultEndpoint)).isEqualTo("default");
+    assertThat(mockBigQueryRead.getRequests()).hasSize(2);
+  }
+
+  @Test
+  public void testReadSessionCacheIsBypassedWithoutCallerIdentity() {
+    mockBigQueryRead.reset();
+    Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache = CacheBuilder.newBuilder().build();
+    ReadSessionCreator creator =
+        cachingCreator(
+            cachingConfig(5), clientWithIdentity(Optional.empty()), cache, new FakeTicker());
+
+    expectSessionCreation("first");
+    assertThat(createSession(creator)).isEqualTo("first");
+    expectSessionCreation("second");
+    assertThat(createSession(creator)).isEqualTo("second");
+    assertThat(mockBigQueryRead.getRequests()).hasSize(2);
+    assertThat(cache.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void testReadSessionCacheIsBypassedWhenDisabled() {
+    mockBigQueryRead.reset();
+    Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache = CacheBuilder.newBuilder().build();
+    ReadSessionCreator creator =
+        cachingCreator(
+            new ReadSessionCreatorConfigBuilder()
+                .setMaxParallelism(OptionalInt.of(10))
+                .setEnableReadSessionCaching(false)
+                .build(),
+            clientWithIdentity(Optional.of(IDENTITY_A)),
+            cache,
+            new FakeTicker());
+
+    expectSessionCreation("first");
+    assertThat(createSession(creator)).isEqualTo("first");
+    expectSessionCreation("second");
+    assertThat(createSession(creator)).isEqualTo("second");
+    assertThat(mockBigQueryRead.getRequests()).hasSize(2);
+    assertThat(cache.size()).isEqualTo(0);
+  }
+
+  @Test
+  public void testReadSessionCacheAppliesTheTimeToLiveOfEachCreator() {
+    mockBigQueryRead.reset();
+    Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> cache = CacheBuilder.newBuilder().build();
+    FakeTicker ticker = new FakeTicker();
+    BigQueryClient clientA = clientWithIdentity(Optional.of(IDENTITY_A));
+    ReadSessionCreator oneMinute = cachingCreator(cachingConfig(1), clientA, cache, ticker);
+    ReadSessionCreator fiveMinutes = cachingCreator(cachingConfig(5), clientA, cache, ticker);
+    ReadSessionCreator tenMinutes = cachingCreator(cachingConfig(10), clientA, cache, ticker);
+
+    // A short time to live of the first creator does not limit the others.
+    expectSessionCreation("s1");
+    assertThat(createSession(oneMinute)).isEqualTo("s1");
+    ticker.advance(2, TimeUnit.MINUTES);
+    assertThat(createSession(fiveMinutes)).isEqualTo("s1");
+    // But each creator only accepts sessions younger than its own time to live, and replaces the
+    // older one.
+    expectSessionCreation("s2");
+    assertThat(createSession(oneMinute)).isEqualTo("s2");
+    ticker.advance(6, TimeUnit.MINUTES);
+    assertThat(createSession(tenMinutes)).isEqualTo("s2");
+    expectSessionCreation("s3");
+    assertThat(createSession(fiveMinutes)).isEqualTo("s3");
+    assertThat(createSession(tenMinutes)).isEqualTo("s3");
+    assertThat(mockBigQueryRead.getRequests()).hasSize(3);
+    assertThat(cache.size()).isEqualTo(1);
+  }
+
+  @Test
+  public void testCreatorsShareTheDefaultReadSessionCache() {
+    ReadSessionCreator creator =
+        new ReadSessionCreator(cachingConfig(5), bigQueryClient, mock(BigQueryClientFactory.class));
+    ReadSessionCreator other =
+        new ReadSessionCreator(
+            cachingConfig(10), bigQueryClient, mock(BigQueryClientFactory.class));
+
+    // All the creators share one cache, whatever their time to live.
+    assertThat(creator.getReadSessionCache()).isSameInstanceAs(other.getReadSessionCache());
   }
 
   private static BigQueryReadClient createMockBigQueryReadClient(EnhancedBigQueryReadStub stub) {
