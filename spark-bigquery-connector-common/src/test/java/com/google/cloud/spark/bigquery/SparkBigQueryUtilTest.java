@@ -33,6 +33,10 @@ import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.TimeZone;
 import org.apache.hadoop.conf.Configuration;
@@ -572,5 +576,139 @@ public class SparkBigQueryUtilTest {
         SparkBigQueryUtil.createIntermediateDataCleaner(
             tempOnlyConfig, new Path("gs://dataproc-system-bucket/.spark-bigquery-1"), conf);
     assertThat(cleaner).isPresent();
+  }
+
+  @Test
+  public void testRedactOptions_redactsExplicitConnectorSecretsCaseInsensitively() {
+    Map<String, String> options = new LinkedHashMap<>();
+    options.put("projectId", "my-project");
+    options.put("bigquery_location", "US");
+    options.put("credentials", "base64-sa-key-secret");
+    options.put("gcpAccessToken", "dummy-access-token-value");
+    options.put("proxyPassword", "proxy-pass-secret");
+    options.put("gcpAccessTokenProviderConfig", "provider-config-secret");
+    options.put("fs.gs.proxy.password", "gcs-proxy-pass-secret");
+
+    Map<String, String> redacted = SparkBigQueryUtil.redactOptions(options);
+
+    assertThat(redacted)
+        .containsExactly(
+            "projectId",
+            "my-project",
+            "bigquery_location",
+            "US",
+            "credentials",
+            SparkBigQueryUtil.REDACTED_VALUE,
+            "gcpAccessToken",
+            SparkBigQueryUtil.REDACTED_VALUE,
+            "proxyPassword",
+            SparkBigQueryUtil.REDACTED_VALUE,
+            "gcpAccessTokenProviderConfig",
+            SparkBigQueryUtil.REDACTED_VALUE,
+            "fs.gs.proxy.password",
+            SparkBigQueryUtil.REDACTED_VALUE)
+        .inOrder();
+    // Original map must not be mutated.
+    assertThat(options.get("credentials")).isEqualTo("base64-sa-key-secret");
+    assertThat(options.get("gcpAccessToken")).isEqualTo("dummy-access-token-value");
+    assertThat(options.get("proxyPassword")).isEqualTo("proxy-pass-secret");
+    assertThat(options.get("gcpAccessTokenProviderConfig")).isEqualTo("provider-config-secret");
+    assertThrows(UnsupportedOperationException.class, () -> redacted.put("extra", "val"));
+  }
+
+  @Test
+  public void testRedactOptions_caseVariationsAndPrefixedKeys() {
+    Map<String, String> options = new LinkedHashMap<>();
+    options.put("CREDENTIALS", "secret-1");
+    options.put("GcpAccessToken", "secret-2");
+    options.put("PROXYPASSWORD", "secret-3");
+    options.put("gcpaccesstokenproviderconfig", "secret-4");
+    options.put("spark.datasource.bigquery.credentials", "secret-5");
+    options.put("SPARK.DATASOURCE.BIGQUERY.gcpAccessToken", "secret-6");
+    options.put("spark.datasource.bigquery.proxyPassword", "secret-7");
+    options.put("spark.datasource.bigquery.gcpAccessTokenProviderConfig", "secret-8");
+    options.put("spark.hadoop.fs.gs.proxy.password", "secret-9");
+    options.put(" credentials ", "secret-10");
+
+    Map<String, String> redacted = SparkBigQueryUtil.redactOptions(options);
+
+    for (String key : options.keySet()) {
+      assertThat(redacted.get(key)).isEqualTo(SparkBigQueryUtil.REDACTED_VALUE);
+    }
+    assertThat(redacted.toString()).doesNotContain("secret-");
+  }
+
+  @Test
+  public void testRedactOptions_genericSensitiveSubstringsAndProxyUserInfo() {
+    Map<String, String> options = new LinkedHashMap<>();
+    options.put("customSecret", "s1");
+    options.put("db_password", "s2");
+    options.put("myPasswd", "s3");
+    options.put("private_key", "s4");
+    options.put("private-key", "s5");
+    options.put("privateKey", "s6");
+    options.put("api_key", "s7");
+    options.put("api-key", "s8");
+    options.put("apiKey", "s9");
+    options.put("auth_token", "s10");
+    options.put("auth-token", "s11");
+    options.put("authToken", "s12");
+    options.put("authorization", "Bearer s13");
+    options.put("bearerHeader", "s14");
+    options.put("proxyAddress", "http://user:embeddedPass@proxy.example.com:8080");
+    options.put("fs.gs.proxy.address", "user:embeddedPass@proxy.example.com:8080");
+
+    Map<String, String> redacted = SparkBigQueryUtil.redactOptions(options);
+
+    for (String key : options.keySet()) {
+      assertThat(redacted.get(key)).isEqualTo(SparkBigQueryUtil.REDACTED_VALUE);
+    }
+    assertThat(redacted.toString()).doesNotContain("embeddedPass");
+  }
+
+  @Test
+  public void testRedactOptions_preservesNonSensitiveConnectorOptions() {
+    Map<String, String> options = new LinkedHashMap<>();
+    options.put("projectId", "my-project");
+    options.put("bigquery_location", "EU");
+    options.put("parentProject", "billing-project");
+    options.put("viewsEnabled", "true");
+    options.put("credentialsFile", "/etc/secrets/sa.json");
+    options.put("credentialsScopes", "https://www.googleapis.com/auth/bigquery");
+    options.put("gcpAccessTokenProvider", "com.example.MyAccessTokenProvider");
+    options.put("gcpAccessTokenProviderAllowlist", "com.example.MyAccessTokenProvider");
+    options.put("restrictCredentialOptionsToStaticConf", "true");
+    options.put("destinationTableKmsKeyName", "projects/p/locations/us/keyRings/r/cryptoKeys/k");
+    options.put("proxyAddress", "http://proxy.example.com:8080");
+    options.put("fs.gs.proxy.address", "proxy.example.com:8080");
+    options.put("proxyUsername", "proxy-user");
+    options.put("bigQueryJobLabel.key_name", "value");
+
+    Map<String, String> redacted = SparkBigQueryUtil.redactOptions(options);
+
+    assertThat(redacted).isEqualTo(options);
+    assertThat(new ArrayList<>(redacted.keySet())).isEqualTo(new ArrayList<>(options.keySet()));
+  }
+
+  @Test
+  public void testRedactOptions_nullAndEmptyEdgeCases() {
+    assertThat(SparkBigQueryUtil.redactOptions(null)).isEmpty();
+    assertThat(SparkBigQueryUtil.redactOptions(Collections.emptyMap())).isEmpty();
+
+    Map<String, String> edgeCases = new LinkedHashMap<>();
+    edgeCases.put(null, "null-key-val");
+    edgeCases.put("credentials", null);
+    edgeCases.put("proxyPassword", "");
+    edgeCases.put("projectId", null);
+
+    Map<String, String> redacted = SparkBigQueryUtil.redactOptions(edgeCases);
+
+    assertThat(redacted).containsKey(null);
+    assertThat(redacted.get(null)).isEqualTo("null-key-val");
+    assertThat(redacted).containsKey("credentials");
+    assertThat(redacted.get("credentials")).isNull();
+    assertThat(redacted.get("proxyPassword")).isEqualTo(SparkBigQueryUtil.REDACTED_VALUE);
+    assertThat(redacted).containsKey("projectId");
+    assertThat(redacted.get("projectId")).isNull();
   }
 }
