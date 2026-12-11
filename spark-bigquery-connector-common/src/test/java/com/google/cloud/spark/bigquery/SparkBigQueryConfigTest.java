@@ -1976,21 +1976,25 @@ public class SparkBigQueryConfigTest {
     for (Map.Entry<String, String> override : sessionOverrides.entrySet()) {
       Map<String, String> tamperedSession = new HashMap<>(staticConf);
       tamperedSession.put(override.getKey(), override.getValue());
-      assertThrows(
-          IllegalArgumentException.class,
-          () ->
-              SparkBigQueryConfig.from(
-                  defaultOptions,
-                  staticConf,
-                  ImmutableMap.copyOf(tamperedSession),
-                  new Configuration(),
-                  ImmutableMap.of(),
-                  DEFAULT_PARALLELISM,
-                  new SQLConf(),
-                  SPARK_VERSION,
-                  Optional.empty(),
-                  true,
-                  Optional.empty()));
+      IllegalArgumentException sessionOverrideError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      staticConf,
+                      ImmutableMap.copyOf(tamperedSession),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(sessionOverrideError)
+          .hasMessageThat()
+          .contains("cannot be set or modified at runtime");
     }
   }
 
@@ -2610,5 +2614,643 @@ public class SparkBigQueryConfigTest {
         .hasValue(URI.create("http://per-query-proxy:1234"));
     assertThat(config.getBigQueryProxyConfig().getProxyUsername()).hasValue("query-user");
     assertThat(config.getBigQueryProxyConfig().getProxyPassword()).hasValue("query-pass");
+  }
+
+  @Test
+  public void testEmptyOrBlankImpersonationOptionsFailClosed() {
+    ImmutableMap<String, String> validGlobalConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+            "global@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.alice",
+            "alice@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.datascience",
+            "ds@example.iam.gserviceaccount.com");
+
+    for (String blankValue : Arrays.asList("", "   ")) {
+      for (String optionKey :
+          Arrays.asList(
+              "gcpImpersonationServiceAccount",
+              "gcpImpersonationServiceAccountForUser.alice",
+              "gcpImpersonationServiceAccountForGroup.datascience")) {
+        // Per-query blank option cannot strip or shadow global impersonation
+        IllegalArgumentException optionError =
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    SparkBigQueryConfig.from(
+                        asDataSourceOptionsMap(withParameter(optionKey, blankValue)),
+                        validGlobalConf,
+                        validGlobalConf,
+                        new Configuration(),
+                        ImmutableMap.of(),
+                        DEFAULT_PARALLELISM,
+                        new SQLConf(),
+                        SPARK_VERSION,
+                        Optional.empty(),
+                        true,
+                        Optional.empty()));
+        assertThat(optionError).hasMessageThat().contains("must not be empty or blank");
+
+        // Global/static blank option fails fast
+        ImmutableMap<String, String> blankConf =
+            ImmutableMap.of("spark.datasource.bigquery." + optionKey, blankValue);
+        IllegalArgumentException confError =
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    SparkBigQueryConfig.from(
+                        defaultOptions,
+                        blankConf,
+                        blankConf,
+                        new Configuration(),
+                        ImmutableMap.of(),
+                        DEFAULT_PARALLELISM,
+                        new SQLConf(),
+                        SPARK_VERSION,
+                        Optional.empty(),
+                        true,
+                        Optional.empty()));
+        assertThat(confError).hasMessageThat().contains("must not be empty or blank");
+      }
+    }
+
+    for (String emptySuffixKey :
+        Arrays.asList(
+            "gcpImpersonationServiceAccountForUser.",
+            "gcpImpersonationServiceAccountForUser.   ",
+            "gcpImpersonationServiceAccountForGroup.",
+            "gcpImpersonationServiceAccountForGroup.   ")) {
+      IllegalArgumentException suffixError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      asDataSourceOptionsMap(
+                          withParameter(emptySuffixKey, "sa@example.iam.gserviceaccount.com")),
+                      ImmutableMap.of(),
+                      ImmutableMap.of(),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(suffixError).hasMessageThat().contains("non-empty");
+    }
+  }
+
+  @Test
+  public void testRestrictImpersonationOptionsStrictBooleanParsing() {
+    for (String validTrue : Arrays.asList("true", "TRUE", " True ")) {
+      ImmutableMap<String, String> trueConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf", validTrue);
+      IllegalArgumentException trueError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(
+                          "gcpImpersonationServiceAccount", "evil@example.iam.gserviceaccount.com"),
+                      trueConf,
+                      trueConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(trueError).hasMessageThat().contains("cannot be set via per-query options");
+    }
+
+    for (String validFalse : Arrays.asList("false", "FALSE", " False ")) {
+      ImmutableMap<String, String> falseConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf", validFalse);
+      SparkBigQueryConfig config =
+          SparkBigQueryConfig.from(
+              withParameter(
+                  "gcpImpersonationServiceAccount", "allowed@example.iam.gserviceaccount.com"),
+              falseConf,
+              falseConf,
+              new Configuration(),
+              ImmutableMap.of(),
+              DEFAULT_PARALLELISM,
+              new SQLConf(),
+              SPARK_VERSION,
+              Optional.empty(),
+              true,
+              Optional.empty());
+      assertThat(config.getImpersonationServiceAccount())
+          .hasValue("allowed@example.iam.gserviceaccount.com");
+    }
+
+    for (String malformed : Arrays.asList("ture", "1", "0", "yes", "", "   ")) {
+      ImmutableMap<String, String> badConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf", malformed);
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      badConf,
+                      badConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(error).hasMessageThat().contains("Invalid boolean value");
+    }
+  }
+
+  @Test
+  public void testRestrictImpersonationPolicyOptionRejectedInOptionsAndRuntimeSessionConf() {
+    for (String key :
+        Arrays.asList(
+            "restrictImpersonationOptionsToStaticConf",
+            "RESTRICTIMPERSONATIONOPTIONSTOSTATICCONF",
+            "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf")) {
+      // Rejected in per-query options even in default mode
+      IllegalArgumentException optionError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, "true"),
+                      ImmutableMap.of(),
+                      ImmutableMap.of(),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionError).hasMessageThat().contains("cannot be set via per-query options");
+
+      // Rejected when added at runtime in sessionConf (not in staticSparkConf)
+      IllegalArgumentException runtimeAddError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      ImmutableMap.of(),
+                      ImmutableMap.of(key, "true"),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(runtimeAddError).hasMessageThat().contains("cannot be set or modified at runtime");
+    }
+
+    // Rejected when modified/blanked in sessionConf relative to staticSparkConf
+    IllegalArgumentException runtimeModifyError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SparkBigQueryConfig.from(
+                    defaultOptions,
+                    ImmutableMap.of(
+                        "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+                        "true"),
+                    ImmutableMap.of(
+                        "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+                        "false"),
+                    new Configuration(),
+                    ImmutableMap.of(),
+                    DEFAULT_PARALLELISM,
+                    new SQLConf(),
+                    SPARK_VERSION,
+                    Optional.empty(),
+                    true,
+                    Optional.empty()));
+    assertThat(runtimeModifyError)
+        .hasMessageThat()
+        .contains("cannot be set or modified at runtime");
+  }
+
+  @Test
+  public void testRestrictedImpersonationModeBlocksOverridesInOptionsAndSessionConf()
+      throws IOException {
+    ImmutableMap<String, String> staticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+            "true",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+            "global-static@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+            "alice-static@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.DataScience",
+            "ds-static@example.iam.gserviceaccount.com");
+
+    // Inherited unchanged in sessionConf -> allowed, uses static values, and remains serializable
+    SparkBigQueryConfig validConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            staticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(validConfig.getImpersonationServiceAccount())
+        .hasValue("global-static@example.iam.gserviceaccount.com");
+    assertThat(validConfig.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("Alice", "alice-static@example.iam.gserviceaccount.com"));
+    assertThat(validConfig.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of("DataScience", "ds-static@example.iam.gserviceaccount.com"));
+    SparkBigQueryConfig deserialized = BigQueryUtil.verifySerialization(validConfig);
+    assertThat(deserialized.getImpersonationServiceAccount())
+        .hasValue("global-static@example.iam.gserviceaccount.com");
+    assertThat(deserialized.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("Alice", "alice-static@example.iam.gserviceaccount.com"));
+    assertThat(deserialized.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of("DataScience", "ds-static@example.iam.gserviceaccount.com"));
+
+    // Inherited with different prefix casing (same suffix case and value) -> allowed
+    ImmutableMap<String, String> lowerPrefixSessionConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictimpersonationoptionstostaticconf",
+            "true",
+            "spark.datasource.bigquery.gcpimpersonationserviceaccount",
+            "global-static@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpimpersonationserviceaccountforuser.Alice",
+            "alice-static@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpimpersonationserviceaccountforgroup.DataScience",
+            "ds-static@example.iam.gserviceaccount.com");
+    SparkBigQueryConfig caseNormalizedConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            lowerPrefixSessionConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(caseNormalizedConfig.getImpersonationServiceAccount())
+        .hasValue("global-static@example.iam.gserviceaccount.com");
+    assertThat(caseNormalizedConfig.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("Alice", "alice-static@example.iam.gserviceaccount.com"));
+    assertThat(caseNormalizedConfig.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of("DataScience", "ds-static@example.iam.gserviceaccount.com"));
+
+    // RESET (absent from sessionConf) still preserves static impersonation values
+    SparkBigQueryConfig afterResetConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            staticConf,
+            ImmutableMap.of(),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(afterResetConfig.getImpersonationServiceAccount())
+        .hasValue("global-static@example.iam.gserviceaccount.com");
+    assertThat(afterResetConfig.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("Alice", "alice-static@example.iam.gserviceaccount.com"));
+    assertThat(afterResetConfig.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of("DataScience", "ds-static@example.iam.gserviceaccount.com"));
+
+    // Credential options remain unaffected when only impersonation restriction is enabled
+    SparkBigQueryConfig credAllowedConfig =
+        SparkBigQueryConfig.from(
+            withParameter("credentialsFile", "/tmp/per-query.json"),
+            staticConf,
+            staticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(credAllowedConfig.getCredentialsFile()).hasValue("/tmp/per-query.json");
+
+    // Static prefixed entry wins over static unprefixed entry for the same user
+    ImmutableMap<String, String> prefixedAndUnprefixedStaticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+            "true",
+            "gcpImpersonationServiceAccountForUser.Alice",
+            "unprefixed@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+            "prefixed@example.iam.gserviceaccount.com");
+    SparkBigQueryConfig prefixedWinsConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            prefixedAndUnprefixedStaticConf,
+            prefixedAndUnprefixedStaticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(prefixedWinsConfig.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("Alice", "prefixed@example.iam.gserviceaccount.com"));
+
+    // Conflicting static entries for the same user with different prefix casing fail fast
+    ImmutableMap<String, String> conflictingStaticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+            "true",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+            "alice-a@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpimpersonationserviceaccountforuser.Alice",
+            "alice-b@example.iam.gserviceaccount.com");
+    IllegalArgumentException conflictError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SparkBigQueryConfig.from(
+                    defaultOptions,
+                    conflictingStaticConf,
+                    conflictingStaticConf,
+                    new Configuration(),
+                    ImmutableMap.of(),
+                    DEFAULT_PARALLELISM,
+                    new SQLConf(),
+                    SPARK_VERSION,
+                    Optional.empty(),
+                    true,
+                    Optional.empty()));
+    assertThat(conflictError)
+        .hasMessageThat()
+        .contains("Conflicting static Spark configuration entries");
+
+    // Distinct case-variant users in static SparkConf coexist without false-positive conflicts
+    ImmutableMap<String, String> caseVariantUsersStaticConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+            "true",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+            "alice-upper@example.iam.gserviceaccount.com",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.alice",
+            "alice-lower@example.iam.gserviceaccount.com");
+    SparkBigQueryConfig caseVariantUsersConfig =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            caseVariantUsersStaticConf,
+            caseVariantUsersStaticConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(caseVariantUsersConfig.getImpersonationServiceAccountsForUsers())
+        .hasValue(
+            ImmutableMap.of(
+                "Alice",
+                "alice-upper@example.iam.gserviceaccount.com",
+                "alice",
+                "alice-lower@example.iam.gserviceaccount.com"));
+
+    // Blank values and empty user/group suffixes in static SparkConf fail closed in restricted mode
+    for (Map.Entry<String, String> badStaticEntry :
+        Arrays.asList(
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccount", ""),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice", "   "),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.DataScience",
+                ""))) {
+      ImmutableMap<String, String> badStaticConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+              "true",
+              badStaticEntry.getKey(),
+              badStaticEntry.getValue());
+      IllegalArgumentException badStaticError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      badStaticConf,
+                      badStaticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(badStaticError).hasMessageThat().contains("must not be empty or blank");
+    }
+    for (String badStaticSuffixKey :
+        Arrays.asList(
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.")) {
+      ImmutableMap<String, String> badSuffixStaticConf =
+          ImmutableMap.of(
+              "spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf",
+              "true",
+              badStaticSuffixKey,
+              "sa@example.iam.gserviceaccount.com");
+      IllegalArgumentException badSuffixError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      badSuffixStaticConf,
+                      badSuffixStaticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(badSuffixError).hasMessageThat().contains("non-empty");
+    }
+
+    // Rejected in per-query options across exact/prefixed keys, empty suffixes, casings, and blanks
+    for (String key :
+        Arrays.asList(
+            "gcpImpersonationServiceAccount",
+            "GCPIMPERSONATIONSERVICEACCOUNT",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+            "gcpImpersonationServiceAccountForUser.",
+            "gcpImpersonationServiceAccountForUser.Alice",
+            "gcpImpersonationServiceAccountForUser.bob",
+            "GCPIMPERSONATIONSERVICEACCOUNTFORUSER.bob",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.bob",
+            "gcpImpersonationServiceAccountForGroup.",
+            "gcpImpersonationServiceAccountForGroup.DataScience",
+            "gcpImpersonationServiceAccountForGroup.eng",
+            "GCPIMPERSONATIONSERVICEACCOUNTFORGROUP.eng",
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.eng")) {
+      IllegalArgumentException optionOverrideError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, "evil@example.iam.gserviceaccount.com"),
+                      staticConf,
+                      staticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionOverrideError)
+          .hasMessageThat()
+          .contains("cannot be set via per-query options");
+      IllegalArgumentException optionBlankError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      withParameter(key, ""),
+                      staticConf,
+                      staticConf,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(optionBlankError).hasMessageThat().contains("cannot be set via per-query options");
+    }
+
+    // Rejected in runtime sessionConf (modification, blanking, new user/group, suffix case change,
+    // unprefixed injection)
+    List<Map.Entry<String, String>> sessionOverrides =
+        Arrays.asList(
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+                "evil@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccount", ""),
+            new AbstractMap.SimpleImmutableEntry<>("gcpImpersonationServiceAccount", ""),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+                "evil@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice", ""),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.alice",
+                "alice-static@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "gcpImpersonationServiceAccountForUser.Alice",
+                "alice-static@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Bob",
+                "bob@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.DataScience",
+                "evil@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.DataScience", ""),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.datascience",
+                "ds-static@example.iam.gserviceaccount.com"),
+            new AbstractMap.SimpleImmutableEntry<>(
+                "gcpImpersonationServiceAccountForGroup.eng",
+                "eng@example.iam.gserviceaccount.com"));
+    for (Map.Entry<String, String> override : sessionOverrides) {
+      Map<String, String> tamperedSession = new HashMap<>(staticConf);
+      tamperedSession.put(override.getKey(), override.getValue());
+      IllegalArgumentException sessionOverrideError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      defaultOptions,
+                      staticConf,
+                      ImmutableMap.copyOf(tamperedSession),
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true,
+                      Optional.empty()));
+      assertThat(sessionOverrideError)
+          .hasMessageThat()
+          .contains("cannot be set or modified at runtime");
+    }
+  }
+
+  @Test
+  public void testDefaultModePreservesBackwardsCompatibilityForImpersonationOptions() {
+    ImmutableMap<String, String> credRestrictedOnlyStaticConf =
+        ImmutableMap.of("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "true");
+    ImmutableMap<String, String> options =
+        ImmutableMap.<String, String>builder()
+            .putAll(defaultOptions)
+            .put("gcpImpersonationServiceAccount", "per-query@example.iam.gserviceaccount.com")
+            .put(
+                "gcpImpersonationServiceAccountForUser.bob",
+                "bob-query@example.iam.gserviceaccount.com")
+            .build();
+    SparkBigQueryConfig config =
+        SparkBigQueryConfig.from(
+            asDataSourceOptionsMap(options),
+            credRestrictedOnlyStaticConf,
+            ImmutableMap.of(
+                "spark.datasource.bigquery.restrictCredentialOptionsToStaticConf",
+                "true",
+                "spark.datasource.bigquery.gcpImpersonationServiceAccountForGroup.DataScience",
+                "ds-session@example.iam.gserviceaccount.com"),
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true,
+            Optional.empty());
+    assertThat(config.getImpersonationServiceAccount())
+        .hasValue("per-query@example.iam.gserviceaccount.com");
+    assertThat(config.getImpersonationServiceAccountsForUsers())
+        .hasValue(ImmutableMap.of("bob", "bob-query@example.iam.gserviceaccount.com"));
+    assertThat(config.getImpersonationServiceAccountsForGroups())
+        .hasValue(ImmutableMap.of("DataScience", "ds-session@example.iam.gserviceaccount.com"));
   }
 }

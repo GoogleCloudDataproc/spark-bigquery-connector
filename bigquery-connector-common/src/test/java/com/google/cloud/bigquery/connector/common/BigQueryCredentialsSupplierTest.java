@@ -618,6 +618,87 @@ public class BigQueryCredentialsSupplierTest {
   }
 
   @Test
+  public void testEmptyOrBlankImpersonationServiceAccountThrows() {
+    for (String blankValue : Arrays.asList("", "   ")) {
+      IllegalArgumentException globalError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> createImpersonatedCredentials(null, null, null, null, blankValue));
+      assertThat(globalError).hasMessageThat().contains("must not be empty or blank");
+
+      Map<String, String> blankUserMap = Collections.singletonMap("alice", blankValue);
+      IllegalArgumentException userError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  createImpersonatedCredentials(
+                      "alice", null, blankUserMap, null, IMPERSONATED_GLOBAL));
+      assertThat(userError).hasMessageThat().contains("must not be empty or blank");
+
+      Map<String, String> blankGroupMap = Collections.singletonMap("group1", blankValue);
+      IllegalArgumentException groupError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  createImpersonatedCredentials(
+                      null,
+                      Collections.singleton("group1"),
+                      null,
+                      blankGroupMap,
+                      IMPERSONATED_GLOBAL));
+      assertThat(groupError).hasMessageThat().contains("must not be empty or blank");
+    }
+
+    Map<String, String> nullUserValueMap = Collections.singletonMap("alice", null);
+    IllegalArgumentException nullUserError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                createImpersonatedCredentials(
+                    "alice", null, nullUserValueMap, null, IMPERSONATED_GLOBAL));
+    assertThat(nullUserError).hasMessageThat().contains("must not be empty or blank");
+
+    Map<String, String> nullGroupValueMap = Collections.singletonMap("group1", null);
+    IllegalArgumentException nullGroupError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                createImpersonatedCredentials(
+                    null,
+                    Collections.singleton("group1"),
+                    null,
+                    nullGroupValueMap,
+                    IMPERSONATED_GLOBAL));
+    assertThat(nullGroupError).hasMessageThat().contains("must not be empty or blank");
+
+    for (String blankKey : Arrays.asList(null, "", "   ")) {
+      IllegalArgumentException blankUserKeyError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  createImpersonatedCredentials(
+                      "alice",
+                      null,
+                      Collections.singletonMap(blankKey, IMPERSONATED_A),
+                      null,
+                      null));
+      assertThat(blankUserKeyError).hasMessageThat().contains("non-empty");
+
+      IllegalArgumentException blankGroupKeyError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  createImpersonatedCredentials(
+                      null,
+                      Collections.singleton("group1"),
+                      null,
+                      Collections.singletonMap(blankKey, IMPERSONATED_A),
+                      null));
+      assertThat(blankGroupKeyError).hasMessageThat().contains("non-empty");
+    }
+  }
+
+  @Test
   public void testFallbackToDefault() throws Exception {
     BigQueryCredentialsSupplier supplier =
         new BigQueryCredentialsSupplier(
