@@ -27,10 +27,14 @@ import com.google.cloud.bigquery.storage.v1.ReadRowsRequest;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.util.concurrent.UncheckedExecutionException;
+import io.grpc.Status;
+import io.grpc.StatusException;
+import io.grpc.StatusRuntimeException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -63,6 +67,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private static final Logger log = LoggerFactory.getLogger(StreamCombiningIterator.class);
   private static final Object EOS = new Object();
   private static final int NO_CHANNEL = -1;
+  static final long ERROR_CHANNEL_COOLDOWN_NANOS =
+      SlowStreamReconnectConfig.DEFAULT_CHANNEL_COOLDOWN_NANOS;
   // Contains either a ReadRowsResponse, or a terminal object of throwable OR EOS
   // This class is engineered keep responses below capacity unless a terminal state has
   // been reached.
@@ -522,6 +528,30 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     return false;
   }
 
+  /**
+   * Returns whether {@code cause} indicates a transport or connection-level gRPC error that may be
+   * specific to a single channel rather than the read request or session itself.
+   */
+  static boolean isChannelError(Throwable cause) {
+    if (cause == null) {
+      return false;
+    }
+    for (Throwable t : Throwables.getCausalChain(cause)) {
+      Status.Code code = null;
+      if (t instanceof StatusRuntimeException) {
+        code = ((StatusRuntimeException) t).getStatus().getCode();
+      } else if (t instanceof StatusException) {
+        code = ((StatusException) t).getStatus().getCode();
+      }
+      if (code == Status.Code.UNAVAILABLE
+          || code == Status.Code.INTERNAL
+          || code == Status.Code.DEADLINE_EXCEEDED) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static String formatChannel(int channel) {
     return channel == NO_CHANNEL ? "round-robin" : String.valueOf(channel);
   }
@@ -880,6 +910,19 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         if (cancelled || currentAttempt != attempt) {
           return;
         }
+        // Only apply channel cooldown for the active attempt (and always to attempt.channel),
+        // never for late errors from a cancelled or replaced attempt whose teardown may race with
+        // the replacement call on a healthy channel.
+        int failedChannel = attempt.channel;
+        boolean channelError = isChannelError(t);
+        if (channelError && failedChannel != NO_CHANNEL) {
+          long cooldownNanos =
+              slowStreamReconnect
+                  .map(config -> config.channelCooldownNanos)
+                  .orElse(ERROR_CHANNEL_COOLDOWN_NANOS);
+          channelSelector.ifPresent(
+              selector -> selector.putOnCooldown(failedChannel, cooldownNanos));
+        }
         // if relevant, retry the read, from the last read position
         if (BigQueryUtil.isRetryable(t) && retries < numRetries) {
           synchronized (controllerLock) {
@@ -891,7 +934,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           builder.setOffset(readRowsCount);
           retries++;
           try {
-            newConnection(this, builder, NO_CHANNEL);
+            newConnection(this, builder, channelError ? failedChannel : NO_CHANNEL);
           } catch (Throwable syncError) {
             stopWithError(syncError);
           }
