@@ -51,6 +51,7 @@ public class ReadSessionCreatorConfigBuilder {
   private OptionalLong snapshotTimeMillis = OptionalLong.empty();
   private boolean enableArrowTimestampRebase = true;
   private ReadRowsChannelSelection readRowsChannelSelection = ReadRowsChannelSelection.ROUND_ROBIN;
+  private boolean readRowsSlowStreamReconnect = false;
 
   @CanIgnoreReturnValue
   public ReadSessionCreatorConfigBuilder setViewsEnabled(boolean viewsEnabled) {
@@ -213,6 +214,13 @@ public class ReadSessionCreatorConfigBuilder {
     return this;
   }
 
+  @CanIgnoreReturnValue
+  public ReadSessionCreatorConfigBuilder setReadRowsSlowStreamReconnect(
+      boolean readRowsSlowStreamReconnect) {
+    this.readRowsSlowStreamReconnect = readRowsSlowStreamReconnect;
+    return this;
+  }
+
   public ReadSessionCreatorConfig build() {
     return new ReadSessionCreatorConfig(
         viewsEnabled,
@@ -239,6 +247,7 @@ public class ReadSessionCreatorConfigBuilder {
         readSessionCacheDurationMins,
         snapshotTimeMillis,
         enableArrowTimestampRebase,
-        readRowsChannelSelection);
+        readRowsChannelSelection,
+        readRowsSlowStreamReconnect);
   }
 }

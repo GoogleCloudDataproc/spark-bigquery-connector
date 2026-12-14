@@ -17,6 +17,10 @@ package com.google.cloud.bigquery.connector.common;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.api.gax.core.NoCredentialsProvider;
 import com.google.api.gax.grpc.ChannelPoolSettings;
@@ -833,6 +837,75 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(4));
     assertThat(selector.isCoolingDown(second.channel)).isFalse();
     assertThat(selector.getActiveStreams()).asList().containsExactly(1, 1, 0).inOrder();
+  }
+
+  @Test(timeout = 30_000)
+  public void readRowsHelperUsesThroughputStatsOnlyWhenSlowStreamReconnectIsEnabled()
+      throws Exception {
+    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+    BigQueryClientFactory clientFactory = mock(BigQueryClientFactory.class);
+    when(clientFactory.getBigQueryReadClient()).thenReturn(client);
+    when(clientFactory.getReadRowsChannelSelector()).thenReturn(selector);
+    when(clientFactory.getReadRowsThroughputStats()).thenReturn(stats);
+
+    // Off by default: does not touch throughput stats or channel selector.
+    String defaultStream = STREAM_PREFIX_A + "helper-off";
+    service.responsesPerStream.put(defaultStream, 5);
+    try (ReadRowsHelper helper =
+        new ReadRowsHelper(
+            clientFactory,
+            ReadRowsRequest.newBuilder().setReadStream(defaultStream),
+            new ReadRowsHelper.Options(
+                /* maxReadRowsRetries= */ 0,
+                Optional.empty(),
+                /* backgroundParsingThreads= */ 0,
+                /* prebufferResponses= */ 1),
+            Optional.empty())) {
+      assertThat(ImmutableList.copyOf(helper.readRows())).hasSize(5);
+    }
+    verify(clientFactory, never()).getReadRowsThroughputStats();
+    verify(clientFactory, never()).getReadRowsChannelSelector();
+
+    // Enabled with ROUND_ROBIN: fetches throughput stats without forcing LEAST_LOADED selector.
+    String enabledRrStream = STREAM_PREFIX_A + "helper-on-rr";
+    service.responsesPerStream.put(enabledRrStream, 5);
+    try (ReadRowsHelper helper =
+        new ReadRowsHelper(
+            clientFactory,
+            ReadRowsRequest.newBuilder().setReadStream(enabledRrStream),
+            new ReadRowsHelper.Options(
+                /* maxReadRowsRetries= */ 0,
+                Optional.empty(),
+                /* backgroundParsingThreads= */ 0,
+                /* prebufferResponses= */ 1,
+                ReadRowsChannelSelection.ROUND_ROBIN,
+                /* readRowsSlowStreamReconnect= */ true),
+            Optional.empty())) {
+      assertThat(ImmutableList.copyOf(helper.readRows())).hasSize(5);
+    }
+    verify(clientFactory).getReadRowsThroughputStats();
+    verify(clientFactory, never()).getReadRowsChannelSelector();
+
+    // Enabled with LEAST_LOADED: fetches both selector and throughput stats.
+    String enabledLlStream = STREAM_PREFIX_A + "helper-on-ll";
+    service.responsesPerStream.put(enabledLlStream, 5);
+    try (ReadRowsHelper helper =
+        new ReadRowsHelper(
+            clientFactory,
+            ReadRowsRequest.newBuilder().setReadStream(enabledLlStream),
+            new ReadRowsHelper.Options(
+                /* maxReadRowsRetries= */ 0,
+                Optional.empty(),
+                /* backgroundParsingThreads= */ 0,
+                /* prebufferResponses= */ 1,
+                ReadRowsChannelSelection.LEAST_LOADED,
+                /* readRowsSlowStreamReconnect= */ true),
+            Optional.empty())) {
+      assertThat(ImmutableList.copyOf(helper.readRows())).hasSize(5);
+    }
+    verify(clientFactory).getReadRowsChannelSelector();
+    assertThat(selector.getActiveStreams()).asList().containsExactly(0, 0, 0);
   }
 
   private static ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> newScriptedCallable(

@@ -152,6 +152,15 @@ public class SparkBigQueryConfigTest {
                 .toReadRowsHelperOptions()
                 .getReadRowsChannelSelection())
         .isEqualTo(ReadRowsChannelSelection.ROUND_ROBIN);
+    assertThat(config.isReadRowsSlowStreamReconnectEnabled()).isFalse();
+    assertThat(config.toReadSessionCreatorConfig().isReadRowsSlowStreamReconnectEnabled())
+        .isFalse();
+    assertThat(
+            config
+                .toReadSessionCreatorConfig()
+                .toReadRowsHelperOptions()
+                .isReadRowsSlowStreamReconnectEnabled())
+        .isFalse();
   }
 
   @Test
@@ -483,6 +492,77 @@ public class SparkBigQueryConfigTest {
         .isEqualTo(
             "ReadRows channel selection 'RANDOM' is not supported."
                 + " Supported values are [ROUND_ROBIN, LEAST_LOADED]");
+  }
+
+  @Test
+  public void testReadRowsSlowStreamReconnectOption() {
+    for (String value : ImmutableList.of("true", "TRUE", "True")) {
+      SparkBigQueryConfig config =
+          SparkBigQueryConfig.from(
+              ImmutableMap.of("table", "dataset.table", "readRowsSlowStreamReconnect", value),
+              defaultGlobalOptions,
+              new Configuration(),
+              ImmutableMap.of(),
+              DEFAULT_PARALLELISM,
+              new SQLConf(),
+              SPARK_VERSION,
+              Optional.empty(), /* tableIsMandatory */
+              true);
+
+      assertWithMessage(value).that(config.isReadRowsSlowStreamReconnectEnabled()).isTrue();
+      ReadSessionCreatorConfig readSessionCreatorConfig = config.toReadSessionCreatorConfig();
+      assertWithMessage(value)
+          .that(readSessionCreatorConfig.isReadRowsSlowStreamReconnectEnabled())
+          .isTrue();
+      // The options are sent to the executors.
+      ReadRowsHelper.Options readRowsHelperOptions =
+          BigQueryUtil.verifySerialization(readSessionCreatorConfig.toReadRowsHelperOptions());
+      assertWithMessage(value)
+          .that(readRowsHelperOptions.isReadRowsSlowStreamReconnectEnabled())
+          .isTrue();
+    }
+  }
+
+  @Test
+  public void testReadRowsSlowStreamReconnectFromGlobalOptionsAndPerReadOverride() {
+    ImmutableMap<String, String> globalWithReconnect =
+        ImmutableMap.<String, String>builder()
+            .put("spark.datasource.bigquery.readRowsSlowStreamReconnect", "true")
+            .putAll(defaultGlobalOptions)
+            .build();
+
+    SparkBigQueryConfig fromGlobal =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            globalWithReconnect,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(), /* tableIsMandatory */
+            true);
+    assertThat(fromGlobal.isReadRowsSlowStreamReconnectEnabled()).isTrue();
+    assertThat(
+            fromGlobal
+                .toReadSessionCreatorConfig()
+                .toReadRowsHelperOptions()
+                .isReadRowsSlowStreamReconnectEnabled())
+        .isTrue();
+
+    // Per-read option overrides the global default.
+    SparkBigQueryConfig overridden =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "readRowsSlowStreamReconnect", "false"),
+            globalWithReconnect,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(), /* tableIsMandatory */
+            true);
+    assertThat(overridden.isReadRowsSlowStreamReconnectEnabled()).isFalse();
   }
 
   @Test

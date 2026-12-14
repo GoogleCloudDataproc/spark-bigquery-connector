@@ -126,6 +126,14 @@ public class BigQueryClientFactory implements Serializable {
     return getReadClientEntry().selector;
   }
 
+  /**
+   * Returns the shared per-session throughput tracker for ReadRows streams using the client
+   * returned by {@link #getBigQueryReadClient()}, creating the client if needed.
+   */
+  ReadRowsThroughputStats getReadRowsThroughputStats() {
+    return getReadClientEntry().throughputStats;
+  }
+
   public BigQueryWriteClient getBigQueryWriteClient() {
     return writeClientCache.get(
         getClientCacheKey(),
@@ -144,12 +152,13 @@ public class BigQueryClientFactory implements Serializable {
           // Created together with the read client, so that the number of channels matches the
           // client's channel pool.
           ReadRowsChannelSelector selector = new ReadRowsChannelSelector(channelPoolSize);
+          ReadRowsThroughputStats throughputStats = new ReadRowsThroughputStats();
           BigQueryReadClient bigQueryReadClient =
               createBigQueryReadClient(
                   this.bqConfig.getBigQueryStorageGrpcEndpoint(),
                   channelPoolSize,
                   this.bqConfig.getFlowControlWindowBytes());
-          return new ReadClientEntry(bigQueryReadClient, selector);
+          return new ReadClientEntry(bigQueryReadClient, selector, throughputStats);
         });
   }
 
@@ -348,15 +357,23 @@ public class BigQueryClientFactory implements Serializable {
     return readClientCache;
   }
 
-  /** A cached read client, together with the selector of the channels of its pool. */
+  /**
+   * A cached read client, together with the selector of the channels of its pool and the shared
+   * per-session throughput tracker for slow-stream detection.
+   */
   @VisibleForTesting
   static final class ReadClientEntry {
     final BigQueryReadClient client;
     final ReadRowsChannelSelector selector;
+    final ReadRowsThroughputStats throughputStats;
 
-    ReadClientEntry(BigQueryReadClient client, ReadRowsChannelSelector selector) {
+    ReadClientEntry(
+        BigQueryReadClient client,
+        ReadRowsChannelSelector selector,
+        ReadRowsThroughputStats throughputStats) {
       this.client = client;
       this.selector = selector;
+      this.throughputStats = throughputStats;
     }
   }
 }
