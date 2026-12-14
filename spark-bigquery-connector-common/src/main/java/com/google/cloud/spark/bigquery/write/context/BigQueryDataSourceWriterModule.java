@@ -83,7 +83,8 @@ public class BigQueryDataSourceWriterModule implements Module {
         // mode.
         tableConfig.getPartitionOverwriteModeValue(),
         tableConfig.getClusteredFields(),
-        spark.sparkContext());
+        spark.sparkContext(),
+        tableConfig.getMaxAppendRowsRequestBytes());
   }
 
   @Singleton

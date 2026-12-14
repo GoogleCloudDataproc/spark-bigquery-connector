@@ -15,6 +15,7 @@
  */
 package com.google.cloud.spark.bigquery.write.context;
 
+import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.*;
 
@@ -29,9 +30,17 @@ import com.google.cloud.bigquery.connector.common.BigQueryClient;
 import com.google.cloud.bigquery.connector.common.BigQueryClientFactory;
 import com.google.cloud.spark.bigquery.PartitionOverwriteMode;
 import com.google.cloud.spark.bigquery.SchemaConvertersConfiguration;
+import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableMap;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.sql.SaveMode;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
@@ -136,6 +145,93 @@ public class BigQueryDirectDataSourceWriterContextTest {
         createBigQueryDirectDataSourceWriterContext(SaveMode.Append);
     ctx.abort(null);
     verify(bigQueryClient, times(1)).deleteTable(any());
+  }
+
+  @Test
+  public void testCreateWriterContextFactoryPropagatesAndSerializesMaxAppendRowsRequestBytes()
+      throws Exception {
+    when(bigQueryClient.tableExists(any())).thenReturn(true);
+    when(bigQueryClient.getTable(any())).thenReturn(destinationTable);
+    when(bigQueryClient.createTablePathForBigQueryStorage(any()))
+        .thenReturn("projects/p/datasets/dataset/tables/table");
+    BigQueryClientFactory serializableClientFactory =
+        mock(BigQueryClientFactory.class, withSettings().serializable());
+    BigQueryDirectDataSourceWriterContext ctx =
+        new BigQueryDirectDataSourceWriterContext(
+            bigQueryClient,
+            serializableClientFactory,
+            destinationTableId,
+            writeUUID,
+            SaveMode.Append,
+            sparkSchema,
+            RetrySettings.newBuilder().build(),
+            Optional.absent(),
+            true,
+            ImmutableMap.<String, String>builder().build(),
+            SchemaConvertersConfiguration.createDefault(),
+            java.util.Optional.empty(),
+            false,
+            PartitionOverwriteMode.STATIC,
+            java.util.Optional.empty(),
+            null,
+            5_000_000L);
+
+    BigQueryDirectDataWriterContextFactory factory =
+        (BigQueryDirectDataWriterContextFactory) ctx.createWriterContextFactory();
+    assertThat(factory.getMaxAppendRowsRequestBytes()).isEqualTo(5_000_000L);
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+      oos.writeObject(factory);
+    }
+    BigQueryDirectDataWriterContextFactory deserialized;
+    try (ObjectInputStream ois =
+        new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+      deserialized = (BigQueryDirectDataWriterContextFactory) ois.readObject();
+    }
+    assertThat(deserialized.getMaxAppendRowsRequestBytes()).isEqualTo(5_000_000L);
+  }
+
+  @Test
+  public void testCreateWriterContextFactoryUsesDefaultMaxAppendRowsRequestBytes() {
+    when(bigQueryClient.tableExists(any())).thenReturn(true);
+    when(bigQueryClient.getTable(any())).thenReturn(destinationTable);
+    when(bigQueryClient.createTablePathForBigQueryStorage(any())).thenReturn("");
+    BigQueryDirectDataSourceWriterContext ctx =
+        createBigQueryDirectDataSourceWriterContext(SaveMode.Append);
+
+    BigQueryDirectDataWriterContextFactory factory =
+        (BigQueryDirectDataWriterContextFactory) ctx.createWriterContextFactory();
+    assertThat(factory.getMaxAppendRowsRequestBytes()).isEqualTo(19_000_000L);
+  }
+
+  @Test
+  public void testDataSourceWriterModulePropagatesMaxAppendRowsRequestBytes() {
+    when(bigQueryClient.tableExists(any())).thenReturn(true);
+    when(bigQueryClient.getTable(any())).thenReturn(destinationTable);
+    when(bigQueryClient.createTablePathForBigQueryStorage(any())).thenReturn("");
+    SparkSession sparkSession = mock(SparkSession.class);
+    SparkBigQueryConfig tableConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "maxAppendRowsRequestBytes", "4500000"),
+            ImmutableMap.of("spark.executor.cores", "1"),
+            new Configuration(),
+            ImmutableMap.of(),
+            1,
+            new SQLConf(),
+            "3.5.0",
+            java.util.Optional.empty(),
+            true);
+
+    BigQueryDataSourceWriterModule module =
+        new BigQueryDataSourceWriterModule(tableConfig, writeUUID, sparkSchema, SaveMode.Append);
+    BigQueryDirectDataSourceWriterContext ctx =
+        module.provideDirectDataSourceWriterContext(
+            bigQueryClient, bigQueryClientFactory, sparkSession);
+    BigQueryDirectDataWriterContextFactory factory =
+        (BigQueryDirectDataWriterContextFactory) ctx.createWriterContextFactory();
+
+    assertThat(factory.getMaxAppendRowsRequestBytes()).isEqualTo(4_500_000L);
   }
 
   private BigQueryDirectDataSourceWriterContext createBigQueryDirectDataSourceWriterContext(

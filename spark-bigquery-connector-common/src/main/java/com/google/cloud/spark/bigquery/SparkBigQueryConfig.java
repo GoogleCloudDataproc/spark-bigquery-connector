@@ -46,6 +46,7 @@ import com.google.cloud.bigquery.connector.common.BigQueryClient;
 import com.google.cloud.bigquery.connector.common.BigQueryConfig;
 import com.google.cloud.bigquery.connector.common.BigQueryConnectorException;
 import com.google.cloud.bigquery.connector.common.BigQueryCredentialsSupplier;
+import com.google.cloud.bigquery.connector.common.BigQueryDirectDataWriterHelper;
 import com.google.cloud.bigquery.connector.common.BigQueryProxyConfig;
 import com.google.cloud.bigquery.connector.common.BigQueryUtil;
 import com.google.cloud.bigquery.connector.common.MaterializationConfiguration;
@@ -56,6 +57,7 @@ import com.google.cloud.bigquery.connector.common.ReadSessionCreatorConfigBuilde
 import com.google.cloud.bigquery.storage.v1.ArrowSerializationOptions.CompressionCodec;
 import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
+import com.google.cloud.bigquery.storage.v1.StreamWriter;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
@@ -186,6 +188,7 @@ public class SparkBigQueryConfig
   public static final String INTERMEDIATE_FORMAT_OPTION = "intermediateFormat";
   public static final String WRITE_METHOD_PARAM = "writeMethod";
   public static final String WRITE_AT_LEAST_ONCE_OPTION = "writeAtLeastOnce";
+  public static final String MAX_APPEND_ROWS_REQUEST_BYTES_OPTION = "maxAppendRowsRequestBytes";
   @VisibleForTesting static final DataFormat DEFAULT_READ_DATA_FORMAT = DataFormat.ARROW;
 
   @VisibleForTesting
@@ -329,6 +332,8 @@ public class SparkBigQueryConfig
   private ReadRowsChannelSelection readRowsChannelSelection = DEFAULT_READ_ROWS_CHANNEL_SELECTION;
   private WriteMethod writeMethod = DEFAULT_WRITE_METHOD;
   boolean writeAtLeastOnce = false;
+  private long maxAppendRowsRequestBytes =
+      BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES;
   private int cacheExpirationTimeInMinutes = DEFAULT_CACHE_EXPIRATION_IN_MINUTES;
   // used to create BigQuery ReadSessions
   private com.google.common.base.Optional<String> traceId;
@@ -702,6 +707,20 @@ public class SparkBigQueryConfig
             .or(writeMethodDefault);
     config.writeAtLeastOnce =
         getAnyBooleanOption(globalOptions, options, WRITE_AT_LEAST_ONCE_OPTION, false);
+    config.maxAppendRowsRequestBytes =
+        getAnyOption(globalOptions, options, MAX_APPEND_ROWS_REQUEST_BYTES_OPTION)
+            .transform(Long::parseLong)
+            .or(BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+    long apiMaxAppendRowsRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    if (config.maxAppendRowsRequestBytes <= 0
+        || config.maxAppendRowsRequestBytes > apiMaxAppendRowsRequestBytes) {
+      throw new IllegalArgumentException(
+          format(
+              "%s must be > 0 and <= %d, the configured value is %d",
+              MAX_APPEND_ROWS_REQUEST_BYTES_OPTION,
+              apiMaxAppendRowsRequestBytes,
+              config.maxAppendRowsRequestBytes));
+    }
 
     boolean validateSparkAvro =
         config.writeMethod == WriteMethod.INDIRECT
@@ -1855,6 +1874,10 @@ public class SparkBigQueryConfig
 
   public boolean isWriteAtLeastOnce() {
     return writeAtLeastOnce;
+  }
+
+  public long getMaxAppendRowsRequestBytes() {
+    return maxAppendRowsRequestBytes;
   }
 
   public Optional<String> getTraceId() {

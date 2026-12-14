@@ -673,6 +673,21 @@ word-break:break-word
    <td>Write</td>
   </tr>
   <tr valign="top">
+   <td><code>maxAppendRowsRequestBytes</code>
+   </td>
+   <td>Maximum estimated size in bytes for each BigQuery Storage Write API
+       <code>AppendRows</code> request (including per-row overhead). Lowering
+       this value sends smaller batches per request. A single row larger than
+       this budget is still sent alone in its own request as long as it fits
+       within the Storage Write API maximum request size (20 MiB). Must be
+       greater than <code>0</code> and at most the BigQuery Storage Write API
+       maximum request size (20 MiB).
+       <br/>(Optional. Defaults to <code>19000000</code>)
+       <br/><i>Supported only by the <code>DIRECT</code> write method.</i>
+   </td>
+   <td>Write</td>
+  </tr>
+  <tr valign="top">
    <td><code>temporaryGcsBucket</code>
    </td>
    <td>The GCS bucket that temporarily holds the data before it is loaded to
