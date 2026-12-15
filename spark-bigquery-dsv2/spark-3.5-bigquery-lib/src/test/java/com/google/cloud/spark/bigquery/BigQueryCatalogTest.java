@@ -653,6 +653,69 @@ public class BigQueryCatalogTest {
     assertThat(afterRecreate).isNotSameInstanceAs(first);
   }
 
+  @Test
+  public void catalogExplicitCredentialsOnlyIgnoresSessionCredentialsAndImpersonation()
+      throws Exception {
+    spark.conf().set(CONF_PREFIX + "gcpAccessToken", "session-token");
+    spark
+        .conf()
+        .set(
+            CONF_PREFIX + "gcpImpersonationServiceAccount",
+            "session-sa@example.iam.gserviceaccount.com");
+    spark
+        .conf()
+        .set(
+            CONF_PREFIX + "gcpImpersonationServiceAccountForUser.Alice",
+            "alice-sa@example.iam.gserviceaccount.com");
+    spark
+        .conf()
+        .set(
+            CONF_PREFIX + "credentialsScopes", "https://www.googleapis.com/auth/bigquery.readonly");
+    try {
+      // Catalog credentialsFile alone supersedes higher-precedence session gcpAccessToken.
+      TestCatalog fileCatalog =
+          initializedCatalog(
+              ImmutableMap.of(
+                  "parentProject", "billing-project", "credentialsFile", "/catalog/sa.json"));
+      SparkBigQueryConfig fileConfig = fileCatalog.clientConfigs.get(0);
+      assertThat(fileConfig.getCredentialsFile()).hasValue("/catalog/sa.json");
+      assertThat(fileConfig.getAccessToken()).isEmpty();
+
+      // With useExplicitCredentialsOnly=true, session impersonation and scopes are also ignored,
+      // and mutating session credentials/impersonation does not change the catalog's caller scope.
+      TestCatalog isolatedCatalog =
+          initializedCatalog(
+              ImmutableMap.of(
+                  "parentProject",
+                  "billing-project",
+                  "gcpAccessToken",
+                  "catalog-token",
+                  "useExplicitCredentialsOnly",
+                  "true"));
+      SparkBigQueryConfig isolatedConfig = isolatedCatalog.clientConfigs.get(0);
+      assertThat(isolatedConfig.getAccessToken()).hasValue("catalog-token");
+      assertThat(isolatedConfig.getImpersonationServiceAccount()).isEmpty();
+      assertThat(isolatedConfig.getImpersonationServiceAccountsForUsers())
+          .hasValue(ImmutableMap.of());
+      assertThat(isolatedConfig.getCredentialsScopes()).isEmpty();
+
+      Table firstTable = isolatedCatalog.loadTable(IDENTIFIER);
+      spark.conf().set(CONF_PREFIX + "gcpAccessToken", "other-session-token");
+      spark
+          .conf()
+          .set(
+              CONF_PREFIX + "gcpImpersonationServiceAccount",
+              "other-session-sa@example.iam.gserviceaccount.com");
+      assertThat(isolatedCatalog.loadTable(IDENTIFIER)).isSameInstanceAs(firstTable);
+      assertThat(isolatedCatalog.clients).hasSize(1);
+    } finally {
+      spark.conf().unset(CONF_PREFIX + "gcpAccessToken");
+      spark.conf().unset(CONF_PREFIX + "gcpImpersonationServiceAccount");
+      spark.conf().unset(CONF_PREFIX + "gcpImpersonationServiceAccountForUser.Alice");
+      spark.conf().unset(CONF_PREFIX + "credentialsScopes");
+    }
+  }
+
   private static TestCatalog initializedCatalog(Map<String, String> options) {
     TestCatalog catalog = new TestCatalog();
     catalog.initialize("bigquery", new CaseInsensitiveStringMap(options));
@@ -671,6 +734,7 @@ public class BigQueryCatalogTest {
   /** Records the clients and tables that the catalog creates, instead of contacting BigQuery. */
   private static class TestCatalog extends BigQueryCatalog {
     final List<BigQueryClient> clients = new CopyOnWriteArrayList<>();
+    final List<SparkBigQueryConfig> clientConfigs = new CopyOnWriteArrayList<>();
     final List<String> clientUsers = new CopyOnWriteArrayList<>();
     final List<SparkSession> clientSessions = new CopyOnWriteArrayList<>();
     final List<Table> tables = new CopyOnWriteArrayList<>();
@@ -716,6 +780,7 @@ public class BigQueryCatalogTest {
                 return null;
               });
       clients.add(client);
+      clientConfigs.add(config);
       clientUsers.add(config.getLoggedInUserName());
       clientSessions.add(session);
       return client;

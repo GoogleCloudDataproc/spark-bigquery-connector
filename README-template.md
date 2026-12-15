@@ -1058,6 +1058,23 @@ word-break:break-word
      </td>
      <td>Read/Write</td>
    </tr>
+  <tr>
+     <td><code>useExplicitCredentialsOnly</code>
+     </td>
+     <td>When set to <code>true</code> via per-query options or table/catalog properties, requires
+         at least one explicit credential option (<code>gcpAccessTokenProvider</code>,
+         <code>gcpAccessTokenProviderConfig</code>, <code>gcpAccessToken</code>,
+         <code>credentials</code>, or <code>credentialsFile</code>) to be provided in the same
+         options and ignores global <code>spark.datasource.bigquery.*</code> credentials,
+         <code>credentialsScopes</code>, <code>gcpImpersonationServiceAccount*</code>, and Hadoop
+         <code>google.cloud.auth.service.account.json.keyfile</code> settings. Cannot be set in
+         Spark configuration and is rejected when
+         <code>spark.datasource.bigquery.restrictCredentialOptionsToStaticConf</code> or
+         <code>spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf</code> is enabled.
+         <br/> (Optional. Defaults to <code>false</code>)
+     </td>
+     <td>Read/Write</td>
+   </tr>
 </table>
 
 Options can also be set outside of the code, using the `--conf` parameter of `spark-submit` or `--properties` parameter
@@ -1552,7 +1569,16 @@ spark.read.format("bigquery").option("gcpAccessToken", "<acccess-token>")
 **Important:** The `CredentialsProvider` and  `AccessTokenProvider` need to be implemented in Java or
 other JVM language such as Scala or Kotlin. The jar containing the implementation should be on the cluster's classpath.
 
-**Notice:** Only one of the above options should be provided.
+**Notice:** Only one of the above options should be provided. When any credential source option
+(`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`, or
+`credentialsFile`) is specified in per-query options or table/catalog properties, it takes
+precedence over all global `spark.datasource.bigquery.*` and Hadoop
+`google.cloud.auth.service.account.json.keyfile` credential source settings.
+
+To also isolate per-query or catalog credentials from global `credentialsScopes` and global
+`gcpImpersonationServiceAccount*` (including `ForUser.*` and `ForGroup.*`) settings and fail closed
+if no explicit credential option is supplied, set `.option("useExplicitCredentialsOnly", "true")`
+alongside the credential option.
 
 #### Multi-Tenant Security Hardening
 
@@ -1565,12 +1591,13 @@ cannot be set or modified via per-query `OPTIONS`, table properties, or runtime 
 
 * `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
-  and `gcpAccessTokenProviderConfig` in per-query options, table properties, and runtime `SQLConf`
-  (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
-  configuration for `google.cloud.auth.service.account.json.keyfile`). When enabled,
-  `BigQueryCatalog` credential properties configured under `spark.sql.catalog.<name>.*` are also
-  rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
-  instead. Non-boolean values fail fast with `IllegalArgumentException`.
+  `gcpAccessTokenProviderConfig`, and `useExplicitCredentialsOnly` in per-query options, table
+  properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving credential options
+  strictly from static `SparkConf` (and static Hadoop configuration for
+  `google.cloud.auth.service.account.json.keyfile`). When enabled, `BigQueryCatalog` credential
+  properties configured under `spark.sql.catalog.<name>.*` are also rejected and should be
+  configured under `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values
+  fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` (default: `false`): When
   set to `true`, rejects `bigQueryHttpEndpoint`, `bigQueryStorageGrpcEndpoint`, `proxyAddress`,
   `proxyUsername`, `proxyPassword`, `fs.gs.proxy.address`, `fs.gs.proxy.username`, and
@@ -1583,13 +1610,13 @@ cannot be set or modified via per-query `OPTIONS`, table properties, or runtime 
   instead. Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `gcpImpersonationServiceAccount`,
-  `gcpImpersonationServiceAccountForUser.<user>`, and
-  `gcpImpersonationServiceAccountForGroup.<group>` in per-query options, table properties, and
-  runtime `SQLConf` (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf`.
-  When enabled, `BigQueryCatalog` impersonation properties configured under
-  `spark.sql.catalog.<name>.*` are also rejected and should be configured under
-  `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values fail fast with
-  `IllegalArgumentException`.
+  `gcpImpersonationServiceAccountForUser.<user>`,
+  `gcpImpersonationServiceAccountForGroup.<group>`, and `useExplicitCredentialsOnly` in per-query
+  options, table properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving
+  impersonation options strictly from static `SparkConf`. When enabled, `BigQueryCatalog`
+  impersonation properties configured under `spark.sql.catalog.<name>.*` are also rejected and
+  should be configured under `spark.datasource.bigquery.*` in static `SparkConf` instead.
+  Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
   comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
   permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`
