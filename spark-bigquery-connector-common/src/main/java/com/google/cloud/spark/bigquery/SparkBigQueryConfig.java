@@ -637,30 +637,29 @@ public class SparkBigQueryConfig
       throw new BigQueryConnectorException(
           "Failed to get the UserGroupInformation current user", e);
     }
-    config.impersonationServiceAccount =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, IMPERSONATION_GLOBAL)
-            : (useExplicitCredentialsOnly
-                ? getOption(options, IMPERSONATION_GLOBAL)
-                : getAnyOption(globalOptions, options, IMPERSONATION_GLOBAL));
-    config.impersonationServiceAccountsForUsers =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_USER_PREFIX)
-            : removePrefixFromMapKeys(
-                getAnyOptionsWithPrefix(
-                    useExplicitCredentialsOnly ? ImmutableMap.of() : globalOptions,
-                    options,
-                    IMPERSONATION_FOR_USER_PREFIX),
-                IMPERSONATION_FOR_USER_PREFIX);
-    config.impersonationServiceAccountsForGroups =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_GROUP_PREFIX)
-            : removePrefixFromMapKeys(
-                getAnyOptionsWithPrefix(
-                    useExplicitCredentialsOnly ? ImmutableMap.of() : globalOptions,
-                    options,
-                    IMPERSONATION_FOR_GROUP_PREFIX),
-                IMPERSONATION_FOR_GROUP_PREFIX);
+    if (restrictImpersonationOptionsToStaticConf) {
+      config.impersonationServiceAccount =
+          getStaticAdminOption(staticGlobalOptions, IMPERSONATION_GLOBAL);
+      config.impersonationServiceAccountsForUsers =
+          getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_USER_PREFIX);
+      config.impersonationServiceAccountsForGroups =
+          getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_GROUP_PREFIX);
+    } else {
+      ImmutableMap<String, String> impersonationGlobalOptions =
+          useExplicitCredentialsOnly ? ImmutableMap.of() : globalOptions;
+      config.impersonationServiceAccount =
+          getAnyOption(impersonationGlobalOptions, options, IMPERSONATION_GLOBAL);
+      config.impersonationServiceAccountsForUsers =
+          removePrefixFromMapKeys(
+              getAnyOptionsWithPrefix(
+                  impersonationGlobalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
+              IMPERSONATION_FOR_USER_PREFIX);
+      config.impersonationServiceAccountsForGroups =
+          removePrefixFromMapKeys(
+              getAnyOptionsWithPrefix(
+                  impersonationGlobalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
+              IMPERSONATION_FOR_GROUP_PREFIX);
+    }
     validateImpersonationOptions(
         config.impersonationServiceAccount,
         config.impersonationServiceAccountsForUsers,
@@ -1454,10 +1453,9 @@ public class SparkBigQueryConfig
       ImmutableMap<String, String> staticConf,
       ImmutableMap<String, String> sessionConf,
       String optionName) {
-    String lowerKey = optionName.toLowerCase(Locale.ROOT);
-    String lowerPrefixedKey = (CONF_PREFIX + optionName).toLowerCase(Locale.ROOT);
-    if (containsCaseInsensitiveKey(staticConf, lowerKey, lowerPrefixedKey)
-        || containsCaseInsensitiveKey(sessionConf, lowerKey, lowerPrefixedKey)) {
+    String prefixedKey = CONF_PREFIX + optionName;
+    if (containsCaseInsensitiveKey(staticConf, optionName, prefixedKey)
+        || containsCaseInsensitiveKey(sessionConf, optionName, prefixedKey)) {
       throw new IllegalArgumentException(
           format(
               "Option '%s' can only be set via per-query options or table properties, not Spark"
@@ -1467,13 +1465,10 @@ public class SparkBigQueryConfig
   }
 
   private static boolean containsCaseInsensitiveKey(
-      ImmutableMap<String, String> conf, String lowerKey, String lowerPrefixedKey) {
+      ImmutableMap<String, String> conf, String keyName, String prefixedKeyName) {
     for (String key : conf.keySet()) {
-      if (key != null) {
-        String lower = key.toLowerCase(Locale.ROOT);
-        if (lower.equals(lowerKey) || lower.equals(lowerPrefixedKey)) {
-          return true;
-        }
+      if (key != null && (key.equalsIgnoreCase(keyName) || key.equalsIgnoreCase(prefixedKeyName))) {
+        return true;
       }
     }
     return false;
