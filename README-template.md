@@ -574,10 +574,15 @@ word-break:break-word
    <td><code>optimizedEmptyProjection</code>
    </td>
    <td>The connector uses an optimized empty projection (select without any
-       columns) logic, used for <code>count()</code> execution. This logic takes
-       the data directly from the table metadata or performs a much efficient
-       `SELECT COUNT(*) WHERE...` in case there is a filter. You can cancel the
-       use of this logic by setting this option to <code>false</code>.
+       columns) logic, used for <code>count()</code> execution. This logic runs
+       an efficient <code>SELECT COUNT(*)</code> query in BigQuery (with any
+       Spark-pushed <code>WHERE</code> predicates) when no raw <code>filter</code>
+       option is set. When the <code>filter</code> option is specified, or when
+       <code>optimizedEmptyProjection</code> is set to <code>false</code>, the
+       connector counts rows via the BigQuery Storage Read API instead so raw
+       <code>filter</code> expressions are not interpolated into a BigQuery SQL
+       query for tables (views with <code>viewsEnabled=true</code> still
+       materialize via BigQuery SQL).
        <br/>(Optional, defaults to <code>true</code>)
    </td>
    <td>Read</td>

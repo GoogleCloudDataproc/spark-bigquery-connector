@@ -37,6 +37,7 @@ import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.HivePartitioningOptions;
 import com.google.cloud.bigquery.LegacySQLTypeName;
+import com.google.cloud.bigquery.PolicyTags;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.RangePartitioning;
 import com.google.cloud.bigquery.Schema;
@@ -1932,5 +1933,75 @@ public class BigQueryUtilTest {
           .contains("write stream: " + appendSerializationError.getStreamName());
       assertThat(result.getMessage()).endsWith("row errors (append request indexes): {}");
     }
+  }
+
+  @Test
+  public void testSelectMinimalColumnForEmptyProjection() {
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(null)).isEmpty();
+    assertThat(
+            BigQueryUtil.selectMinimalColumnForEmptyProjection(
+                TableInfo.of(
+                    TableId.of("p", "d", "t"), StandardTableDefinition.newBuilder().build())))
+        .isEmpty();
+
+    // Prefers small fixed-size scalar over string/struct/array and skips policy-tagged or dotted
+    // columns.
+    Field policyTaggedBool =
+        Field.newBuilder("restricted_flag", LegacySQLTypeName.BOOLEAN)
+            .setPolicyTags(PolicyTags.newBuilder().setNames(ImmutableList.of("tag1")).build())
+            .build();
+    Field dottedInt = Field.of("dotted.col", LegacySQLTypeName.INTEGER);
+    Field repeatedInt =
+        Field.newBuilder("arr", LegacySQLTypeName.INTEGER).setMode(Mode.REPEATED).build();
+    Field record =
+        Field.of("rec", LegacySQLTypeName.RECORD, Field.of("sub", LegacySQLTypeName.INTEGER));
+    Field stringCol = Field.of("payload", LegacySQLTypeName.STRING);
+    Field intCol = Field.of("id", LegacySQLTypeName.INTEGER);
+
+    TableInfo mixedTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(
+                Schema.of(policyTaggedBool, dottedInt, repeatedInt, record, stringCol, intCol)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(mixedTable))
+        .containsExactly("id");
+
+    // Falls back to non-repeated non-fixed scalar when no fixed-size scalar is available.
+    TableInfo stringOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, repeatedInt, stringCol)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(stringOnlyTable))
+        .containsExactly("payload");
+
+    // Falls back to repeated/record column when no non-repeated scalar is available.
+    TableInfo repeatedOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, repeatedInt)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(repeatedOnlyTable))
+        .containsExactly("arr");
+
+    // Returns empty when every column has policy tags or dotted names.
+    TableInfo restrictedOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, dottedInt)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(restrictedOnlyTable)).isEmpty();
+
+    // Skips RECORD columns that contain a policy-tagged sub-field.
+    Field restrictedRecord = Field.of("restricted_rec", LegacySQLTypeName.RECORD, policyTaggedBool);
+    TableInfo recordsTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(restrictedRecord, record)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(recordsTable))
+        .containsExactly("rec");
+
+    TableInfo onlyRestrictedRecordsTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"), StandardTableDefinition.of(Schema.of(restrictedRecord)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(onlyRestrictedRecordsTable))
+        .isEmpty();
   }
 }
