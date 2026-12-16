@@ -147,6 +147,21 @@ To use another version than the built-in one, please do one of the following:
   * **Runtime 2.3 and earlier:** Pass `--properties dataproc.sparkBqConnector.version=0.46.2` on batch creation to upgrade the version, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.5-bigquery-0.46.2.jar` to use a specific JAR for the runtime's Spark version.
   * **Runtime 3.0 and later:** Remove the bundled connector with `--properties dataproc.artifacts.remove=spark-bigquery-connector` and pass your connector JAR with `--jars` (or `--properties spark.jars=...`), for example `--jars gs://spark-lib/bigquery/spark-4.0-bigquery-0.46.2.jar`. Use a JAR that matches the runtime's Spark version. On runtime 4.0, replacing the connector works with the default engine, but currently fails with `NoClassDefFoundError` on the native engine (Lightning Engine native runtime).
 
+    Until replacing the connector with `--jars` is supported on the native engine, you can include the connector JAR in a [custom container image](https://docs.cloud.google.com/managed-spark/docs/guides/custom-containers):
+
+    1. Build the image on a Debian 13 base image (such as `debian:13-slim` to match runtime 4.0) with the required `spark` user (UID and GID `1099`). Copy the connector JAR into `/opt/spark/jars/` and set `SPARK_EXTRA_CLASSPATH` in your Dockerfile:
+
+       ```dockerfile
+       ENV SPARK_EXTRA_CLASSPATH='/opt/spark/jars/*'
+       COPY <CONNECTOR_JAR> /opt/spark/jars/
+       ```
+
+       Replace `<CONNECTOR_JAR>` with the filename of the connector JAR for the runtime's Spark version, and make sure the `spark` user can read it.
+
+    2. Submit the batch with `--container-image` (`runtimeConfig.containerImage`) set to your image and keep `--properties dataproc.artifacts.remove=spark-bigquery-connector`. Don't also pass the connector JAR in `--jars` (`spark.jars` or `jarFileUris`).
+
+    If your workload doesn't require the native engine, use `spark.dataproc.lightningEngine.runtime=default` with `dataproc.artifacts.remove=spark-bigquery-connector` and `--jars` instead.
+
 ## Hello World Example
 
 You can run a simple PySpark wordcount against the API without compilation by running
