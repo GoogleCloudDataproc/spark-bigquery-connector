@@ -8,7 +8,7 @@
   API using a single minimal non-policy-tagged column. Note that `.option("filter", ...).count()`
   now uses Storage Read API IAM permissions (`bigquery.readsessions.create` /
   `bigquery.tables.getData` instead of `bigquery.jobs.create`), reads one column instead of running
-  a query job, and requires Fine-Grained Reader on at least one column if every column is
+  a query job, and requires Fine-Grained Reader on all columns if every column is
   policy-tagged; prefer DataFrame `.where()` / `.filter()` predicates on regular columns to keep the
   `SELECT COUNT(*)` path. Also honor `optimizedEmptyProjection=false` in DSv2, preserve table-level
   options (such as `viewsEnabled=false`) across `Spark31BigQueryTable.newScanBuilder()` while
