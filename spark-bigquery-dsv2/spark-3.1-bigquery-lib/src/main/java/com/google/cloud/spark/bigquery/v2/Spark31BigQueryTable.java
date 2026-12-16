@@ -99,33 +99,39 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
     Map<String, String> scanMap =
         scanOptions != null ? scanOptions.asCaseSensitiveMap() : ImmutableMap.of();
     if (isViewsDisabledOnTable(tableOptions)) {
-      for (Map.Entry<String, String> entry : scanMap.entrySet()) {
-        String key = entry.getKey();
-        if (key != null && isViewsEnabledKey(key)) {
-          String value = entry.getValue();
-          if (value == null || !"false".equalsIgnoreCase(value.trim())) {
-            throw new IllegalArgumentException(
-                "Cannot override table-level 'viewsEnabled=false' via scan options.");
-          }
-        }
-      }
+      rejectViewsEnabledOverride(scanMap);
     }
     Map<String, Map.Entry<String, String>> mergedByLowerKey = new LinkedHashMap<>();
-    for (Map.Entry<String, String> entry : tableOptions.entrySet()) {
-      if (entry.getKey() != null && entry.getValue() != null) {
-        mergedByLowerKey.put(entry.getKey().toLowerCase(Locale.ROOT), entry);
-      }
-    }
-    for (Map.Entry<String, String> entry : scanMap.entrySet()) {
-      if (entry.getKey() != null && entry.getValue() != null) {
-        mergedByLowerKey.put(entry.getKey().toLowerCase(Locale.ROOT), entry);
-      }
-    }
+    putNonNullEntriesCaseInsensitive(mergedByLowerKey, tableOptions);
+    putNonNullEntriesCaseInsensitive(mergedByLowerKey, scanMap);
     Map<String, String> merged = new LinkedHashMap<>(mergedByLowerKey.size());
     for (Map.Entry<String, String> entry : mergedByLowerKey.values()) {
       merged.put(entry.getKey(), entry.getValue());
     }
     return merged;
+  }
+
+  private static void rejectViewsEnabledOverride(Map<String, String> scanMap) {
+    for (Map.Entry<String, String> entry : scanMap.entrySet()) {
+      String key = entry.getKey();
+      if (key == null || !isViewsEnabledKey(key)) {
+        continue;
+      }
+      String value = entry.getValue();
+      if (value == null || !"false".equalsIgnoreCase(value.trim())) {
+        throw new IllegalArgumentException(
+            "Cannot override table-level 'viewsEnabled=false' via scan options.");
+      }
+    }
+  }
+
+  private static void putNonNullEntriesCaseInsensitive(
+      Map<String, Map.Entry<String, String>> target, Map<String, String> source) {
+    for (Map.Entry<String, String> entry : source.entrySet()) {
+      if (entry.getKey() != null && entry.getValue() != null) {
+        target.put(entry.getKey().toLowerCase(Locale.ROOT), entry);
+      }
+    }
   }
 
   /**

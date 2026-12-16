@@ -400,7 +400,9 @@ public class BigQueryDataSourceReaderContextTest {
                   }
 
                   @Override
-                  public void disableAutoInboundFlowControl() {}
+                  public void disableAutoInboundFlowControl() {
+                    // Fake controller delivers responses strictly on demand via request().
+                  }
 
                   @Override
                   public void request(int count) {

@@ -1953,7 +1953,7 @@ public class BigQueryUtilTest {
     Field dottedInt = Field.of("dotted.col", LegacySQLTypeName.INTEGER);
     Field repeatedInt =
         Field.newBuilder("arr", LegacySQLTypeName.INTEGER).setMode(Mode.REPEATED).build();
-    Field record =
+    Field recordField =
         Field.of("rec", LegacySQLTypeName.RECORD, Field.of("sub", LegacySQLTypeName.INTEGER));
     Field stringCol = Field.of("payload", LegacySQLTypeName.STRING);
     Field intCol = Field.of("id", LegacySQLTypeName.INTEGER);
@@ -1962,7 +1962,8 @@ public class BigQueryUtilTest {
         TableInfo.of(
             TableId.of("p", "d", "t"),
             StandardTableDefinition.of(
-                Schema.of(policyTaggedBool, dottedInt, repeatedInt, record, stringCol, intCol)));
+                Schema.of(
+                    policyTaggedBool, dottedInt, repeatedInt, recordField, stringCol, intCol)));
     assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(mixedTable))
         .containsExactly("id");
 
@@ -1994,7 +1995,7 @@ public class BigQueryUtilTest {
     TableInfo recordsTable =
         TableInfo.of(
             TableId.of("p", "d", "t"),
-            StandardTableDefinition.of(Schema.of(restrictedRecord, record)));
+            StandardTableDefinition.of(Schema.of(restrictedRecord, recordField)));
     assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(recordsTable))
         .containsExactly("rec");
 

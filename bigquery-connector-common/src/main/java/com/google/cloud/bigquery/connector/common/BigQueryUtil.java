@@ -1477,19 +1477,17 @@ public class BigQueryUtil {
    */
   public static ImmutableList<String> selectMinimalColumnForEmptyProjection(
       @Nullable TableInfo tableInfo) {
-    if (tableInfo == null
-        || tableInfo.getDefinition() == null
-        || tableInfo.getDefinition().getSchema() == null
-        || tableInfo.getDefinition().getSchema().getFields() == null) {
+    FieldList fields = getSchemaFields(tableInfo);
+    if (fields == null) {
       return ImmutableList.of();
     }
     String fallbackScalar = null;
     String fallbackAny = null;
-    for (Field field : tableInfo.getDefinition().getSchema().getFields()) {
-      String name = field.getName();
-      if (name == null || name.isEmpty() || name.indexOf('.') >= 0 || hasPolicyTags(field)) {
+    for (Field field : fields) {
+      if (!isEligibleEmptyProjectionField(field)) {
         continue;
       }
+      String name = field.getName();
       boolean isNonRepeatedScalar =
           field.getMode() != Mode.REPEATED && !LegacySQLTypeName.RECORD.equals(field.getType());
       if (isNonRepeatedScalar && SMALL_FIXED_SIZE_TYPES.contains(field.getType())) {
@@ -1501,13 +1499,23 @@ public class BigQueryUtil {
         fallbackAny = name;
       }
     }
-    if (fallbackScalar != null) {
-      return ImmutableList.of(fallbackScalar);
+    String selected = fallbackScalar != null ? fallbackScalar : fallbackAny;
+    return selected != null ? ImmutableList.of(selected) : ImmutableList.of();
+  }
+
+  @Nullable
+  private static FieldList getSchemaFields(@Nullable TableInfo tableInfo) {
+    if (tableInfo == null
+        || tableInfo.getDefinition() == null
+        || tableInfo.getDefinition().getSchema() == null) {
+      return null;
     }
-    if (fallbackAny != null) {
-      return ImmutableList.of(fallbackAny);
-    }
-    return ImmutableList.of();
+    return tableInfo.getDefinition().getSchema().getFields();
+  }
+
+  private static boolean isEligibleEmptyProjectionField(Field field) {
+    String name = field.getName();
+    return name != null && !name.isEmpty() && !name.contains(".") && !hasPolicyTags(field);
   }
 
   private static boolean hasPolicyTags(Field field) {

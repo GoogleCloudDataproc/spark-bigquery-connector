@@ -2,8 +2,8 @@
 
 ## Next
 
-* Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)` queries
-  on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
+* PR #1612: Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)`
+  queries on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
   projections with `filter` (or `optimizedEmptyProjection=false`) through the BigQuery Storage Read
   API using a single minimal non-policy-tagged column. Also honor `optimizedEmptyProjection=false`
   in DSv2, preserve table-level options (such as `viewsEnabled=false`) across
