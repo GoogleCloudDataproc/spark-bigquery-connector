@@ -1284,6 +1284,120 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     return result;
   }
 
+  @SuppressWarnings("resource")
+  protected static JsonObject readExplicitCredentialsOnlyIsolatesGlobalAuthApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder(
+                "readExplicitCredentialsOnlyIsolatesGlobalAuthApp")
+            .getOrCreate()
+            .newSession();
+    Option<SparkSession> previousActive = SparkSession.getActiveSession();
+    try {
+      SparkSession.setActiveSession(spark);
+      spark.conf().set("spark.datasource.bigquery.gcpAccessToken", "invalid-global-access-token");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+              "nonexistent@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser",
+              "nonexistent-user@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.credentialsScopes",
+              "https://www.googleapis.com/auth/bigquery.readonly");
+      // Isolated AccessTokenProvider succeeds despite invalid global token and impersonation.
+      long isolatedCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option(
+                  "gcpAccessTokenProvider",
+                  DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
+              .option("useExplicitCredentialsOnly", "true")
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+
+      // useExplicitCredentialsOnly without explicit credentials fails closed (no ADC fallback).
+      RuntimeException missingCredError =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option("useExplicitCredentialsOnly", "true")
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      assertCauseChainContains(missingCredError, "requires at least one explicit credential");
+
+      JsonObject result = new JsonObject();
+      result.addProperty("status", "success");
+      result.addProperty("isolatedCount", isolatedCount);
+
+      // Verify lower-precedence per-query gcpAccessToken supersedes higher-precedence invalid
+      // global gcpAccessTokenProvider/gcpAccessTokenProviderConfig without
+      // useExplicitCredentialsOnly.
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccount");
+      spark
+          .conf()
+          .unset("spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser");
+      spark.conf().unset("spark.datasource.bigquery.credentialsScopes");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpAccessTokenProvider",
+              "com.example.NonExistentGlobalProvider");
+      spark
+          .conf()
+          .set("spark.datasource.bigquery.gcpAccessTokenProviderConfig", "/nonexistent/global");
+      String validAccessToken =
+          new DefaultCredentialsDelegateAccessTokenProvider().getAccessToken().getTokenValue();
+      long accessTokenCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("gcpAccessToken", validAccessToken)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      result.addProperty("accessTokenCount", accessTokenCount);
+
+      // When GOOGLE_APPLICATION_CREDENTIALS is available, also verify lower-precedence per-query
+      // credentialsFile supersedes higher-precedence global gcpAccessTokenProvider/gcpAccessToken.
+      String credentialsPath = System.getenv("GOOGLE_APPLICATION_CREDENTIALS");
+      if (credentialsPath != null && !credentialsPath.isEmpty()) {
+        long credentialsFileCount =
+            spark
+                .read()
+                .format("bigquery")
+                .option("credentialsFile", credentialsPath)
+                .load(TestConstants.SHAKESPEARE_TABLE)
+                .count();
+        result.addProperty("credentialsFileCount", credentialsFileCount);
+      }
+      return result;
+    } finally {
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessToken");
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessTokenProvider");
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessTokenProviderConfig");
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccount");
+      spark
+          .conf()
+          .unset("spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser");
+      spark.conf().unset("spark.datasource.bigquery.credentialsScopes");
+      if (previousActive.isDefined()) {
+        SparkSession.setActiveSession(previousActive.get());
+      } else {
+        SparkSession.clearActiveSession();
+      }
+    }
+  }
+
   private static String assertCauseChainContains(Throwable thrown, String expectedSubstring) {
     List<String> messages =
         Throwables.getCausalChain(thrown).stream()
@@ -2155,6 +2269,25 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
       assertThat(result.get("filterOptionCount_" + format).getAsLong())
           .isEqualTo(result.get("expectedFilteredCount_" + format).getAsLong());
       assertThat(result.get("filterOptionCount_" + format).getAsLong()).isGreaterThan(0L);
+    }
+  }
+
+  @Test
+  public void testExplicitCredentialsOnlyIsolatesGlobalAuth() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readExplicitCredentialsOnlyIsolatesGlobalAuthApp,
+            "",
+            "",
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    assertThat(result.get("isolatedCount").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    assertThat(result.get("accessTokenCount").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    if (result.has("credentialsFileCount")) {
+      assertThat(result.get("credentialsFileCount").getAsLong())
+          .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
     }
   }
 

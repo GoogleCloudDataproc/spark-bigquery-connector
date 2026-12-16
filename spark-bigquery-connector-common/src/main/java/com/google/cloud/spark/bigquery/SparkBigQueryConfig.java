@@ -130,6 +130,8 @@ public class SparkBigQueryConfig
   public static final String CREDENTIALS_FILE_OPTION = "credentialsFile";
   public static final String CREDENTIALS_OPTION = "credentials";
   public static final String GCP_ACCESS_TOKEN_OPTION = "gcpAccessToken";
+  public static final String CREDENTIALS_SCOPES_OPTION = "credentialsScopes";
+  public static final String USE_EXPLICIT_CREDENTIALS_ONLY_OPTION = "useExplicitCredentialsOnly";
   public static final String ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION =
       "gcpAccessTokenProviderAllowlist";
   public static final String RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION =
@@ -474,6 +476,8 @@ public class SparkBigQueryConfig
         originalGlobalOptions,
         ALWAYS_STATIC_POLICY_OPTIONS,
         ImmutableSet.of());
+    rejectPerQueryOnlyOptionInSparkConf(
+        staticGlobalOptions, originalGlobalOptions, USE_EXPLICIT_CREDENTIALS_ONLY_OPTION);
     config.allowedAccessTokenProviders =
         parseAccessTokenProviderAllowlist(
             getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_ALLOWLIST_OPTION));
@@ -481,10 +485,14 @@ public class SparkBigQueryConfig
         parseStrictBooleanOption(
             getStaticAdminOption(
                 staticGlobalOptions, RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION),
-            RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
+            CONF_PREFIX + RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
     if (restrictCredentialOptionsToStaticConf) {
       rejectDisallowedOptions(
           options, RESTRICTABLE_CREDENTIAL_OPTIONS, RESTRICTABLE_HADOOP_CREDENTIAL_OPTIONS);
+      rejectOptionWhenPolicyEnabled(
+          options,
+          USE_EXPLICIT_CREDENTIALS_ONLY_OPTION,
+          RESTRICT_CREDENTIAL_OPTIONS_TO_STATIC_CONF_OPTION);
       rejectRuntimeSessionOverrides(
           staticGlobalOptions,
           originalGlobalOptions,
@@ -495,7 +503,7 @@ public class SparkBigQueryConfig
         parseStrictBooleanOption(
             getStaticAdminOption(
                 staticGlobalOptions, RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION),
-            RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION);
+            CONF_PREFIX + RESTRICT_ENDPOINT_AND_PROXY_OPTIONS_TO_STATIC_CONF_OPTION);
     if (restrictEndpointAndProxyOptionsToStaticConf) {
       rejectDisallowedOptions(
           options, RESTRICTABLE_ENDPOINT_AND_PROXY_OPTIONS, RESTRICTABLE_HADOOP_PROXY_OPTIONS);
@@ -509,13 +517,17 @@ public class SparkBigQueryConfig
         parseStrictBooleanOption(
             getStaticAdminOption(
                 staticGlobalOptions, RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION),
-            RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION);
+            CONF_PREFIX + RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION);
     if (restrictImpersonationOptionsToStaticConf) {
       rejectDisallowedOptions(
           options,
           RESTRICTABLE_IMPERSONATION_OPTIONS,
           RESTRICTABLE_IMPERSONATION_PREFIXES,
           ImmutableSet.of());
+      rejectOptionWhenPolicyEnabled(
+          options,
+          USE_EXPLICIT_CREDENTIALS_ONLY_OPTION,
+          RESTRICT_IMPERSONATION_OPTIONS_TO_STATIC_CONF_OPTION);
       rejectRuntimeSessionOverrides(
           staticGlobalOptions,
           originalGlobalOptions,
@@ -523,6 +535,11 @@ public class SparkBigQueryConfig
           RESTRICTABLE_IMPERSONATION_PREFIXES,
           ImmutableSet.of());
     }
+    rejectPrefixedPerQueryOption(options, USE_EXPLICIT_CREDENTIALS_ONLY_OPTION);
+    boolean useExplicitCredentialsOnly =
+        parseStrictBooleanOption(
+            getOption(options, USE_EXPLICIT_CREDENTIALS_ONLY_OPTION),
+            USE_EXPLICIT_CREDENTIALS_ONLY_OPTION);
     config.sparkBigQueryProxyAndHttpConfig =
         restrictEndpointAndProxyOptionsToStaticConf
             ? SparkBigQueryProxyAndHttpConfig.from(
@@ -614,14 +631,6 @@ public class SparkBigQueryConfig
     config.catalogLocation = getOption(options, "bigquery_location");
     config.useParentProjectForMetadataOperations =
         getAnyBooleanOption(globalOptions, options, "useParentProjectForMetadataOperations", false);
-    config.accessTokenProviderFQCN =
-        restrictCredentialOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_OPTION)
-            : getAnyOption(globalOptions, options, ACCESS_TOKEN_PROVIDER_OPTION);
-    config.accessTokenProviderConfig =
-        restrictCredentialOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION)
-            : getAnyOption(globalOptions, options, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
     try {
       UserGroupInformation ugiCurrentUser = UserGroupInformation.getCurrentUser();
       config.loggedInUserName = ugiCurrentUser.getShortUserName();
@@ -630,47 +639,106 @@ public class SparkBigQueryConfig
       throw new BigQueryConnectorException(
           "Failed to get the UserGroupInformation current user", e);
     }
-    config.impersonationServiceAccount =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, IMPERSONATION_GLOBAL)
-            : getAnyOption(globalOptions, options, IMPERSONATION_GLOBAL);
-    config.impersonationServiceAccountsForUsers =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_USER_PREFIX)
-            : removePrefixFromMapKeys(
-                getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
-                IMPERSONATION_FOR_USER_PREFIX);
-    config.impersonationServiceAccountsForGroups =
-        restrictImpersonationOptionsToStaticConf
-            ? getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_GROUP_PREFIX)
-            : removePrefixFromMapKeys(
-                getAnyOptionsWithPrefix(globalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
-                IMPERSONATION_FOR_GROUP_PREFIX);
+    if (restrictImpersonationOptionsToStaticConf) {
+      config.impersonationServiceAccount =
+          getStaticAdminOption(staticGlobalOptions, IMPERSONATION_GLOBAL);
+      config.impersonationServiceAccountsForUsers =
+          getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_USER_PREFIX);
+      config.impersonationServiceAccountsForGroups =
+          getStaticAdminOptionsWithPrefix(staticGlobalOptions, IMPERSONATION_FOR_GROUP_PREFIX);
+    } else {
+      ImmutableMap<String, String> impersonationGlobalOptions =
+          useExplicitCredentialsOnly ? ImmutableMap.of() : globalOptions;
+      config.impersonationServiceAccount =
+          getAnyOption(impersonationGlobalOptions, options, IMPERSONATION_GLOBAL);
+      config.impersonationServiceAccountsForUsers =
+          removePrefixFromMapKeys(
+              getAnyOptionsWithPrefix(
+                  impersonationGlobalOptions, options, IMPERSONATION_FOR_USER_PREFIX),
+              IMPERSONATION_FOR_USER_PREFIX);
+      config.impersonationServiceAccountsForGroups =
+          removePrefixFromMapKeys(
+              getAnyOptionsWithPrefix(
+                  impersonationGlobalOptions, options, IMPERSONATION_FOR_GROUP_PREFIX),
+              IMPERSONATION_FOR_GROUP_PREFIX);
+    }
     validateImpersonationOptions(
         config.impersonationServiceAccount,
         config.impersonationServiceAccountsForUsers,
         config.impersonationServiceAccountsForGroups);
-    config.accessToken =
-        restrictCredentialOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, GCP_ACCESS_TOKEN_OPTION)
-            : getAnyOption(globalOptions, options, GCP_ACCESS_TOKEN_OPTION);
-    config.credentialsKey =
-        restrictCredentialOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, CREDENTIALS_OPTION)
-            : getAnyOption(globalOptions, options, CREDENTIALS_OPTION);
-    com.google.common.base.Optional<String> credentialsFileOption =
-        restrictCredentialOptionsToStaticConf
-            ? getStaticAdminOption(staticGlobalOptions, CREDENTIALS_FILE_OPTION)
-            : getAnyOption(globalOptions, options, CREDENTIALS_FILE_OPTION);
-    config.credentialsFile =
-        fromJavaUtil(
-            firstPresent(
-                credentialsFileOption.toJavaUtil(),
-                com.google.common.base.Optional.fromNullable(
-                        hadoopConfiguration.get(GCS_CONFIG_CREDENTIALS_FILE_PROPERTY))
-                    .toJavaUtil()));
+
+    // Resolve credential source options as an atomic group so that a higher-precedence global
+    // credential option (such as gcpAccessToken or gcpAccessTokenProvider) cannot silently
+    // override a lower-precedence per-query credential option (such as credentialsFile).
+    if (restrictCredentialOptionsToStaticConf) {
+      config.accessTokenProviderFQCN =
+          getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_OPTION);
+      config.accessTokenProviderConfig =
+          getStaticAdminOption(staticGlobalOptions, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
+      config.accessToken = getStaticAdminOption(staticGlobalOptions, GCP_ACCESS_TOKEN_OPTION);
+      config.credentialsKey = getStaticAdminOption(staticGlobalOptions, CREDENTIALS_OPTION);
+      com.google.common.base.Optional<String> credentialsFileOption =
+          getStaticAdminOption(staticGlobalOptions, CREDENTIALS_FILE_OPTION);
+      config.credentialsFile =
+          resolveCredentialsFileWithHadoopFallback(credentialsFileOption, hadoopConfiguration);
+    } else {
+      com.google.common.base.Optional<String> optionAccessTokenProviderFQCN =
+          getOption(options, ACCESS_TOKEN_PROVIDER_OPTION);
+      com.google.common.base.Optional<String> optionAccessTokenProviderConfig =
+          getOption(options, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
+      com.google.common.base.Optional<String> optionAccessToken =
+          getOption(options, GCP_ACCESS_TOKEN_OPTION);
+      com.google.common.base.Optional<String> optionCredentialsKey =
+          getOption(options, CREDENTIALS_OPTION);
+      com.google.common.base.Optional<String> optionCredentialsFile =
+          getOption(options, CREDENTIALS_FILE_OPTION);
+      boolean hasPerQueryCredentialOption =
+          optionAccessTokenProviderFQCN.isPresent()
+              || optionAccessTokenProviderConfig.isPresent()
+              || optionAccessToken.isPresent()
+              || optionCredentialsKey.isPresent()
+              || optionCredentialsFile.isPresent();
+      if (useExplicitCredentialsOnly) {
+        validateExplicitCredentialsOnly(
+            optionAccessTokenProviderFQCN,
+            optionAccessTokenProviderConfig,
+            optionAccessToken,
+            optionCredentialsKey,
+            optionCredentialsFile);
+      }
+      boolean onlyProviderConfigInOptions =
+          optionAccessTokenProviderConfig.isPresent()
+              && !optionAccessTokenProviderFQCN.isPresent()
+              && !optionAccessToken.isPresent()
+              && !optionCredentialsKey.isPresent()
+              && !optionCredentialsFile.isPresent();
+      if (hasPerQueryCredentialOption) {
+        config.accessTokenProviderFQCN =
+            (!useExplicitCredentialsOnly && onlyProviderConfigInOptions)
+                ? getAnyOption(globalOptions, ImmutableMap.of(), ACCESS_TOKEN_PROVIDER_OPTION)
+                : optionAccessTokenProviderFQCN;
+        config.accessTokenProviderConfig = optionAccessTokenProviderConfig;
+        config.accessToken = optionAccessToken;
+        config.credentialsKey = optionCredentialsKey;
+        config.credentialsFile = optionCredentialsFile;
+      } else {
+        config.accessTokenProviderFQCN =
+            getAnyOption(globalOptions, ImmutableMap.of(), ACCESS_TOKEN_PROVIDER_OPTION);
+        config.accessTokenProviderConfig =
+            getAnyOption(globalOptions, ImmutableMap.of(), ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
+        config.accessToken =
+            getAnyOption(globalOptions, ImmutableMap.of(), GCP_ACCESS_TOKEN_OPTION);
+        config.credentialsKey = getAnyOption(globalOptions, ImmutableMap.of(), CREDENTIALS_OPTION);
+        com.google.common.base.Optional<String> credentialsFileOption =
+            getAnyOption(globalOptions, ImmutableMap.of(), CREDENTIALS_FILE_OPTION);
+        config.credentialsFile =
+            resolveCredentialsFileWithHadoopFallback(credentialsFileOption, hadoopConfiguration);
+      }
+    }
     config.credentialsScopes =
-        getAnyOption(globalOptions, options, "credentialsScopes")
+        (useExplicitCredentialsOnly
+                ? getOption(options, CREDENTIALS_SCOPES_OPTION)
+                : getAnyOption(globalOptions, options, CREDENTIALS_SCOPES_OPTION))
             .transform(SparkBigQueryConfig::splitOnComma);
     config.filter = getOption(options, "filter");
     config.schema = fromJavaUtil(schema);
@@ -1395,8 +1463,111 @@ public class SparkBigQueryConfig
         : com.google.common.base.Optional.absent();
   }
 
+  private static com.google.common.base.Optional<String> resolveCredentialsFileWithHadoopFallback(
+      com.google.common.base.Optional<String> credentialsFileOption,
+      Configuration hadoopConfiguration) {
+    return fromJavaUtil(
+        firstPresent(
+            credentialsFileOption.toJavaUtil(),
+            com.google.common.base.Optional.fromNullable(
+                    hadoopConfiguration.get(GCS_CONFIG_CREDENTIALS_FILE_PROPERTY))
+                .toJavaUtil()));
+  }
+
+  private static void rejectPerQueryOnlyOptionInSparkConf(
+      ImmutableMap<String, String> staticConf,
+      ImmutableMap<String, String> sessionConf,
+      String optionName) {
+    String prefixedKey = CONF_PREFIX + optionName;
+    if (containsCaseInsensitiveKey(staticConf, optionName, prefixedKey)
+        || containsCaseInsensitiveKey(sessionConf, optionName, prefixedKey)) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' can only be set via per-query options or table properties, not Spark"
+                  + " configuration.",
+              optionName));
+    }
+  }
+
+  private static boolean containsCaseInsensitiveKey(
+      ImmutableMap<String, String> conf, String keyName, String prefixedKeyName) {
+    for (String key : conf.keySet()) {
+      if (key != null && (key.equalsIgnoreCase(keyName) || key.equalsIgnoreCase(prefixedKeyName))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void rejectOptionWhenPolicyEnabled(
+      ImmutableMap<String, String> lowerCaseOptions, String optionName, String policyOptionName) {
+    String lowerKey = optionName.toLowerCase(Locale.ROOT);
+    String lowerPrefixedKey = (CONF_PREFIX + optionName).toLowerCase(Locale.ROOT);
+    if (lowerCaseOptions.containsKey(lowerKey) || lowerCaseOptions.containsKey(lowerPrefixedKey)) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' cannot be set when '%s%s' is enabled.",
+              optionName, CONF_PREFIX, policyOptionName));
+    }
+  }
+
+  private static void rejectPrefixedPerQueryOption(
+      ImmutableMap<String, String> lowerCaseOptions, String optionName) {
+    String lowerPrefixedKey = (CONF_PREFIX + optionName).toLowerCase(Locale.ROOT);
+    if (lowerCaseOptions.containsKey(lowerPrefixedKey)) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' must be set without the '%s' prefix in per-query options or table"
+                  + " properties.",
+              optionName, CONF_PREFIX));
+    }
+  }
+
+  private static void validateExplicitCredentialsOnly(
+      com.google.common.base.Optional<String> accessTokenProviderFQCN,
+      com.google.common.base.Optional<String> accessTokenProviderConfig,
+      com.google.common.base.Optional<String> accessToken,
+      com.google.common.base.Optional<String> credentialsKey,
+      com.google.common.base.Optional<String> credentialsFile) {
+    if (!accessTokenProviderFQCN.isPresent()
+        && !accessTokenProviderConfig.isPresent()
+        && !accessToken.isPresent()
+        && !credentialsKey.isPresent()
+        && !credentialsFile.isPresent()) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' requires at least one explicit credential option ('%s', '%s', '%s',"
+                  + " '%s', or '%s') in per-query options or table properties.",
+              USE_EXPLICIT_CREDENTIALS_ONLY_OPTION,
+              ACCESS_TOKEN_PROVIDER_OPTION,
+              ACCESS_TOKEN_PROVIDER_CONFIG_OPTION,
+              GCP_ACCESS_TOKEN_OPTION,
+              CREDENTIALS_OPTION,
+              CREDENTIALS_FILE_OPTION));
+    }
+    requireNonBlankWhenExplicitCredentialsOnly(
+        accessTokenProviderFQCN, ACCESS_TOKEN_PROVIDER_OPTION);
+    if (!accessTokenProviderFQCN.isPresent()) {
+      requireNonBlankWhenExplicitCredentialsOnly(
+          accessTokenProviderConfig, ACCESS_TOKEN_PROVIDER_CONFIG_OPTION);
+    }
+    requireNonBlankWhenExplicitCredentialsOnly(accessToken, GCP_ACCESS_TOKEN_OPTION);
+    requireNonBlankWhenExplicitCredentialsOnly(credentialsKey, CREDENTIALS_OPTION);
+    requireNonBlankWhenExplicitCredentialsOnly(credentialsFile, CREDENTIALS_FILE_OPTION);
+  }
+
+  private static void requireNonBlankWhenExplicitCredentialsOnly(
+      com.google.common.base.Optional<String> value, String optionName) {
+    if (value.isPresent() && value.get().trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          format(
+              "Option '%s' must not be empty or blank when '%s' is enabled.",
+              optionName, USE_EXPLICIT_CREDENTIALS_ONLY_OPTION));
+    }
+  }
+
   private static boolean parseStrictBooleanOption(
-      com.google.common.base.Optional<String> rawValue, String optionName) {
+      com.google.common.base.Optional<String> rawValue, String displayOptionName) {
     if (!rawValue.isPresent()) {
       return false;
     }
@@ -1409,8 +1580,8 @@ public class SparkBigQueryConfig
     }
     throw new IllegalArgumentException(
         format(
-            "Invalid boolean value '%s' for '%s%s'; expected 'true' or 'false'",
-            rawValue.get(), CONF_PREFIX, optionName));
+            "Invalid boolean value '%s' for '%s'; expected 'true' or 'false'",
+            rawValue.get(), displayOptionName));
   }
 
   private static com.google.common.base.Optional<ImmutableSet<String>>

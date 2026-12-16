@@ -153,6 +153,21 @@ To use another version than the built-in one, please do one of the following:
   * **Runtime 2.3 and earlier:** Pass `--properties dataproc.sparkBqConnector.version=${next-release-tag}` on batch creation to upgrade the version, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.5-bigquery-${next-release-tag}.jar` to use a specific JAR for the runtime's Spark version.
   * **Runtime 3.0 and later:** Remove the bundled connector with `--properties dataproc.artifacts.remove=spark-bigquery-connector` and pass your connector JAR with `--jars` (or `--properties spark.jars=...`), for example `--jars gs://spark-lib/bigquery/spark-4.0-bigquery-${next-release-tag}.jar`. Use a JAR that matches the runtime's Spark version. On runtime 4.0, replacing the connector works with the default engine, but currently fails with `NoClassDefFoundError` on the native engine (Lightning Engine native runtime).
 
+    Until replacing the connector with `--jars` is supported on the native engine, you can include the connector JAR in a [custom container image](https://docs.cloud.google.com/managed-spark/docs/guides/custom-containers):
+
+    1. Build the image on a Debian 13 base image (such as `debian:13-slim` to match runtime 4.0) with the required `spark` user (UID and GID `1099`). Copy the connector JAR into `/opt/spark/jars/` and set `SPARK_EXTRA_CLASSPATH` in your Dockerfile:
+
+       ```dockerfile
+       ENV SPARK_EXTRA_CLASSPATH='/opt/spark/jars/*'
+       COPY <CONNECTOR_JAR> /opt/spark/jars/
+       ```
+
+       Replace `<CONNECTOR_JAR>` with the filename of the connector JAR for the runtime's Spark version, and make sure the `spark` user can read it.
+
+    2. Submit the batch with `--container-image` (`runtimeConfig.containerImage`) set to your image and keep `--properties dataproc.artifacts.remove=spark-bigquery-connector`. Don't also pass the connector JAR in `--jars` (`spark.jars` or `jarFileUris`).
+
+    If your workload doesn't require the native engine, use `spark.dataproc.lightningEngine.runtime=default` with `dataproc.artifacts.remove=spark-bigquery-connector` and `--jars` instead.
+
 ## Hello World Example
 
 You can run a simple PySpark wordcount against the API without compilation by running
@@ -1071,6 +1086,25 @@ word-break:break-word
      </td>
      <td>Read/Write</td>
    </tr>
+  <tr>
+     <td><code>useExplicitCredentialsOnly</code>
+     </td>
+     <td>When set to <code>true</code> via per-query options or table/catalog properties, requires
+         at least one explicit credential option (<code>gcpAccessTokenProvider</code>,
+         <code>gcpAccessTokenProviderConfig</code>, <code>gcpAccessToken</code>,
+         <code>credentials</code>, or <code>credentialsFile</code>) to be provided in the same
+         options and ignores global <code>spark.datasource.bigquery.*</code> credentials,
+         <code>credentialsScopes</code>, <code>gcpImpersonationServiceAccount*</code>, and Hadoop
+         <code>google.cloud.auth.service.account.json.keyfile</code> settings. Cannot be set in
+         Spark configuration and is rejected when
+         <code>spark.datasource.bigquery.restrictCredentialOptionsToStaticConf</code> or
+         <code>spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf</code> is enabled.
+         Applies to BigQuery client authentication; for indirect writes, GCS staging still
+         authenticates through Hadoop <code>FileSystem</code> configuration.
+         <br/> (Optional. Defaults to <code>false</code>)
+     </td>
+     <td>Read/Write</td>
+   </tr>
 </table>
 
 Options can also be set outside of the code, using the `--conf` parameter of `spark-submit` or `--properties` parameter
@@ -1565,7 +1599,21 @@ spark.read.format("bigquery").option("gcpAccessToken", "<acccess-token>")
 **Important:** The `CredentialsProvider` and  `AccessTokenProvider` need to be implemented in Java or
 other JVM language such as Scala or Kotlin. The jar containing the implementation should be on the cluster's classpath.
 
-**Notice:** Only one of the above options should be provided.
+**Notice:** Only one of the above options should be provided. When any credential source option
+(`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`, or
+`credentialsFile`) is specified in per-query options or table/catalog properties, it takes
+precedence over global `spark.datasource.bigquery.*` and Hadoop
+`google.cloud.auth.service.account.json.keyfile` credential source settings. For backwards
+compatibility, setting `gcpAccessTokenProviderConfig` alone without `useExplicitCredentialsOnly`
+still inherits a globally configured `gcpAccessTokenProvider`; set `useExplicitCredentialsOnly` to
+`true` (or specify `gcpAccessTokenProvider` explicitly) to isolate it to
+`FileCredentialsAccessTokenProvider`.
+
+To also isolate per-query or catalog credentials from global `credentialsScopes` and global
+`gcpImpersonationServiceAccount*` (including `ForUser.*` and `ForGroup.*`) settings and fail closed
+if no explicit credential option is supplied, set `.option("useExplicitCredentialsOnly", "true")`
+alongside the credential option. This applies to BigQuery client authentication; for indirect
+writes, GCS staging still authenticates through Hadoop `FileSystem` configuration.
 
 #### Multi-Tenant Security Hardening
 
@@ -1578,12 +1626,13 @@ cannot be set or modified via per-query `OPTIONS`, table properties, or runtime 
 
 * `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
-  and `gcpAccessTokenProviderConfig` in per-query options, table properties, and runtime `SQLConf`
-  (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
-  configuration for `google.cloud.auth.service.account.json.keyfile`). When enabled,
-  `BigQueryCatalog` credential properties configured under `spark.sql.catalog.<name>.*` are also
-  rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
-  instead. Non-boolean values fail fast with `IllegalArgumentException`.
+  `gcpAccessTokenProviderConfig`, and `useExplicitCredentialsOnly` in per-query options, table
+  properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving credential options
+  strictly from static `SparkConf` (and static Hadoop configuration for
+  `google.cloud.auth.service.account.json.keyfile`). When enabled, `BigQueryCatalog` credential
+  properties configured under `spark.sql.catalog.<name>.*` are also rejected and should be
+  configured under `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values
+  fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` (default: `false`): When
   set to `true`, rejects `bigQueryHttpEndpoint`, `bigQueryStorageGrpcEndpoint`, `proxyAddress`,
   `proxyUsername`, `proxyPassword`, `fs.gs.proxy.address`, `fs.gs.proxy.username`, and
@@ -1596,13 +1645,13 @@ cannot be set or modified via per-query `OPTIONS`, table properties, or runtime 
   instead. Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf` (default: `false`): When set
   to `true`, rejects `gcpImpersonationServiceAccount`,
-  `gcpImpersonationServiceAccountForUser.<user>`, and
-  `gcpImpersonationServiceAccountForGroup.<group>` in per-query options, table properties, and
-  runtime `SQLConf` (`SET` / `spark.conf.set`), resolving them strictly from static `SparkConf`.
-  When enabled, `BigQueryCatalog` impersonation properties configured under
-  `spark.sql.catalog.<name>.*` are also rejected and should be configured under
-  `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values fail fast with
-  `IllegalArgumentException`.
+  `gcpImpersonationServiceAccountForUser.<user>`,
+  `gcpImpersonationServiceAccountForGroup.<group>`, and `useExplicitCredentialsOnly` in per-query
+  options, table properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving
+  impersonation options strictly from static `SparkConf`. When enabled, `BigQueryCatalog`
+  impersonation properties configured under `spark.sql.catalog.<name>.*` are also rejected and
+  should be configured under `spark.datasource.bigquery.*` in static `SparkConf` instead.
+  Non-boolean values fail fast with `IllegalArgumentException`.
 * `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
   comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
   permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`

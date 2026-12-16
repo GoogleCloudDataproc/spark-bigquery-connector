@@ -41,6 +41,15 @@
   (including arrays, precision-only declarations such as `NUMERIC(10)`, and unparameterized
   `BIGNUMERIC`) with the column's BigQuery scale and rescale them to the column's Spark decimal
   type, matching `readDataFormat=ARROW`.
+* PR #1611: Resolve per-query, table, and catalog credential source options
+  (`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`,
+  `credentialsFile`) atomically so higher-precedence global Spark or Hadoop keyfile credentials no
+  longer override lower-precedence per-query credentials (while preserving backwards compatibility
+  when `gcpAccessTokenProviderConfig` alone overrides a globally configured
+  `gcpAccessTokenProvider`). Also add the opt-in `useExplicitCredentialsOnly`
+  per-query/table/catalog option to require explicit credentials (failing closed without ADC
+  fallback) and isolate BigQuery client authentication from global `spark.datasource.bigquery.*`
+  credentials, `credentialsScopes`, `gcpImpersonationServiceAccount*`, and Hadoop keyfile settings.
 
 ## 0.46.2 - 2026-11-20
 
