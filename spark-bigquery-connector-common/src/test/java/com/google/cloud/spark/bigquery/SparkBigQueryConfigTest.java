@@ -3306,7 +3306,8 @@ public class SparkBigQueryConfigTest {
   }
 
   @Test
-  public void testPerQueryCredentialOptionSupersedesHigherPrecedenceGlobalCredentials() {
+  public void testPerQueryCredentialOptionSupersedesHigherPrecedenceGlobalCredentials()
+      throws Exception {
     ImmutableMap<String, String> globalConf =
         ImmutableMap.<String, String>builder()
             .put("spark.datasource.bigquery.gcpAccessTokenProvider", "com.example.GlobalProvider")
@@ -3379,22 +3380,78 @@ public class SparkBigQueryConfigTest {
     assertThat(providerOnlyConfig.getAccessTokenProviderConfig()).isEmpty();
     assertThat(providerOnlyConfig.getCredentialsFile()).isEmpty();
 
-    // Per-query gcpAccessTokenProviderConfig alone does not inherit global gcpAccessTokenProvider
-    SparkBigQueryConfig providerConfigOnly =
+    // Per-query gcpAccessTokenProviderConfig alone preserves backwards compatibility by inheriting
+    // a globally configured gcpAccessTokenProvider when useExplicitCredentialsOnly is false, while
+    // still overriding global gcpAccessTokenProviderConfig and ignoring other global credentials.
+    SparkBigQueryConfig providerConfigInheritsGlobalProvider =
+        fromConfig(
+            withParameter("gcpAccessTokenProviderConfig", "per-query-provider-config"),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.gcpAccessTokenProvider",
+                StubConfigAccessTokenProvider.class.getName(),
+                "spark.datasource.bigquery.gcpAccessTokenProviderConfig",
+                "global-provider-config",
+                "spark.datasource.bigquery.gcpAccessToken",
+                "global-access-token"),
+            hadoopConf);
+    assertThat(providerConfigInheritsGlobalProvider.getAccessTokenProviderFQCN())
+        .hasValue(StubConfigAccessTokenProvider.class.getName());
+    assertThat(providerConfigInheritsGlobalProvider.getAccessTokenProviderConfig())
+        .hasValue("per-query-provider-config");
+    assertThat(providerConfigInheritsGlobalProvider.getAccessToken()).isEmpty();
+    assertThat(providerConfigInheritsGlobalProvider.getCredentialsFile()).isEmpty();
+    AccessTokenProviderCredentials inheritedProviderCreds =
+        (AccessTokenProviderCredentials) providerConfigInheritsGlobalProvider.createCredentials();
+    assertThat(inheritedProviderCreds.getAccessTokenProvider())
+        .isInstanceOf(StubConfigAccessTokenProvider.class);
+    assertThat(inheritedProviderCreds.getAccessTokenProvider().getAccessToken().getTokenValue())
+        .isEqualTo("per-query-provider-config");
+
+    // When no global gcpAccessTokenProvider is configured, per-query gcpAccessTokenProviderConfig
+    // alone supersedes global gcpAccessToken/credentials/credentialsFile and uses
+    // FileCredentialsAccessTokenProvider.
+    SparkBigQueryConfig providerConfigWithoutGlobalProvider =
         fromConfig(
             withParameter("gcpAccessTokenProviderConfig", "/user/wif.json"),
-            ImmutableMap.of(
-                "spark.datasource.bigquery.gcpAccessTokenProvider", "com.example.GlobalProvider"),
+            ImmutableMap.of("spark.datasource.bigquery.gcpAccessToken", "global-access-token"),
             hadoopConf);
-    assertThat(providerConfigOnly.getAccessTokenProviderFQCN()).isEmpty();
-    assertThat(providerConfigOnly.getAccessTokenProviderConfig()).hasValue("/user/wif.json");
-    assertThat(providerConfigOnly.getCredentialsFile()).isEmpty();
+    assertThat(providerConfigWithoutGlobalProvider.getAccessTokenProviderFQCN()).isEmpty();
+    assertThat(providerConfigWithoutGlobalProvider.getAccessTokenProviderConfig())
+        .hasValue("/user/wif.json");
+    assertThat(providerConfigWithoutGlobalProvider.getAccessToken()).isEmpty();
+    assertThat(providerConfigWithoutGlobalProvider.getCredentialsFile()).isEmpty();
     AccessTokenProviderCredentials wifCreds =
-        (AccessTokenProviderCredentials) providerConfigOnly.createCredentials();
+        (AccessTokenProviderCredentials) providerConfigWithoutGlobalProvider.createCredentials();
     assertThat(wifCreds.getAccessTokenProvider())
         .isInstanceOf(FileCredentialsAccessTokenProvider.class);
     assertThat(
             ((FileCredentialsAccessTokenProvider) wifCreds.getAccessTokenProvider())
+                .getCredentialsPath())
+        .isEqualTo("/user/wif.json");
+
+    // With useExplicitCredentialsOnly=true, per-query gcpAccessTokenProviderConfig alone does NOT
+    // inherit a globally configured gcpAccessTokenProvider.
+    SparkBigQueryConfig isolatedProviderConfigOnly =
+        fromConfig(
+            withParameters(
+                "gcpAccessTokenProviderConfig",
+                "/user/wif.json",
+                "useExplicitCredentialsOnly",
+                "true"),
+            ImmutableMap.of(
+                "spark.datasource.bigquery.gcpAccessTokenProvider",
+                StubConfigAccessTokenProvider.class.getName()),
+            hadoopConf);
+    assertThat(isolatedProviderConfigOnly.getAccessTokenProviderFQCN()).isEmpty();
+    assertThat(isolatedProviderConfigOnly.getAccessTokenProviderConfig())
+        .hasValue("/user/wif.json");
+    assertThat(isolatedProviderConfigOnly.getCredentialsFile()).isEmpty();
+    AccessTokenProviderCredentials isolatedWifCreds =
+        (AccessTokenProviderCredentials) isolatedProviderConfigOnly.createCredentials();
+    assertThat(isolatedWifCreds.getAccessTokenProvider())
+        .isInstanceOf(FileCredentialsAccessTokenProvider.class);
+    assertThat(
+            ((FileCredentialsAccessTokenProvider) isolatedWifCreds.getAccessTokenProvider())
                 .getCredentialsPath())
         .isEqualTo("/user/wif.json");
   }
@@ -3587,21 +3644,28 @@ public class SparkBigQueryConfigTest {
   @Test
   public void testUseExplicitCredentialsOnlyValidationAndPolicyEnforcement() {
     // Strict boolean parsing
+    ImmutableMap<String, String> globalImpersonationConf =
+        ImmutableMap.of(
+            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+            "global-sa@example.iam.gserviceaccount.com");
     for (String validTrue : Arrays.asList("true", "TRUE", " True ")) {
       SparkBigQueryConfig config =
           fromConfig(
               withParameters("gcpAccessToken", "tok", "useExplicitCredentialsOnly", validTrue),
-              ImmutableMap.of(),
+              globalImpersonationConf,
               new Configuration());
       assertThat(config.getAccessToken()).hasValue("tok");
+      assertThat(config.getImpersonationServiceAccount()).isEmpty();
     }
     for (String validFalse : Arrays.asList("false", "FALSE", " False ")) {
       SparkBigQueryConfig config =
           fromConfig(
               withParameter("useExplicitCredentialsOnly", validFalse),
-              ImmutableMap.of(),
+              globalImpersonationConf,
               new Configuration());
       assertThat(config.getAccessToken()).isEmpty();
+      assertThat(config.getImpersonationServiceAccount())
+          .hasValue("global-sa@example.iam.gserviceaccount.com");
     }
     for (String invalid : Arrays.asList("", "   ", "yes", "1", "invalid")) {
       IllegalArgumentException invalidBoolError =

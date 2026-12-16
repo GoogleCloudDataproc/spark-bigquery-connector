@@ -704,8 +704,17 @@ public class SparkBigQueryConfig
             optionCredentialsKey,
             optionCredentialsFile);
       }
+      boolean onlyProviderConfigInOptions =
+          optionAccessTokenProviderConfig.isPresent()
+              && !optionAccessTokenProviderFQCN.isPresent()
+              && !optionAccessToken.isPresent()
+              && !optionCredentialsKey.isPresent()
+              && !optionCredentialsFile.isPresent();
       if (hasPerQueryCredentialOption) {
-        config.accessTokenProviderFQCN = optionAccessTokenProviderFQCN;
+        config.accessTokenProviderFQCN =
+            (!useExplicitCredentialsOnly && onlyProviderConfigInOptions)
+                ? getAnyOption(globalOptions, ImmutableMap.of(), ACCESS_TOKEN_PROVIDER_OPTION)
+                : optionAccessTokenProviderFQCN;
         config.accessTokenProviderConfig = optionAccessTokenProviderConfig;
         config.accessToken = optionAccessToken;
         config.credentialsKey = optionCredentialsKey;

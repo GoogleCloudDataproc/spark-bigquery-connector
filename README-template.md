@@ -1071,6 +1071,8 @@ word-break:break-word
          Spark configuration and is rejected when
          <code>spark.datasource.bigquery.restrictCredentialOptionsToStaticConf</code> or
          <code>spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf</code> is enabled.
+         Applies to BigQuery client authentication; for indirect writes, GCS staging still
+         authenticates through Hadoop <code>FileSystem</code> configuration.
          <br/> (Optional. Defaults to <code>false</code>)
      </td>
      <td>Read/Write</td>
@@ -1572,13 +1574,18 @@ other JVM language such as Scala or Kotlin. The jar containing the implementatio
 **Notice:** Only one of the above options should be provided. When any credential source option
 (`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`, or
 `credentialsFile`) is specified in per-query options or table/catalog properties, it takes
-precedence over all global `spark.datasource.bigquery.*` and Hadoop
-`google.cloud.auth.service.account.json.keyfile` credential source settings.
+precedence over global `spark.datasource.bigquery.*` and Hadoop
+`google.cloud.auth.service.account.json.keyfile` credential source settings. For backwards
+compatibility, setting `gcpAccessTokenProviderConfig` alone without `useExplicitCredentialsOnly`
+still inherits a globally configured `gcpAccessTokenProvider`; set `useExplicitCredentialsOnly` to
+`true` (or specify `gcpAccessTokenProvider` explicitly) to isolate it to
+`FileCredentialsAccessTokenProvider`.
 
 To also isolate per-query or catalog credentials from global `credentialsScopes` and global
 `gcpImpersonationServiceAccount*` (including `ForUser.*` and `ForGroup.*`) settings and fail closed
 if no explicit credential option is supplied, set `.option("useExplicitCredentialsOnly", "true")`
-alongside the credential option.
+alongside the credential option. This applies to BigQuery client authentication; for indirect
+writes, GCS staging still authenticates through Hadoop `FileSystem` configuration.
 
 #### Multi-Tenant Security Hardening
 

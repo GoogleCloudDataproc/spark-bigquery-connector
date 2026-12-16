@@ -1218,24 +1218,24 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             .getOrCreate()
             .newSession();
     Option<SparkSession> previousActive = SparkSession.getActiveSession();
-    SparkSession.setActiveSession(spark);
-    spark.conf().set("spark.datasource.bigquery.gcpAccessToken", "invalid-global-access-token");
-    spark
-        .conf()
-        .set(
-            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
-            "nonexistent@invalid.iam.gserviceaccount.com");
-    spark
-        .conf()
-        .set(
-            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser",
-            "nonexistent-user@invalid.iam.gserviceaccount.com");
-    spark
-        .conf()
-        .set(
-            "spark.datasource.bigquery.credentialsScopes",
-            "https://www.googleapis.com/auth/bigquery.readonly");
     try {
+      SparkSession.setActiveSession(spark);
+      spark.conf().set("spark.datasource.bigquery.gcpAccessToken", "invalid-global-access-token");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+              "nonexistent@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser",
+              "nonexistent-user@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.credentialsScopes",
+              "https://www.googleapis.com/auth/bigquery.readonly");
       // Isolated AccessTokenProvider succeeds despite invalid global token and impersonation.
       long isolatedCount =
           spark
