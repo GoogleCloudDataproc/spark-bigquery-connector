@@ -35,6 +35,7 @@ import com.google.cloud.bigquery.connector.common.ReadSessionCreatorConfig;
 import com.google.cloud.bigquery.storage.v1.ArrowSerializationOptions.CompressionCodec;
 import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
+import com.google.cloud.bigquery.storage.v1.StreamWriter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -132,6 +133,7 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getResponseCompressionCodec())
         .isEqualTo(ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_UNSPECIFIED);
     assertThat(config.getWriteMethod()).isEqualTo(SparkBigQueryConfig.WriteMethod.INDIRECT);
+    assertThat(config.getMaxAppendRowsRequestBytes()).isEqualTo(19_000_000L);
     assertThat(config.getCacheExpirationTimeInMinutes())
         .isEqualTo(SparkBigQueryConfig.DEFAULT_CACHE_EXPIRATION_IN_MINUTES);
     assertThat(config.getTraceId().isPresent()).isTrue();
@@ -191,6 +193,7 @@ public class SparkBigQueryConfigTest {
                 .put("arrowCompressionCodec", "ZSTD")
                 .put("responseCompressionCodec", "RESPONSE_COMPRESSION_CODEC_LZ4")
                 .put("writeMethod", "direct")
+                .put("maxAppendRowsRequestBytes", "10000000")
                 .put("cacheExpirationTimeInMinutes", "100")
                 .put("traceJobId", "traceJobId")
                 .put("traceApplicationName", "traceApplicationNameTest")
@@ -248,6 +251,7 @@ public class SparkBigQueryConfigTest {
     assertThat(config.getResponseCompressionCodec())
         .isEqualTo(ResponseCompressionCodec.RESPONSE_COMPRESSION_CODEC_LZ4);
     assertThat(config.getWriteMethod()).isEqualTo(SparkBigQueryConfig.WriteMethod.DIRECT);
+    assertThat(config.getMaxAppendRowsRequestBytes()).isEqualTo(10_000_000L);
     assertThat(config.getCacheExpirationTimeInMinutes()).isEqualTo(100);
     assertThat(config.getTraceId())
         .isEqualTo(Optional.of("Spark:traceApplicationNameTest:traceJobId"));
@@ -3252,5 +3256,108 @@ public class SparkBigQueryConfigTest {
         .hasValue(ImmutableMap.of("bob", "bob-query@example.iam.gserviceaccount.com"));
     assertThat(config.getImpersonationServiceAccountsForGroups())
         .hasValue(ImmutableMap.of("DataScience", "ds-session@example.iam.gserviceaccount.com"));
+  }
+
+  @Test
+  public void testMaxAppendRowsRequestBytes_globalConfAndOptionPrecedence() {
+    ImmutableMap<String, String> globalConf =
+        ImmutableMap.of("spark.datasource.bigquery.maxAppendRowsRequestBytes", "8000000");
+
+    SparkBigQueryConfig fromGlobalConf =
+        SparkBigQueryConfig.from(
+            defaultOptions,
+            globalConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+    assertThat(fromGlobalConf.getMaxAppendRowsRequestBytes()).isEqualTo(8_000_000L);
+
+    SparkBigQueryConfig optionOverridesGlobalConf =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "MAXAPPENDROWSREQUESTBYTES", "4000000"),
+            globalConf,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+    assertThat(optionOverridesGlobalConf.getMaxAppendRowsRequestBytes()).isEqualTo(4_000_000L);
+  }
+
+  @Test
+  public void testMaxAppendRowsRequestBytes_boundaryValues() {
+    SparkBigQueryConfig minConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of("table", "dataset.table", "maxAppendRowsRequestBytes", "1"),
+            defaultGlobalOptions,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+    assertThat(minConfig.getMaxAppendRowsRequestBytes()).isEqualTo(1L);
+
+    long apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    SparkBigQueryConfig maxConfig =
+        SparkBigQueryConfig.from(
+            ImmutableMap.of(
+                "table",
+                "dataset.table",
+                "maxAppendRowsRequestBytes",
+                String.valueOf(apiMaxRequestBytes)),
+            defaultGlobalOptions,
+            new Configuration(),
+            ImmutableMap.of(),
+            DEFAULT_PARALLELISM,
+            new SQLConf(),
+            SPARK_VERSION,
+            Optional.empty(),
+            true);
+    assertThat(maxConfig.getMaxAppendRowsRequestBytes()).isEqualTo(apiMaxRequestBytes);
+  }
+
+  @Test
+  public void testMaxAppendRowsRequestBytes_invalidValues() {
+    long apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    for (String invalidValue : Arrays.asList("0", "-1", String.valueOf(apiMaxRequestBytes + 1))) {
+      IllegalArgumentException exception =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  SparkBigQueryConfig.from(
+                      ImmutableMap.of(
+                          "table", "dataset.table", "maxAppendRowsRequestBytes", invalidValue),
+                      defaultGlobalOptions,
+                      new Configuration(),
+                      ImmutableMap.of(),
+                      DEFAULT_PARALLELISM,
+                      new SQLConf(),
+                      SPARK_VERSION,
+                      Optional.empty(),
+                      true));
+      assertThat(exception).hasMessageThat().contains("maxAppendRowsRequestBytes");
+    }
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            SparkBigQueryConfig.from(
+                ImmutableMap.of("table", "dataset.table", "maxAppendRowsRequestBytes", "invalid"),
+                defaultGlobalOptions,
+                new Configuration(),
+                ImmutableMap.of(),
+                DEFAULT_PARALLELISM,
+                new SQLConf(),
+                SPARK_VERSION,
+                Optional.empty(),
+                true));
   }
 }

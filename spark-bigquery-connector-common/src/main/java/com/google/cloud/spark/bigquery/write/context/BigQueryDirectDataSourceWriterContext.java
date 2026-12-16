@@ -26,6 +26,7 @@ import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.connector.common.BigQueryClient;
 import com.google.cloud.bigquery.connector.common.BigQueryClientFactory;
 import com.google.cloud.bigquery.connector.common.BigQueryConnectorException;
+import com.google.cloud.bigquery.connector.common.BigQueryDirectDataWriterHelper;
 import com.google.cloud.bigquery.connector.common.BigQueryUtil;
 import com.google.cloud.bigquery.connector.common.ComparisonResult;
 import com.google.cloud.bigquery.connector.common.JobOperation;
@@ -75,6 +76,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
   private final SchemaConvertersConfiguration schemaConvertersConfiguration;
   private final Optional<String> destinationTableKmsKeyName;
   private final boolean writeAtLeastOnce;
+  private final long maxAppendRowsRequestBytes;
 
   private BigQueryWriteClient writeClient;
   private Optional<TableInfo> tableInfo = Optional.absent();
@@ -146,6 +148,45 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
       java.util.Optional<ImmutableList<String>> clusteredFields,
       SparkContext sparkContext)
       throws IllegalArgumentException {
+    this(
+        bigQueryClient,
+        bigQueryWriteClientFactory,
+        destinationTableId,
+        writeUUID,
+        saveMode,
+        sparkSchema,
+        bigqueryDataWriterHelperRetrySettings,
+        traceId,
+        enableModeCheckForSchemaFields,
+        tableLabels,
+        schemaConvertersConfiguration,
+        destinationTableKmsKeyName,
+        writeAtLeastOnce,
+        overwriteMode,
+        clusteredFields,
+        sparkContext,
+        BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+  }
+
+  public BigQueryDirectDataSourceWriterContext(
+      BigQueryClient bigQueryClient,
+      BigQueryClientFactory bigQueryWriteClientFactory,
+      TableId destinationTableId,
+      String writeUUID,
+      SaveMode saveMode,
+      StructType sparkSchema,
+      RetrySettings bigqueryDataWriterHelperRetrySettings,
+      Optional<String> traceId,
+      boolean enableModeCheckForSchemaFields,
+      ImmutableMap<String, String> tableLabels,
+      SchemaConvertersConfiguration schemaConvertersConfiguration,
+      java.util.Optional<String> destinationTableKmsKeyName,
+      boolean writeAtLeastOnce,
+      PartitionOverwriteMode overwriteMode,
+      java.util.Optional<ImmutableList<String>> clusteredFields,
+      SparkContext sparkContext,
+      long maxAppendRowsRequestBytes)
+      throws IllegalArgumentException {
     this.bigQueryClient = bigQueryClient;
     this.writeClientFactory = bigQueryWriteClientFactory;
     this.destinationTableId = destinationTableId;
@@ -158,6 +199,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
     this.schemaConvertersConfiguration = schemaConvertersConfiguration;
     this.destinationTableKmsKeyName = Optional.fromJavaUtil(destinationTableKmsKeyName);
     this.writeAtLeastOnce = writeAtLeastOnce;
+    this.maxAppendRowsRequestBytes = maxAppendRowsRequestBytes;
     this.sparkContext = sparkContext;
     Schema bigQuerySchema =
         SchemaConverters.from(this.schemaConvertersConfiguration)
@@ -295,7 +337,8 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
         writingMode.equals(WritingMode.IGNORE_INPUTS),
         bigqueryDataWriterHelperRetrySettings,
         traceId,
-        writeAtLeastOnce);
+        writeAtLeastOnce,
+        maxAppendRowsRequestBytes);
   }
 
   @Override

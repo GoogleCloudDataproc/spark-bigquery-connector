@@ -17,7 +17,9 @@ package com.google.cloud.spark.bigquery.write.context;
 
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.cloud.bigquery.connector.common.BigQueryClientFactory;
+import com.google.cloud.bigquery.connector.common.BigQueryDirectDataWriterHelper;
 import com.google.cloud.bigquery.storage.v1.ProtoSchema;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Optional;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.types.StructType;
@@ -32,6 +34,7 @@ public class BigQueryDirectDataWriterContextFactory
   private final RetrySettings bigqueryDataWriterHelperRetrySettings;
   private final Optional<String> traceId;
   private final boolean writeAtLeastOnce;
+  private final long maxAppendRowsRequestBytes;
 
   public BigQueryDirectDataWriterContextFactory(
       BigQueryClientFactory writeClientFactory,
@@ -42,6 +45,28 @@ public class BigQueryDirectDataWriterContextFactory
       RetrySettings bigqueryDataWriterHelperRetrySettings,
       Optional<String> traceId,
       boolean writeAtLeastOnce) {
+    this(
+        writeClientFactory,
+        tablePath,
+        sparkSchema,
+        protoSchema,
+        ignoreInputs,
+        bigqueryDataWriterHelperRetrySettings,
+        traceId,
+        writeAtLeastOnce,
+        BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+  }
+
+  public BigQueryDirectDataWriterContextFactory(
+      BigQueryClientFactory writeClientFactory,
+      String tablePath,
+      StructType sparkSchema,
+      ProtoSchema protoSchema,
+      boolean ignoreInputs,
+      RetrySettings bigqueryDataWriterHelperRetrySettings,
+      Optional<String> traceId,
+      boolean writeAtLeastOnce,
+      long maxAppendRowsRequestBytes) {
     this.writeClientFactory = writeClientFactory;
     this.tablePath = tablePath;
     this.sparkSchema = sparkSchema;
@@ -50,6 +75,12 @@ public class BigQueryDirectDataWriterContextFactory
     this.bigqueryDataWriterHelperRetrySettings = bigqueryDataWriterHelperRetrySettings;
     this.traceId = traceId;
     this.writeAtLeastOnce = writeAtLeastOnce;
+    this.maxAppendRowsRequestBytes = maxAppendRowsRequestBytes;
+  }
+
+  @VisibleForTesting
+  long getMaxAppendRowsRequestBytes() {
+    return maxAppendRowsRequestBytes;
   }
 
   /**
@@ -79,6 +110,7 @@ public class BigQueryDirectDataWriterContextFactory
         protoSchema,
         bigqueryDataWriterHelperRetrySettings,
         traceId,
-        writeAtLeastOnce);
+        writeAtLeastOnce,
+        maxAppendRowsRequestBytes);
   }
 }
