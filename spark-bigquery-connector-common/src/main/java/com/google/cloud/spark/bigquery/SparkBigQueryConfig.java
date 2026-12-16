@@ -236,6 +236,18 @@ public class SparkBigQueryConfig
   static final ReadRowsChannelSelection DEFAULT_READ_ROWS_CHANNEL_SELECTION =
       ReadRowsChannelSelection.ROUND_ROBIN;
 
+  /**
+   * Enables cancelling ReadRows streams whose server-side throughput stays far below same-session
+   * peers and resuming them from the last accepted row offset on another channel. Works best when
+   * paired with {@code readRowsChannelSelection=LEAST_LOADED}, which guarantees a different channel
+   * and places the slow channel on cooldown; with {@code ROUND_ROBIN}, reconnection relies on the
+   * channel pool's rotation. Experimental and off by default; intentionally not in the public
+   * documentation for now, and may change or be removed.
+   */
+  static final String READ_ROWS_SLOW_STREAM_RECONNECT_OPTION = "readRowsSlowStreamReconnect";
+
+  @VisibleForTesting static final boolean DEFAULT_READ_ROWS_SLOW_STREAM_RECONNECT = false;
+
   private static final WriteMethod DEFAULT_WRITE_METHOD = WriteMethod.INDIRECT;
   public static final int DEFAULT_CACHE_EXPIRATION_IN_MINUTES = 15;
   static final String BIGQUERY_JOB_LABEL_PREFIX = "bigQueryJobLabel.";
@@ -329,6 +341,7 @@ public class SparkBigQueryConfig
   private CompressionCodec arrowCompressionCodec = DEFAULT_ARROW_COMPRESSION_CODEC;
   private ResponseCompressionCodec responseCompressionCodec = DEFAULT_RESPONSE_COMPRESSION_CODEC;
   private ReadRowsChannelSelection readRowsChannelSelection = DEFAULT_READ_ROWS_CHANNEL_SELECTION;
+  private boolean readRowsSlowStreamReconnect = DEFAULT_READ_ROWS_SLOW_STREAM_RECONNECT;
   private WriteMethod writeMethod = DEFAULT_WRITE_METHOD;
   boolean writeAtLeastOnce = false;
   private int cacheExpirationTimeInMinutes = DEFAULT_CACHE_EXPIRATION_IN_MINUTES;
@@ -929,6 +942,12 @@ public class SparkBigQueryConfig
               "ReadRows channel selection '%s' is not supported. Supported values are %s",
               readRowsChannelSelectionParam, Arrays.toString(ReadRowsChannelSelection.values())));
     }
+    config.readRowsSlowStreamReconnect =
+        getAnyBooleanOption(
+            globalOptions,
+            options,
+            READ_ROWS_SLOW_STREAM_RECONNECT_OPTION,
+            DEFAULT_READ_ROWS_SLOW_STREAM_RECONNECT);
 
     config.cacheExpirationTimeInMinutes =
         getAnyOption(globalOptions, options, "cacheExpirationTimeInMinutes")
@@ -1834,6 +1853,15 @@ public class SparkBigQueryConfig
     return readRowsChannelSelection;
   }
 
+  /**
+   * Returns whether slow ReadRows streams are cancelled and resumed on another channel. The {@code
+   * readRowsSlowStreamReconnect} option is experimental, off by default, and intentionally not in
+   * the public documentation for now. It may change or be removed.
+   */
+  public boolean isReadRowsSlowStreamReconnectEnabled() {
+    return readRowsSlowStreamReconnect;
+  }
+
   public boolean isCombinePushedDownFilters() {
     return combinePushedDownFilters;
   }
@@ -2096,6 +2124,7 @@ public class SparkBigQueryConfig
         .setSnapshotTimeMillis(getSnapshotTimeMillis())
         .setEnableArrowTimestampRebase(enableArrowTimestampRebase)
         .setReadRowsChannelSelection(readRowsChannelSelection)
+        .setReadRowsSlowStreamReconnect(readRowsSlowStreamReconnect)
         .build();
   }
 

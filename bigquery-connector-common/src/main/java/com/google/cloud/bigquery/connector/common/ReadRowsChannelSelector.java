@@ -17,6 +17,8 @@ package com.google.cloud.bigquery.connector.common;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Ticker;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +34,11 @@ import org.slf4j.LoggerFactory;
  * channels. Ties are broken by rotating the starting channel, so that equally loaded channels are
  * used evenly.
  *
+ * <p>Channels that are slow or encounter connection errors can be placed on a temporary cooldown
+ * via {@link #putOnCooldown(int, long)}. While a channel is cooling down, {@link #acquire()} and
+ * {@link #acquireExcluding(int)} avoid it even if it has fewer active streams than other channels,
+ * falling back to plain least-loaded selection if every eligible channel is cooling down.
+ *
  * <p>This applies to long-lived streams regardless of the transport or of what makes a connection
  * slow (network path, proxy, or server), since it limits the number of streams that a single slow
  * connection can affect. It is only used when the {@code readRowsChannelSelection} option is {@link
@@ -43,33 +50,95 @@ import org.slf4j.LoggerFactory;
  */
 public class ReadRowsChannelSelector {
   private static final Logger log = LoggerFactory.getLogger(ReadRowsChannelSelector.class);
+  private static final int NO_EXCLUDED_CHANNEL = -1;
 
   private final int[] activeStreams;
+  private final boolean[] inCooldown;
+  private final long[] cooldownUntilNanos;
+  private final Ticker ticker;
   private int nextStart = 0;
 
   /** Creates a selector for a channel pool with {@code numChannels} channels. */
   public ReadRowsChannelSelector(int numChannels) {
+    this(numChannels, Ticker.systemTicker());
+  }
+
+  @VisibleForTesting
+  ReadRowsChannelSelector(int numChannels, Ticker ticker) {
     Preconditions.checkArgument(
         numChannels > 0, "numChannels must be positive. Received: %s", numChannels);
     this.activeStreams = new int[numChannels];
+    this.inCooldown = new boolean[numChannels];
+    this.cooldownUntilNanos = new long[numChannels];
+    this.ticker = Preconditions.checkNotNull(ticker, "ticker");
   }
 
   /**
-   * Returns the channel with the fewest active streams, and counts a new active stream on it. Each
-   * call must be paired with a call to {@link #release(int)} once the stream ends.
+   * Returns the channel with the fewest active streams, and counts a new active stream on it.
+   * Channels currently on cooldown are skipped unless every channel is cooling down, in which case
+   * selection falls back to plain least-loaded. Each call must be paired with a call to {@link
+   * #release(int)} once the stream ends.
    */
   public synchronized int acquire() {
+    return acquireInternal(NO_EXCLUDED_CHANNEL);
+  }
+
+  /**
+   * Like {@link #acquire()}, but never returns {@code excluded} unless it is the only channel in
+   * the pool. Used to move a stream off its current connection on reconnect or retry.
+   */
+  public synchronized int acquireExcluding(int excluded) {
+    Preconditions.checkElementIndex(excluded, activeStreams.length, "excluded");
+    return acquireInternal(excluded);
+  }
+
+  private int acquireInternal(int excluded) {
     int numChannels = activeStreams.length;
-    int selected = nextStart;
-    for (int i = 1; i < numChannels; i++) {
+    long now = ticker.read();
+    int preferred = -1;
+    int fallback = -1;
+    for (int i = 0; i < numChannels; i++) {
       int candidate = (nextStart + i) % numChannels;
-      if (activeStreams[candidate] < activeStreams[selected]) {
-        selected = candidate;
+      if (candidate == excluded && numChannels > 1) {
+        continue;
+      }
+      if (!isCoolingDown(candidate, now)) {
+        if (preferred == -1 || activeStreams[candidate] < activeStreams[preferred]) {
+          preferred = candidate;
+        }
+      }
+      if (fallback == -1 || activeStreams[candidate] < activeStreams[fallback]) {
+        fallback = candidate;
       }
     }
+    int selected = preferred != -1 ? preferred : fallback;
     activeStreams[selected]++;
     nextStart = (selected + 1) % numChannels;
     return selected;
+  }
+
+  /**
+   * Marks {@code channel} as cooling down for {@code durationNanos}. While cooling down, {@link
+   * #acquire()} and {@link #acquireExcluding(int)} avoid this channel unless every eligible channel
+   * is cooling down. Does not shorten an existing longer cooldown on the same channel.
+   */
+  public synchronized void putOnCooldown(int channel, long durationNanos) {
+    Preconditions.checkElementIndex(channel, activeStreams.length, "channel");
+    Preconditions.checkArgument(
+        durationNanos >= 0, "durationNanos must be non-negative. Received: %s", durationNanos);
+    if (durationNanos == 0) {
+      return;
+    }
+    long now = ticker.read();
+    long expiry = now + durationNanos;
+    if (!isCoolingDown(channel, now) || expiry - cooldownUntilNanos[channel] > 0) {
+      cooldownUntilNanos[channel] = expiry;
+      inCooldown[channel] = true;
+      log.debug(
+          "Putting ReadRows channel {} on cooldown for {} ms",
+          channel,
+          TimeUnit.NANOSECONDS.toMillis(durationNanos));
+    }
   }
 
   /** Counts one fewer active stream on the given channel, previously returned by acquire(). */
@@ -84,6 +153,23 @@ public class ReadRowsChannelSelector {
 
   public int getNumChannels() {
     return activeStreams.length;
+  }
+
+  private boolean isCoolingDown(int channel, long now) {
+    if (!inCooldown[channel]) {
+      return false;
+    }
+    if (cooldownUntilNanos[channel] - now > 0) {
+      return true;
+    }
+    inCooldown[channel] = false;
+    return false;
+  }
+
+  @VisibleForTesting
+  synchronized boolean isCoolingDown(int channel) {
+    Preconditions.checkElementIndex(channel, activeStreams.length, "channel");
+    return isCoolingDown(channel, ticker.read());
   }
 
   @VisibleForTesting

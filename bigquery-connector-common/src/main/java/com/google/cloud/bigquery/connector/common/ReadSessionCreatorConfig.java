@@ -48,6 +48,7 @@ public class ReadSessionCreatorConfig {
   private final OptionalLong snapshotTimeMillis;
   private final boolean enableArrowTimestampRebase;
   private final ReadRowsChannelSelection readRowsChannelSelection;
+  private final boolean readRowsSlowStreamReconnect;
 
   ReadSessionCreatorConfig(
       boolean viewsEnabled,
@@ -74,7 +75,8 @@ public class ReadSessionCreatorConfig {
       long readSessionCacheDurationMins,
       OptionalLong snapshotTimeMillis,
       boolean enableArrowTimestampRebase,
-      ReadRowsChannelSelection readRowsChannelSelection) {
+      ReadRowsChannelSelection readRowsChannelSelection,
+      boolean readRowsSlowStreamReconnect) {
     this.viewsEnabled = viewsEnabled;
     this.viewEnabledParamName = viewEnabledParamName;
     this.materializationProject = materializationProject;
@@ -100,6 +102,7 @@ public class ReadSessionCreatorConfig {
     this.snapshotTimeMillis = snapshotTimeMillis;
     this.enableArrowTimestampRebase = enableArrowTimestampRebase;
     this.readRowsChannelSelection = readRowsChannelSelection;
+    this.readRowsSlowStreamReconnect = readRowsSlowStreamReconnect;
   }
 
   public boolean isViewsEnabled() {
@@ -172,7 +175,8 @@ public class ReadSessionCreatorConfig {
         getBigQueryStorageGrpcEndpoint(),
         backgroundParsingThreads(),
         getPrebufferResponses(),
-        getReadRowsChannelSelection());
+        getReadRowsChannelSelection(),
+        isReadRowsSlowStreamReconnectEnabled());
   }
 
   public int streamsPerPartition() {
@@ -214,5 +218,14 @@ public class ReadSessionCreatorConfig {
    */
   public ReadRowsChannelSelection getReadRowsChannelSelection() {
     return readRowsChannelSelection;
+  }
+
+  /**
+   * Returns whether slow ReadRows streams are cancelled and resumed on another channel. This option
+   * is experimental and off by default, intentionally not in the public documentation for now, and
+   * may change or be removed in a future release.
+   */
+  public boolean isReadRowsSlowStreamReconnectEnabled() {
+    return readRowsSlowStreamReconnect;
   }
 }

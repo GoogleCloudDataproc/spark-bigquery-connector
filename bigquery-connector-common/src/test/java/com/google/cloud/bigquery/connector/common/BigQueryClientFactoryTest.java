@@ -169,6 +169,9 @@ public class BigQueryClientFactoryTest {
     ReadRowsChannelSelector selector = clientFactory2.getReadRowsChannelSelector();
     assertThat(selector.getNumChannels()).isEqualTo(2);
     assertThat(clientFactory.getReadRowsChannelSelector()).isSameInstanceAs(selector);
+    ReadRowsThroughputStats stats = clientFactory2.getReadRowsThroughputStats();
+    assertThat(stats).isNotNull();
+    assertThat(clientFactory.getReadRowsThroughputStats()).isSameInstanceAs(stats);
   }
 
   @Test

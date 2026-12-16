@@ -41,6 +41,7 @@ public class ReadRowsHelper implements AutoCloseable {
     private final int backgroundParsingThreads;
     private final int prebufferResponses;
     private final ReadRowsChannelSelection readRowsChannelSelection;
+    private final boolean readRowsSlowStreamReconnect;
 
     public Options(
         int maxReadRowsRetries,
@@ -52,7 +53,8 @@ public class ReadRowsHelper implements AutoCloseable {
           endpoint,
           backgroundParsingThreads,
           prebufferResponses,
-          ReadRowsChannelSelection.ROUND_ROBIN);
+          ReadRowsChannelSelection.ROUND_ROBIN,
+          false);
     }
 
     public Options(
@@ -61,12 +63,29 @@ public class ReadRowsHelper implements AutoCloseable {
         int backgroundParsingThreads,
         int prebufferResponses,
         ReadRowsChannelSelection readRowsChannelSelection) {
+      this(
+          maxReadRowsRetries,
+          endpoint,
+          backgroundParsingThreads,
+          prebufferResponses,
+          readRowsChannelSelection,
+          false);
+    }
+
+    public Options(
+        int maxReadRowsRetries,
+        Optional<String> endpoint,
+        int backgroundParsingThreads,
+        int prebufferResponses,
+        ReadRowsChannelSelection readRowsChannelSelection,
+        boolean readRowsSlowStreamReconnect) {
       this.maxReadRowsRetries = maxReadRowsRetries;
       this.nullableEndpoint = endpoint.orElse(null);
       this.backgroundParsingThreads = backgroundParsingThreads;
       this.prebufferResponses = prebufferResponses;
       this.readRowsChannelSelection =
           requireNonNull(readRowsChannelSelection, "readRowsChannelSelection cannot be null");
+      this.readRowsSlowStreamReconnect = readRowsSlowStreamReconnect;
     }
 
     public int getMaxReadRowsRetries() {
@@ -92,6 +111,15 @@ public class ReadRowsHelper implements AutoCloseable {
      */
     public ReadRowsChannelSelection getReadRowsChannelSelection() {
       return readRowsChannelSelection;
+    }
+
+    /**
+     * Returns whether slow ReadRows streams are cancelled and resumed on another channel. This
+     * option is experimental and off by default, intentionally not in the public documentation for
+     * now, and may change or be removed in a future release.
+     */
+    public boolean isReadRowsSlowStreamReconnectEnabled() {
+      return readRowsSlowStreamReconnect;
     }
   }
 
@@ -133,10 +161,19 @@ public class ReadRowsHelper implements AutoCloseable {
     BigQueryReadClient client = bigQueryReadClientFactory.getBigQueryReadClient();
     // With ROUND_ROBIN, no channel affinity is set and the gax channel pool picks the channel. The
     // selector of a cached read client is shared by all reads using that client, and only counts
-    // the streams of LEAST_LOADED reads.
+    // the streams of LEAST_LOADED reads. Slow-stream reconnect works with both modes: LEAST_LOADED
+    // guarantees a different channel and puts the slow channel on cooldown, whereas ROUND_ROBIN
+    // relies on the channel pool's rotation (~1/N chance of the same channel, no cooldown). Keeping
+    // the two options independent avoids implicitly enabling channel affinity when ROUND_ROBIN is
+    // selected.
     Optional<ReadRowsChannelSelector> channelSelector =
         options.getReadRowsChannelSelection() == ReadRowsChannelSelection.LEAST_LOADED
             ? Optional.ofNullable(bigQueryReadClientFactory.getReadRowsChannelSelector())
+            : Optional.empty();
+    Optional<SlowStreamReconnectConfig> slowStreamReconnect =
+        options.isReadRowsSlowStreamReconnectEnabled()
+            ? Optional.ofNullable(bigQueryReadClientFactory.getReadRowsThroughputStats())
+                .map(SlowStreamReconnectConfig::defaults)
             : Optional.empty();
 
     incomingStream =
@@ -145,7 +182,8 @@ public class ReadRowsHelper implements AutoCloseable {
             requests,
             options.prebufferResponses,
             options.getMaxReadRowsRetries(),
-            channelSelector);
+            channelSelector,
+            slowStreamReconnect);
     return incomingStream;
   }
 
