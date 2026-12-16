@@ -118,7 +118,7 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
         continue;
       }
       String value = entry.getValue();
-      if (value == null || !"false".equalsIgnoreCase(value.trim())) {
+      if (value == null || "true".equalsIgnoreCase(value.trim())) {
         throw new IllegalArgumentException(
             "Cannot override table-level 'viewsEnabled=false' via scan options.");
       }

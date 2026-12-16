@@ -44,6 +44,7 @@ import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -53,7 +54,6 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.sources.Filter;
 import org.apache.spark.sql.sources.GreaterThan;
-import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -82,13 +82,6 @@ public class DirectBigQueryRelationTest {
             .getOrCreate();
   }
 
-  @AfterClass
-  public static void stopSpark() {
-    if (spark != null) {
-      spark.stop();
-    }
-  }
-
   @Test
   public void testEmptyProjectionWithRawFilterOptionUsesStorageReadApiInsteadOfSqlCount() {
     String sqlInjectionFilter =
@@ -98,6 +91,7 @@ public class DirectBigQueryRelationTest {
         createConfig(
             ImmutableMap.of(
                 "table", "project.dataset.table",
+                "parentProject", "project",
                 "filter", sqlInjectionFilter,
                 "optimizedEmptyProjection", "true",
                 "enableReadSessionCaching", "false"));
@@ -135,21 +129,23 @@ public class DirectBigQueryRelationTest {
   @Test
   public void testEmptyProjectionWithCombineFiltersFalseAndBlankFilterAvoidsSqlCount() {
     for (Map<String, String> options :
-        new Map[] {
-          ImmutableMap.of(
-              "table", "project.dataset.table",
-              "filter", "id > 1",
-              "combinePushedDownFilters", "false",
-              "enableReadSessionCaching", "false"),
-          ImmutableMap.of(
-              "table", "project.dataset.table",
-              "filter", "   ",
-              "enableReadSessionCaching", "false"),
-          ImmutableMap.of(
-              "table", "project.dataset.table",
-              "optimizedEmptyProjection", "false",
-              "enableReadSessionCaching", "false")
-        }) {
+        Arrays.<Map<String, String>>asList(
+            ImmutableMap.of(
+                "table", "project.dataset.table",
+                "parentProject", "project",
+                "filter", "id > 1",
+                "combinePushedDownFilters", "false",
+                "enableReadSessionCaching", "false"),
+            ImmutableMap.of(
+                "table", "project.dataset.table",
+                "parentProject", "project",
+                "filter", "   ",
+                "enableReadSessionCaching", "false"),
+            ImmutableMap.of(
+                "table", "project.dataset.table",
+                "parentProject", "project",
+                "optimizedEmptyProjection", "false",
+                "enableReadSessionCaching", "false"))) {
       SparkBigQueryConfig config = createConfig(options);
       BigQueryClient bigQueryClient = mockBigQueryClient();
       UnaryCallable<CreateReadSessionRequest, ReadSession> createCallable =
@@ -182,6 +178,7 @@ public class DirectBigQueryRelationTest {
         createConfig(
             ImmutableMap.of(
                 "table", "project.dataset.table",
+                "parentProject", "project",
                 "optimizedEmptyProjection", "true"));
     BigQueryClient bigQueryClient = mock(BigQueryClient.class);
     when(bigQueryClient.calculateTableSize(

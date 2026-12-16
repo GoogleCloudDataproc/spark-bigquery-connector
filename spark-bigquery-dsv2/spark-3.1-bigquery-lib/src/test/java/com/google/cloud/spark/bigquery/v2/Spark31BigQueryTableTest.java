@@ -84,6 +84,7 @@ public class Spark31BigQueryTableTest {
     Map<String, String> tableOptions =
         ImmutableMap.of(
             "table", "project.dataset.table",
+            "parentProject", "project",
             "viewsEnabled", "false",
             "optimizedEmptyProjection", "false",
             "readDataFormat", "AVRO");
@@ -104,6 +105,7 @@ public class Spark31BigQueryTableTest {
     assertThat(merged)
         .containsExactly(
             "table", "project.dataset.table",
+            "parentProject", "project",
             "viewsEnabled", "false",
             "optimizedEmptyProjection", "false",
             "READDATAFORMAT", "ARROW",
@@ -125,6 +127,13 @@ public class Spark31BigQueryTableTest {
       Map<String, String> tableOptions =
           ImmutableMap.of("table", "project.dataset.table", "viewsEnabled", falsyTableValue);
 
+      // Echoing tableOptions back as scanOptions (as Spark's DataFrameReader does) must succeed
+      // for all falsy viewsEnabled values recognized by Boolean.valueOf.
+      assertThat(
+              Spark31BigQueryTable.mergeTableAndScanOptions(
+                  tableOptions, new CaseInsensitiveStringMap(tableOptions)))
+          .containsExactlyEntriesIn(tableOptions);
+
       assertThrows(
           IllegalArgumentException.class,
           () ->
@@ -142,14 +151,21 @@ public class Spark31BigQueryTableTest {
           () ->
               Spark31BigQueryTable.mergeTableAndScanOptions(
                   tableOptions,
-                  new CaseInsensitiveStringMap(
-                      ImmutableMap.of("spark.datasource.bigquery.viewsEnabled", "true"))));
+                  new CaseInsensitiveStringMap(ImmutableMap.of("viewsEnabled", " true "))));
       assertThrows(
           IllegalArgumentException.class,
           () ->
               Spark31BigQueryTable.mergeTableAndScanOptions(
                   tableOptions,
-                  new CaseInsensitiveStringMap(ImmutableMap.of("viewsEnabled", "not-a-boolean"))));
+                  new CaseInsensitiveStringMap(
+                      ImmutableMap.of("spark.datasource.bigquery.viewsEnabled", "true"))));
+      Map<String, String> scanWithNullViewsEnabled = new HashMap<>();
+      scanWithNullViewsEnabled.put("viewsEnabled", null);
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              Spark31BigQueryTable.mergeTableAndScanOptions(
+                  tableOptions, new CaseInsensitiveStringMap(scanWithNullViewsEnabled)));
     }
   }
 
@@ -165,6 +181,7 @@ public class Spark31BigQueryTableTest {
     Map<String, String> tableOptions =
         ImmutableMap.of(
             "table", "project.dataset.table",
+            "parentProject", "project",
             "viewsEnabled", "false",
             "optimizedEmptyProjection", "false",
             "readDataFormat", "AVRO");
@@ -231,6 +248,7 @@ public class Spark31BigQueryTableTest {
     Map<String, String> queryTableOptions =
         ImmutableMap.of(
             "query", "SELECT 1 AS id",
+            "parentProject", "project",
             "viewsEnabled", "true",
             "materializationDataset", "dataset");
     SparkBigQueryConfig queryConfig =

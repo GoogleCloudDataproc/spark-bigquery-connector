@@ -1488,19 +1488,28 @@ public class BigQueryUtil {
         continue;
       }
       String name = field.getName();
-      boolean isNonRepeatedScalar =
-          field.getMode() != Mode.REPEATED && !LegacySQLTypeName.RECORD.equals(field.getType());
-      if (isNonRepeatedScalar && SMALL_FIXED_SIZE_TYPES.contains(field.getType())) {
+      if (isSmallFixedSizeScalar(field)) {
         return ImmutableList.of(name);
       }
-      if (isNonRepeatedScalar && fallbackScalar == null) {
-        fallbackScalar = name;
+      if (isNonRepeatedScalar(field)) {
+        if (fallbackScalar == null) {
+          fallbackScalar = name;
+        }
       } else if (fallbackAny == null) {
         fallbackAny = name;
       }
     }
-    String selected = fallbackScalar != null ? fallbackScalar : fallbackAny;
-    return selected != null ? ImmutableList.of(selected) : ImmutableList.of();
+    return Optional.ofNullable(fallbackScalar != null ? fallbackScalar : fallbackAny)
+        .map(ImmutableList::of)
+        .orElseGet(ImmutableList::of);
+  }
+
+  private static boolean isNonRepeatedScalar(Field field) {
+    return field.getMode() != Mode.REPEATED && !LegacySQLTypeName.RECORD.equals(field.getType());
+  }
+
+  private static boolean isSmallFixedSizeScalar(Field field) {
+    return isNonRepeatedScalar(field) && SMALL_FIXED_SIZE_TYPES.contains(field.getType());
   }
 
   @Nullable
