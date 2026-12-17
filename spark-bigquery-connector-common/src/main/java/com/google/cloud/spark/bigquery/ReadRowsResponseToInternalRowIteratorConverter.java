@@ -21,6 +21,7 @@ import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.connector.common.BigQueryStorageReadRowsTracer;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
+import com.google.common.primitives.Ints;
 import com.google.protobuf.ByteString;
 import java.io.Serializable;
 import java.util.Iterator;
@@ -130,7 +131,7 @@ public interface ReadRowsResponseToInternalRowIteratorConverter {
     @Override
     public int getBatchSizeInBytes(ReadRowsResponse response) {
       if (response.getUncompressedByteSize() > 0) {
-        return (int) response.getUncompressedByteSize();
+        return Ints.saturatedCast(response.getUncompressedByteSize());
       }
       return response.getAvroRows().getSerializedBinaryRows().size();
     }
@@ -179,7 +180,7 @@ public interface ReadRowsResponseToInternalRowIteratorConverter {
     @Override
     public int getBatchSizeInBytes(ReadRowsResponse response) {
       if (response.getUncompressedByteSize() > 0) {
-        return (int) response.getUncompressedByteSize();
+        return Ints.saturatedCast(response.getUncompressedByteSize());
       }
       return response.getArrowRecordBatch().getSerializedRecordBatch().size();
     }

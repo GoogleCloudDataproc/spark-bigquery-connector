@@ -9,6 +9,17 @@
   exceed 10 GB now requires `materializationDataset`. The new
   `alwaysUseAnonymousMaterializationDataset` read option makes query and view reads always use
   anonymous temporary tables.
+* PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
+  initialization and constructor execution (`CWE-470`) by deferring class initialization
+  (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before
+  instantiation, preferring the connector class loader over the thread context class loader, and
+  fixing the inheritance error message format string. Also add opt-in static `SparkConf`
+  multi-tenant hardening options (`spark.datasource.bigquery.restrictCredentialOptionsToStaticConf`
+  and `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist`).
+* PR #1598: Enforce the `gs://` scheme for `temporaryGcsBucket` and `persistentGcsBucket`,
+  give `persistentGcsBucket` precedence over `temporaryGcsBucket` (and the
+  `fs.gs.system.bucket` default), and skip intermediate GCS data cleanup whenever
+  `persistentGcsBucket` is configured.
 * PR #1568: View materialization queries now place the `FOR SYSTEM_TIME AS OF` clause before
   `WHERE`, so reading a view with both `snapshotTimeMillis` and a pushed-down filter succeeds.
 * PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
@@ -18,6 +29,22 @@
 * PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
   and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
   `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
+* PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
+  columns into Spark `MapType` values (including maps nested in structs and arrays) when
+  `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
+* PR #1570: Reads with `readDataFormat=AVRO` now decode `NUMERIC` and `BIGNUMERIC` values
+  (including arrays, precision-only declarations such as `NUMERIC(10)`, and unparameterized
+  `BIGNUMERIC`) with the column's BigQuery scale and rescale them to the column's Spark decimal
+  type, matching `readDataFormat=ARROW`.
+* PR #1611: Resolve per-query, table, and catalog credential source options
+  (`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`,
+  `credentialsFile`) atomically so higher-precedence global Spark or Hadoop keyfile credentials no
+  longer override lower-precedence per-query credentials (while preserving backwards compatibility
+  when `gcpAccessTokenProviderConfig` alone overrides a globally configured
+  `gcpAccessTokenProvider`). Also add the opt-in `useExplicitCredentialsOnly`
+  per-query/table/catalog option to require explicit credentials (failing closed without ADC
+  fallback) and isolate BigQuery client authentication from global `spark.datasource.bigquery.*`
+  credentials, `credentialsScopes`, `gcpImpersonationServiceAccount*`, and Hadoop keyfile settings.
 
 ## 0.46.2 - 2026-11-20
 

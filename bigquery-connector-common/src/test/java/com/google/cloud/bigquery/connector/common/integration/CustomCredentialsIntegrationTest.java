@@ -16,6 +16,7 @@
 package com.google.cloud.bigquery.connector.common.integration;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.auth.Credentials;
 import com.google.cloud.bigquery.BigQuery;
@@ -26,6 +27,7 @@ import com.google.cloud.bigquery.connector.common.AccessTokenProvider;
 import com.google.cloud.bigquery.connector.common.AccessTokenProviderCredentials;
 import com.google.cloud.bigquery.connector.common.BigQueryCredentialsSupplier;
 import com.google.cloud.bigquery.connector.common.FileCredentialsAccessTokenProvider;
+import com.google.common.collect.ImmutableSet;
 import java.util.Optional;
 import org.junit.Test;
 
@@ -141,5 +143,53 @@ public class CustomCredentialsIntegrationTest {
       Table table = bigQuery.getTable(TABLE_ID);
       assertThat(table).isNotNull();
     }
+  }
+
+  @Test
+  public void testAccessTokenProvider_withExplicitAllowlist() {
+    String providerFqcn = DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName();
+    BigQueryCredentialsSupplier allowedSupplier =
+        new BigQueryCredentialsSupplier(
+            Optional.of(providerFqcn),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            null,
+            null,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(ImmutableSet.of(providerFqcn)));
+    BigQuery bigQuery =
+        BigQueryOptions.newBuilder()
+            .setCredentials(allowedSupplier.getCredentials())
+            .build()
+            .getService();
+    assertThat(bigQuery.getTable(TABLE_ID)).isNotNull();
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new BigQueryCredentialsSupplier(
+                Optional.of(providerFqcn),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                null,
+                null,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of())));
   }
 }

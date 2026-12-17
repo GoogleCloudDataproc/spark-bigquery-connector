@@ -33,12 +33,6 @@ public class BigQueryClientModule implements com.google.inject.Module {
 
   private static final int DESTINATION_TABLE_CACHE_MAX_SIZE = 1000;
 
-  /*
-   * In order to parameterize the cache expiration time, the instance needs to be loaded lazily.
-   * The instance is marked as static so that the instance is a singleton.
-   */
-  private static Cache<String, TableInfo> cacheInstance;
-
   @Provides
   @Singleton
   public static HeaderProvider createHeaderProvider(
@@ -73,25 +67,23 @@ public class BigQueryClientModule implements com.google.inject.Module {
         config.getCredentialsScopes(),
         proxyConfig.getProxyUri(),
         proxyConfig.getProxyUsername(),
-        proxyConfig.getProxyPassword());
+        proxyConfig.getProxyPassword(),
+        config.getAllowedAccessTokenProviders());
   }
 
+  /**
+   * @deprecated {@link BigQueryClient} now keeps materialized query results in its own cache, keyed
+   *     by caller identity, and no longer uses this one. Kept for compatibility, it returns a cache
+   *     that is local to the injector.
+   */
+  @Deprecated
   @Provides
   @Singleton
   public Cache<String, TableInfo> provideDestinationTableCache(BigQueryConfig config) {
-    if (cacheInstance == null) {
-      synchronized (BigQueryClientModule.class) {
-        if (cacheInstance == null) {
-          cacheInstance =
-              CacheBuilder.newBuilder()
-                  .expireAfterWrite(config.getCacheExpirationTimeInMinutes(), TimeUnit.MINUTES)
-                  .maximumSize(DESTINATION_TABLE_CACHE_MAX_SIZE)
-                  .build();
-        }
-      }
-    }
-
-    return cacheInstance;
+    return CacheBuilder.newBuilder()
+        .expireAfterWrite(config.getCacheExpirationTimeInMinutes(), TimeUnit.MINUTES)
+        .maximumSize(DESTINATION_TABLE_CACHE_MAX_SIZE)
+        .build();
   }
 
   @Provides
@@ -100,7 +92,6 @@ public class BigQueryClientModule implements com.google.inject.Module {
       BigQueryConfig config,
       HeaderProvider headerProvider,
       BigQueryCredentialsSupplier bigQueryCredentialsSupplier,
-      Cache<String, TableInfo> destinationTableCache,
       EnvironmentContext environmentContext,
       BigQueryJobCompletionListener jobCompletionListener) {
     BigQueryOptions.Builder options =
@@ -139,10 +130,32 @@ public class BigQueryClientModule implements com.google.inject.Module {
         config.getMaterializationProject(),
         config.getMaterializationDataset(),
         config.isAlwaysUseAnonymousMaterializationDataset(),
-        destinationTableCache,
         bigQueryJobLabels,
         config.getQueryJobPriority(),
         Optional.of(jobCompletionListener),
-        config.getBigQueryJobTimeoutInMinutes());
+        config.getBigQueryJobTimeoutInMinutes(),
+        bigQueryCredentialsSupplier.getCallerIdentity(),
+        config.getCacheExpirationTimeInMinutes());
+  }
+
+  /**
+   * @deprecated The destination table cache is no longer used, use {@link
+   *     #provideBigQueryClient(BigQueryConfig, HeaderProvider, BigQueryCredentialsSupplier,
+   *     EnvironmentContext, BigQueryJobCompletionListener)}.
+   */
+  @Deprecated
+  public BigQueryClient provideBigQueryClient(
+      BigQueryConfig config,
+      HeaderProvider headerProvider,
+      BigQueryCredentialsSupplier bigQueryCredentialsSupplier,
+      Cache<String, TableInfo> destinationTableCache,
+      EnvironmentContext environmentContext,
+      BigQueryJobCompletionListener jobCompletionListener) {
+    return provideBigQueryClient(
+        config,
+        headerProvider,
+        bigQueryCredentialsSupplier,
+        environmentContext,
+        jobCompletionListener);
   }
 }

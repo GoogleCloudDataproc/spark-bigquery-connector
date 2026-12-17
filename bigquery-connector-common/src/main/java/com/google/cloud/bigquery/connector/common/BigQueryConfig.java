@@ -30,6 +30,22 @@ public interface BigQueryConfig {
 
   Optional<String> getAccessTokenProviderConfig();
 
+  /**
+   * Returns an optional admin-configured allowlist of exact fully qualified {@link
+   * AccessTokenProvider} class names permitted for reflective instantiation.
+   *
+   * <ul>
+   *   <li>{@link Optional#empty()} (default): unrestricted; any concrete class implementing {@link
+   *       AccessTokenProvider} with a public constructor is permitted.
+   *   <li>{@link Optional#of(Object)} with an empty set: denies all {@link AccessTokenProvider}
+   *       implementations (including {@link FileCredentialsAccessTokenProvider}).
+   *   <li>{@link Optional#of(Object)} with a non-empty set: permits only the exact listed FQCNs.
+   * </ul>
+   */
+  default Optional<Set<String>> getAllowedAccessTokenProviders() {
+    return Optional.empty();
+  }
+
   Optional<String> getCredentialsKey();
 
   Optional<String> getCredentialsFile();

@@ -67,6 +67,14 @@ class BigQueryInputPartitionReaderContext implements InputPartitionReaderContext
 
   @Override
   public void close() throws IOException {
-    readRowsHelper.close();
+    try {
+      if (rows instanceof AutoCloseable) {
+        ((AutoCloseable) rows).close();
+      }
+    } catch (Exception e) {
+      throw new IOException("Failed to close row iterator", e);
+    } finally {
+      readRowsHelper.close();
+    }
   }
 }

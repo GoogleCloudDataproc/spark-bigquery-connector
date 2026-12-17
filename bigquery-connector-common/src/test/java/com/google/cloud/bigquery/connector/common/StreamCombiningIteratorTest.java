@@ -17,20 +17,31 @@ package com.google.cloud.bigquery.connector.common;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.core.NoCredentialsProvider;
 import com.google.api.gax.grpc.InstantiatingGrpcChannelProvider;
+import com.google.auth.Credentials;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadClient;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadGrpc.BigQueryReadImplBase;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadSettings;
 import com.google.cloud.bigquery.storage.v1.ReadRowsRequest;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.common.collect.ImmutableList;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
+import java.net.URI;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -45,30 +56,62 @@ import org.junit.Test;
 public class StreamCombiningIteratorTest {
 
   private static final String STREAM = "projects/p/locations/us/sessions/s/streams/0";
+  private static final String SESSION = "projects/p/locations/us/sessions/s";
+  private static final Metadata.Key<String> IDENTITY_TOKEN_HEADER =
+      Metadata.Key.of("x-bigquerystorage-api-token", Metadata.ASCII_STRING_MARSHALLER);
   private static final long ROWS_PER_RESPONSE = 10;
   private static final long TIMEOUT_SECONDS = 10;
 
   private final FakeReadService service = new FakeReadService();
+  private final List<String> receivedIdentityTokens = new CopyOnWriteArrayList<>();
+  private String serverName;
   private Server server;
   private BigQueryReadClient client;
   private StreamCombiningIterator iterator;
 
   @Before
   public void setUp() throws Exception {
-    String serverName = InProcessServerBuilder.generateName();
+    serverName = InProcessServerBuilder.generateName();
+    ServerInterceptor captureTokenHeader =
+        new ServerInterceptor() {
+          @Override
+          public <Q, R> ServerCall.Listener<Q> interceptCall(
+              ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
+            String token = headers.get(IDENTITY_TOKEN_HEADER);
+            if (token != null) {
+              receivedIdentityTokens.add(token);
+            }
+            return next.startCall(call, headers);
+          }
+        };
     // Default executors, so that callbacks run on other threads as with the Netty transport.
-    server = InProcessServerBuilder.forName(serverName).addService(service).build().start();
+    server =
+        InProcessServerBuilder.forName(serverName)
+            .addService(ServerInterceptors.intercept(service, captureTokenHeader))
+            .build()
+            .start();
 
-    InstantiatingGrpcChannelProvider channelProvider =
+    client = createReadClient(Optional.empty(), Optional.empty());
+  }
+
+  private BigQueryReadClient createReadClient(
+      Optional<String> transportEndpoint, Optional<String> universeDomain) throws Exception {
+    InstantiatingGrpcChannelProvider.Builder transportBuilder =
         BigQueryReadSettings.defaultGrpcTransportProviderBuilder()
-            .setChannelConfigurator(ignored -> InProcessChannelBuilder.forName(serverName))
-            .build();
+            .setChannelConfigurator(ignored -> InProcessChannelBuilder.forName(serverName));
+    transportEndpoint.ifPresent(transportBuilder::setEndpoint);
     // Set GAX's own ReadRows maxAttempts to 1 so retryable INTERNAL errors reach
     // StreamCombiningIterator.Observer.onError rather than being retried inside GAX.
     BigQueryReadSettings.Builder settingsBuilder =
-        BigQueryReadSettings.newBuilder()
-            .setCredentialsProvider(NoCredentialsProvider.create())
-            .setTransportChannelProvider(channelProvider);
+        BigQueryReadSettings.newBuilder().setTransportChannelProvider(transportBuilder.build());
+    if (universeDomain.isPresent()) {
+      String domain = universeDomain.get();
+      settingsBuilder
+          .setUniverseDomain(domain)
+          .setCredentialsProvider(FixedCredentialsProvider.create(credentialsForUniverse(domain)));
+    } else {
+      settingsBuilder.setCredentialsProvider(NoCredentialsProvider.create());
+    }
     settingsBuilder
         .readRowsSettings()
         .setRetrySettings(
@@ -78,7 +121,7 @@ public class StreamCombiningIteratorTest {
                 .toBuilder()
                 .setMaxAttempts(1)
                 .build());
-    client = BigQueryReadClient.create(settingsBuilder.build());
+    return BigQueryReadClient.create(settingsBuilder.build());
   }
 
   @After
@@ -123,6 +166,177 @@ public class StreamCombiningIteratorTest {
 
     assertThat(readAll()).isEqualTo(10);
     assertThat(service.offsets).containsExactly(0L, 3 * ROWS_PER_RESPONSE).inOrder();
+  }
+
+  @Test(timeout = 30_000)
+  public void attachesIdentityTokenForValidStreamOnDefaultAndGoogleEndpoints() throws Exception {
+    for (Optional<String> endpoint :
+        ImmutableList.of(
+            Optional.<String>empty(),
+            Optional.of("us-bigquerystorage.googleapis.com:443"),
+            Optional.of("US-BIGQUERYSTORAGE.GOOGLEAPIS.COM:443"),
+            Optional.of("bigquerystorage-mypsc.p.googleapis.com:443"))) {
+      receivedIdentityTokens.clear();
+      List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+      service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+      try (BigQueryReadClient testClient = createReadClient(endpoint, Optional.empty())) {
+        iterator =
+            new StreamCombiningIterator(
+                testClient,
+                ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM)),
+                /* bufferEntriesPerStream= */ 4,
+                /* numRetries= */ 0,
+                Optional.empty(),
+                audience -> {
+                  requestedAudiences.add(audience);
+                  return Optional.of("vm-token-for-" + audience);
+                });
+
+        assertThat(readAll()).isEqualTo(1);
+        assertThat(requestedAudiences).containsExactly(SESSION);
+        assertThat(receivedIdentityTokens).containsExactly("vm-token-for-" + SESSION);
+      }
+    }
+  }
+
+  @Test(timeout = 30_000)
+  public void omitsIdentityTokenForInvalidStreamNames() {
+    for (String invalidStream :
+        ImmutableList.of(
+            "https://target.example.com",
+            "https://target.example.com/streams/0",
+            "projects/p/locations/us/sessions/s",
+            "projects/p/locations/us/sessions/s/streams/",
+            "projects/p/locations/us/sessions/s/streams/0/extra",
+            "projects/p/locations/us/sessions/s with space/streams/0")) {
+      receivedIdentityTokens.clear();
+      List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+      service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+      iterator =
+          new StreamCombiningIterator(
+              client,
+              ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(invalidStream)),
+              /* bufferEntriesPerStream= */ 4,
+              /* numRetries= */ 0,
+              Optional.empty(),
+              audience -> {
+                requestedAudiences.add(audience);
+                return Optional.of("vm-token");
+              });
+
+      assertThat(readAll()).isEqualTo(1);
+      assertThat(requestedAudiences).isEmpty();
+      assertThat(receivedIdentityTokens).isEmpty();
+    }
+  }
+
+  @Test(timeout = 30_000)
+  public void omitsIdentityTokenForNonGoogleClientEndpointsAndCustomUniverseDomain()
+      throws Exception {
+    for (BigQueryReadClient testClient :
+        ImmutableList.of(
+            createReadClient(Optional.of("custom.example.com:443"), Optional.empty()),
+            createReadClient(Optional.of("googleapis.com.example.com:443"), Optional.empty()),
+            createReadClient(Optional.of("localhost:9999"), Optional.empty()),
+            createReadClient(Optional.empty(), Optional.of("example.com")))) {
+      try (BigQueryReadClient closableClient = testClient) {
+        receivedIdentityTokens.clear();
+        List<String> requestedAudiences = new CopyOnWriteArrayList<>();
+        service.attempts.add(responseObserver -> sendAndComplete(responseObserver, 1));
+        iterator =
+            new StreamCombiningIterator(
+                closableClient,
+                ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM)),
+                /* bufferEntriesPerStream= */ 4,
+                /* numRetries= */ 0,
+                Optional.empty(),
+                audience -> {
+                  requestedAudiences.add(audience);
+                  return Optional.of("vm-token");
+                });
+
+        assertThat(readAll()).isEqualTo(1);
+        assertThat(requestedAudiences).isEmpty();
+        assertThat(receivedIdentityTokens).isEmpty();
+      }
+    }
+  }
+
+  private static Credentials credentialsForUniverse(String universeDomain) {
+    return new Credentials() {
+      @Override
+      public String getAuthenticationType() {
+        return "Test";
+      }
+
+      @Override
+      public Map<String, List<String>> getRequestMetadata(URI uri) {
+        return Collections.emptyMap();
+      }
+
+      @Override
+      public boolean hasRequestMetadata() {
+        return false;
+      }
+
+      @Override
+      public boolean hasRequestMetadataOnly() {
+        return true;
+      }
+
+      @Override
+      public void refresh() {}
+
+      @Override
+      public String getUniverseDomain() {
+        return universeDomain;
+      }
+    };
+  }
+
+  @Test
+  public void resolveClientEndpointFailsClosedWhenSettingsAreMissing() {
+    assertThat(StreamCombiningIterator.resolveClientEndpoint(null)).isNull();
+    BigQueryReadClient stubBackedClient = BigQueryReadClient.create(client.getStub());
+    assertThat(StreamCombiningIterator.resolveClientEndpoint(stubBackedClient)).isNull();
+    assertThat(
+            StreamCombiningIterator.isTrustedIdentityTokenEndpoint(
+                StreamCombiningIterator.resolveClientEndpoint(stubBackedClient)))
+        .isFalse();
+  }
+
+  @Test
+  public void isTrustedIdentityTokenEndpointValidation() {
+    for (String trusted :
+        ImmutableList.of(
+            "bigquerystorage.googleapis.com:443",
+            "bigquerystorage.mtls.googleapis.com:443",
+            "us-bigquerystorage.googleapis.com:443",
+            "US-BIGQUERYSTORAGE.GOOGLEAPIS.COM:443",
+            "bigquerystorage-mypsc.p.googleapis.com:443")) {
+      assertThat(StreamCombiningIterator.isTrustedIdentityTokenEndpoint(trusted)).isTrue();
+    }
+
+    assertThat(StreamCombiningIterator.isTrustedIdentityTokenEndpoint(null)).isFalse();
+    for (String untrusted :
+        ImmutableList.of(
+            "",
+            "custom.example.com:443",
+            "googleapis.com.example.com:443",
+            "user@bigquerystorage.googleapis.com:443",
+            "https://bigquerystorage.googleapis.com:443",
+            "bigquerystorage.googleapis.com:0",
+            "bigquerystorage.googleapis.com:70000",
+            "bigquerystorage.googleapis.com:+443",
+            ".googleapis.com:443",
+            "-bad.googleapis.com:443",
+            "bad-.googleapis.com:443",
+            "a..googleapis.com:443",
+            " us-bigquerystorage.googleapis.com:443",
+            "us-bigquerystorage.googleapis.com:443 ",
+            "localhost:9999")) {
+      assertThat(StreamCombiningIterator.isTrustedIdentityTokenEndpoint(untrusted)).isFalse();
+    }
   }
 
   private StreamCombiningIterator newIterator(int bufferEntriesPerStream) {
