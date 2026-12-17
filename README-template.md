@@ -164,7 +164,7 @@ To use another version than the built-in one, please do one of the following:
 
        Replace `<CONNECTOR_JAR>` with the filename of the connector JAR for the runtime's Spark version, and make sure the `spark` user can read it.
 
-    2. Submit the batch with `--container-image` (`runtimeConfig.containerImage`) set to your image and keep `--properties dataproc.artifacts.remove=spark-bigquery-connector`. Don't also pass the connector JAR in `--jars` (`spark.jars` or `jarFileUris`).
+    2. Submit the batch with `--container-image` (`runtimeConfig.containerImage`) set to your image, set `spark.dataproc.lightningEngine.runtime=native`, and keep `dataproc.artifacts.remove=spark-bigquery-connector`. Batches with a custom container image use the `default` runtime unless you set `spark.dataproc.lightningEngine.runtime=native`. Don't also pass the connector JAR in `--jars` (`spark.jars` or `jarFileUris`).
 
     If your workload doesn't require the native engine, use `spark.dataproc.lightningEngine.runtime=default` with `dataproc.artifacts.remove=spark-bigquery-connector` and `--jars` instead.
 
