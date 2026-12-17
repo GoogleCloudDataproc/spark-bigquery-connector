@@ -297,6 +297,7 @@ public class SparkBigQueryConfig
   com.google.common.base.Optional<String> materializationProject = empty();
   com.google.common.base.Optional<String> materializationDataset = empty();
   int materializationExpirationTimeInMinutes;
+  boolean alwaysUseAnonymousMaterializationDataset = false;
   com.google.common.base.Optional<String> partitionField = empty();
   Long partitionExpirationMs = null;
   com.google.common.base.Optional<Boolean> partitionRequireFilter = empty();
@@ -563,6 +564,8 @@ public class SparkBigQueryConfig
     config.materializationDataset = materializationConfiguration.getMaterializationDataset();
     config.materializationExpirationTimeInMinutes =
         materializationConfiguration.getMaterializationExpirationTimeInMinutes();
+    config.alwaysUseAnonymousMaterializationDataset =
+        materializationConfiguration.isAlwaysUseAnonymousMaterializationDataset();
 
     // get the table details
     com.google.common.base.Optional<String> fallbackDataset = config.materializationDataset;
@@ -1859,6 +1862,11 @@ public class SparkBigQueryConfig
   @Override
   public Optional<String> getMaterializationDataset() {
     return materializationDataset.toJavaUtil();
+  }
+
+  @Override
+  public boolean isAlwaysUseAnonymousMaterializationDataset() {
+    return alwaysUseAnonymousMaterializationDataset;
   }
 
   public int getMaterializationExpirationTimeInMinutes() {

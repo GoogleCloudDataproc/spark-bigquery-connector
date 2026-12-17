@@ -129,6 +129,7 @@ public class BigQueryClientModule implements com.google.inject.Module {
         options.build().getService(),
         config.getMaterializationProject(),
         config.getMaterializationDataset(),
+        config.isAlwaysUseAnonymousMaterializationDataset(),
         bigQueryJobLabels,
         config.getQueryJobPriority(),
         Optional.of(jobCompletionListener),

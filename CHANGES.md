@@ -2,6 +2,13 @@
 
 ## Next
 
+* PR #1596: View reads now materialize the same way as query reads: into an anonymous temporary
+  table when `materializationDataset` is not set, and into `materializationDataset` (in
+  `materializationProject` or the parent project) when it is set. This lets the connector read views
+  in datasets where it cannot create tables, such as public datasets. Reading a view whose results
+  exceed 10 GB now requires `materializationDataset`. The new
+  `alwaysUseAnonymousMaterializationDataset` read option makes query and view reads always use
+  anonymous temporary tables.
 * PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
   initialization and constructor execution (`CWE-470`) by deferring class initialization
   (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before

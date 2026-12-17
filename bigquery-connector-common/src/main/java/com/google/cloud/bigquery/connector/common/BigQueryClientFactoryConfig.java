@@ -46,6 +46,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   private final boolean viewsEnabled;
   private final Optional<String> materializationProject;
   private final Optional<String> materializationDataset;
+  private final boolean alwaysUseAnonymousMaterializationDataset;
   private final int bigQueryClientConnectTimeout;
   private final int bigQueryClientReadTimeout;
   private final RetrySettings bigQueryClientRetrySettings;
@@ -84,6 +85,8 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
 
     this.materializationProject = bigQueryConfig.getMaterializationProject();
     this.materializationDataset = bigQueryConfig.getMaterializationDataset();
+    this.alwaysUseAnonymousMaterializationDataset =
+        bigQueryConfig.isAlwaysUseAnonymousMaterializationDataset();
     this.bigQueryClientConnectTimeout = bigQueryConfig.getBigQueryClientConnectTimeout();
     this.bigQueryClientReadTimeout = bigQueryConfig.getBigQueryClientReadTimeout();
     this.bigQueryClientRetrySettings = bigQueryConfig.getBigQueryClientRetrySettings();
@@ -195,6 +198,11 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   }
 
   @Override
+  public boolean isAlwaysUseAnonymousMaterializationDataset() {
+    return alwaysUseAnonymousMaterializationDataset;
+  }
+
+  @Override
   public int getBigQueryClientConnectTimeout() {
     return bigQueryClientConnectTimeout;
   }
@@ -278,6 +286,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
             useParentProjectForMetadataOperations, that.useParentProjectForMetadataOperations)
         && Objects.equal(materializationProject, that.materializationProject)
         && Objects.equal(materializationDataset, that.materializationDataset)
+        && alwaysUseAnonymousMaterializationDataset == that.alwaysUseAnonymousMaterializationDataset
         && Objects.equal(bigQueryClientRetrySettings, that.bigQueryClientRetrySettings)
         && Objects.equal(bigQueryProxyConfig, that.bigQueryProxyConfig)
         && Objects.equal(bigQueryStorageGrpcEndpoint, that.bigQueryStorageGrpcEndpoint)
@@ -299,6 +308,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
         viewsEnabled,
         materializationProject,
         materializationDataset,
+        alwaysUseAnonymousMaterializationDataset,
         bigQueryClientConnectTimeout,
         bigQueryClientReadTimeout,
         bigQueryClientRetrySettings,
