@@ -300,14 +300,14 @@ public class BigQueryClient {
   }
 
   /**
-   * Creates an empty table in BigQuery.
+   * Creates a table in BigQuery using the supplied definition and metadata.
    *
-   * @param tableId The TableId of the table to be created.
-   * @param schema The Schema of the table to be created.
+   * @param tableInfo The table to create, including any metadata such as a description.
    * @return The {@code Table} object representing the table that was created.
-   *     <p>public TableInfo createTable(TableId tableId, Schema schema) { return
-   *     createTable(tableId, schema, Optional.empty()); }
    */
+  public TableInfo createTable(TableInfo tableInfo) {
+    return bigQuery.create(tableInfo);
+  }
 
   /**
    * Creates an empty table in BigQuery.
@@ -339,7 +339,7 @@ public class BigQueryClient {
     if (!options.getBigQueryTableLabels().isEmpty()) {
       tableInfo.setLabels(options.getBigQueryTableLabels());
     }
-    return bigQuery.create(tableInfo.build());
+    return createTable(tableInfo.build());
   }
 
   /**
