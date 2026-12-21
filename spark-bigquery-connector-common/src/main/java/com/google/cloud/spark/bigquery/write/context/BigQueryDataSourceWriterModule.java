@@ -40,10 +40,21 @@ public class BigQueryDataSourceWriterModule implements Module {
   private final String writeUUID;
   private final StructType sparkSchema;
   private final SaveMode mode;
+  private final boolean streaming;
 
   public BigQueryDataSourceWriterModule(
       SparkBigQueryConfig tableConfig, String writeUUID, StructType sparkSchema, SaveMode mode) {
+    this(tableConfig, writeUUID, sparkSchema, mode, false);
+  }
+
+  BigQueryDataSourceWriterModule(
+      SparkBigQueryConfig tableConfig,
+      String writeUUID,
+      StructType sparkSchema,
+      SaveMode mode,
+      boolean streaming) {
     this.tableConfig = tableConfig;
+    this.streaming = streaming;
     this.writeUUID = writeUUID;
     this.sparkSchema = sparkSchema;
     this.mode = mode;
@@ -83,7 +94,8 @@ public class BigQueryDataSourceWriterModule implements Module {
         // mode.
         tableConfig.getPartitionOverwriteModeValue(),
         tableConfig.getClusteredFields(),
-        spark.sparkContext());
+        spark.sparkContext(),
+        streaming);
   }
 
   @Singleton
