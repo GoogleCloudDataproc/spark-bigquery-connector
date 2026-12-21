@@ -196,6 +196,23 @@ public class BigQueryDirectDataSourceWriterContextTest {
   }
 
   @Test
+  public void streamingWritersSkipUnchangedTableLabels() {
+    ImmutableMap<String, String> labels = ImmutableMap.of("source", "spark");
+    TableInfo previous =
+        destinationTable.toBuilder().setLabels(ImmutableMap.of("source", "other")).build();
+    TableInfo updated = destinationTable.toBuilder().setLabels(labels).build();
+    when(bigQueryClient.tableExists(destinationTableId)).thenReturn(true);
+    when(bigQueryClient.getTable(destinationTableId)).thenReturn(previous, updated);
+
+    createBigQueryDirectDataSourceWriterContext(SaveMode.Append, true, labels, true);
+    verify(bigQueryClient).update(argThat(table -> labels.equals(table.getLabels())));
+
+    // A new writer for the next micro-batch sees the labels set by the first.
+    createBigQueryDirectDataSourceWriterContext(SaveMode.Append, true, labels, true);
+    verify(bigQueryClient).update(any());
+  }
+
+  @Test
   public void streamingLabelRetryDoesNotPublishAnEpochTwice() {
     mockPendingStreams();
     when(bigQueryClient.update(any()))

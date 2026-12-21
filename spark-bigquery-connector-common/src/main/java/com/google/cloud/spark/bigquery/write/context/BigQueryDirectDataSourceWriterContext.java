@@ -291,7 +291,9 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
         case Append:
           // A label failure after publishing could cause Spark to replay an entire epoch.
           // Newly created tables receive their labels in createTable below.
-          if (streaming && !tableLabels.isEmpty()) {
+          if (streaming
+              && !tableLabels.isEmpty()
+              && !tableLabels.equals(destinationTable.getLabels())) {
             updateTableLabels(destinationTable);
           }
           if (writeAtLeastOnce) {
