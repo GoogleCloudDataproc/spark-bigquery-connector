@@ -35,7 +35,7 @@ public class BigQueryWriteBuilder implements WriteBuilder, SupportsOverwrite {
   public StreamingWrite buildForStreaming() {
     Optional<DataSourceWriterContext> dataSourceWriterContext =
         DataSourceWriterContext.create(
-            injector, info.queryId(), info.schema(), mode, info.options());
+            injector, info.queryId(), info.schema(), mode, info.options(), true /* streaming */);
     return new BigQueryStreamingWrite(dataSourceWriterContext.get());
   }
 
