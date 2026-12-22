@@ -696,6 +696,7 @@ class GhCliClientTest(unittest.TestCase):
         args=[],
         returncode=0,
         stdout=json.dumps([
+            {"merged_at": "2026-12-01T00:00:00Z"},
             {"number": 10, "merged_at": None},
             {"number": 11, "merged_at": "2026-12-01T00:00:00Z"},
         ]),

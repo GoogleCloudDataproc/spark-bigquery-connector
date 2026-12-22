@@ -128,7 +128,7 @@ class GhCliClient:
     merged = [
         int(pr["number"])
         for pr in payload
-        if isinstance(pr, dict) and pr.get("merged_at")
+        if isinstance(pr, dict) and "number" in pr and pr.get("merged_at")
     ]
     if merged:
       return merged
