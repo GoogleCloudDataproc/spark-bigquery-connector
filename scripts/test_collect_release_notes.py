@@ -808,10 +808,12 @@ class WorkflowJsParityTest(unittest.TestCase):
 
     marker = "          script: |\n"
     start_idx = workflow_text.index(marker) + len(marker)
-    script_src = "\n".join(
-        line[12:] if line.startswith("            ") else line
-        for line in workflow_text[start_idx:].splitlines()
-    )
+    script_lines: list[str] = []
+    for line in workflow_text[start_idx:].splitlines():
+      if line.strip() and not line.startswith("            "):
+        break
+      script_lines.append(line[12:] if line.startswith("            ") else line)
+    script_src = "\n".join(script_lines)
 
     runner_js = """
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
