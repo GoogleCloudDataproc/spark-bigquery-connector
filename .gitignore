@@ -38,3 +38,7 @@ AdAdHocITSuite.scala
 
 # toolchains file
 toolchains.xml
+
+# Python bytecode
+__pycache__/
+*.py[cod]
