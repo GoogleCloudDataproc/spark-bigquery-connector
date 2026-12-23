@@ -772,10 +772,15 @@ public class BigQueryClient {
   }
 
   /**
-   * Returns the number of rows in a table, view or materialized view.
+   * Returns the number of rows in a table, view or materialized view by running a BigQuery SQL
+   * {@code SELECT COUNT(*)} query.
+   *
+   * <p>Callers must only pass connector-generated SQL predicates in {@code filter} (never raw
+   * user-supplied {@code filter} options), because {@code filter} is interpolated directly into the
+   * query's {@code WHERE} clause.
    *
    * @param tableId the table to count the rows of
-   * @param filter an optional SQL predicate that the counted rows match
+   * @param filter an optional connector-generated SQL predicate that the counted rows match
    * @param snapshotTimeMillis if present, counts the rows of a table as they were at this time
    *     (time travel). It's ignored for views and materialized views.
    * @return the number of rows
@@ -786,10 +791,15 @@ public class BigQueryClient {
   }
 
   /**
-   * Returns the number of rows in a table, view or materialized view.
+   * Returns the number of rows in a table, view or materialized view by running a BigQuery SQL
+   * {@code SELECT COUNT(*)} query.
+   *
+   * <p>Callers must only pass connector-generated SQL predicates in {@code filter} (never raw
+   * user-supplied {@code filter} options), because {@code filter} is interpolated directly into the
+   * query's {@code WHERE} clause.
    *
    * @param tableInfo the table to count the rows of
-   * @param filter an optional SQL predicate that the counted rows match
+   * @param filter an optional connector-generated SQL predicate that the counted rows match
    * @param snapshotTimeMillis if present, counts the rows of a table as they were at this time
    *     (time travel). It's ignored for views and materialized views.
    * @return the number of rows

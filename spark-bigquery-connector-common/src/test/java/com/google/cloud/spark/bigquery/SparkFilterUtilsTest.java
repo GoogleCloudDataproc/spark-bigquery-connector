@@ -456,5 +456,12 @@ public class SparkFilterUtilsTest {
     assertThat(SparkFilterUtils.quote("foo")).isEqualTo("`foo`");
     assertThat(SparkFilterUtils.quote("foo.bar")).isEqualTo("`foo`.`bar`");
     assertThat(SparkFilterUtils.quote("foo.bar.baz")).isEqualTo("`foo`.`bar`.`baz`");
+    assertThat(SparkFilterUtils.quote("a` OR 1=1 --")).isEqualTo("`a\\` OR 1=1 --`");
+    assertThat(SparkFilterUtils.quote("a\\`b")).isEqualTo("`a\\\\\\`b`");
+    assertThat(SparkFilterUtils.quote("a\nb\rc\0d")).isEqualTo("`a\\nb\\rc\\x00d`");
+    assertThat(SparkFilterUtils.quote("struct`a.field\\b")).isEqualTo("`struct\\`a`.`field\\\\b`");
+    assertThat(SparkFilterUtils.quote("foo.")).isEqualTo("`foo`.``");
+    assertThat(SparkFilterUtils.quote(".foo")).isEqualTo("``.`foo`");
+    assertThat(SparkFilterUtils.quote("a..b")).isEqualTo("`a`.``.`b`");
   }
 }

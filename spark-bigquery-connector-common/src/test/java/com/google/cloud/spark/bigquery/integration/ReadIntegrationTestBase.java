@@ -1278,6 +1278,81 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
   }
 
   @SuppressWarnings("resource")
+  protected static JsonObject readEmptyProjectionFilterApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readEmptyProjectionFilterApp")
+            .getOrCreate()
+            .newSession();
+    JsonObject result = new JsonObject();
+    for (String format : Arrays.asList("ARROW", "AVRO")) {
+      long nonOptimizedFullCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("optimizedEmptyProjection", "false")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      long expectedFilteredCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("optimizedEmptyProjection", "false")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .where("corpus_date > 0")
+              .count();
+      long filterOptionCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("filter", "corpus_date > 0")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      result.addProperty("nonOptimizedFullCount_" + format, nonOptimizedFullCount);
+      result.addProperty("expectedFilteredCount_" + format, expectedFilteredCount);
+      result.addProperty("filterOptionCount_" + format, filterOptionCount);
+    }
+
+    // Construct the sentinel via CONCAT so the evaluated string never appears literally in the
+    // filter text (avoiding false positives if Storage Read API echoes row_restriction).
+    String sentinel = "cwe89_sql_injection_sentinel";
+    String injectedFilter =
+        "IF(TRUE, ERROR((SELECT CONCAT('cwe89_', 'sql_injection_sentinel'))), TRUE)";
+    Exception injectionFailure =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .read()
+                    .format("bigquery")
+                    .option("filter", injectedFilter)
+                    .load(TestConstants.SHAKESPEARE_TABLE)
+                    .count());
+    String allMessages =
+        Throwables.getCausalChain(injectionFailure).stream()
+            .map(Throwable::getMessage)
+            .filter(msg -> msg != null)
+            .collect(Collectors.joining(" | "));
+    assertWithMessage(
+            "SQL injection payload must not be evaluated by BigQuery SQL; error chain: %s",
+            allMessages)
+        .that(allMessages)
+        .doesNotContain(sentinel);
+    assertWithMessage(
+            "Expected Storage Read API INVALID_ARGUMENT rejection for subquery in row_restriction;"
+                + " error chain: %s",
+            allMessages)
+        .that(allMessages)
+        .contains("INVALID_ARGUMENT");
+    result.addProperty("status", "success");
+    result.addProperty("injectionError", allMessages);
+    return result;
+  }
+
+  @SuppressWarnings("resource")
   protected static JsonObject readExplicitCredentialsOnlyIsolatesGlobalAuthApp(
       String testDataset, String testTable, Map<String, String> parameters) throws Exception {
     SparkSession spark =
@@ -2283,6 +2358,21 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             ImmutableMap.of());
     assertThat(result.get("status").getAsString()).isEqualTo("success");
     assertThat(result.get("errorMessage").getAsString()).contains("does not implement");
+  }
+
+  @Test
+  public void testEmptyProjectionFilterUsesStorageReadApiAndBlocksSqlInjection() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readEmptyProjectionFilterApp, "", "", ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    for (String format : Arrays.asList("ARROW", "AVRO")) {
+      assertThat(result.get("nonOptimizedFullCount_" + format).getAsLong())
+          .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+      assertThat(result.get("filterOptionCount_" + format).getAsLong())
+          .isEqualTo(result.get("expectedFilteredCount_" + format).getAsLong());
+      assertThat(result.get("filterOptionCount_" + format).getAsLong()).isGreaterThan(0L);
+    }
   }
 
   @Test

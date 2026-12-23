@@ -374,7 +374,18 @@ public class SparkFilterUtils {
   // foo.bar.baz -> `foo`.`bar`.`baz`
   static String quote(String value) {
     return value.contains(".")
-        ? Arrays.stream(value.split("\\.")).collect(Collectors.joining("`.`", "`", "`"))
-        : "`" + value + "`";
+        ? Arrays.stream(value.split("\\.", -1))
+            .map(SparkFilterUtils::escapeIdentifier)
+            .collect(Collectors.joining("`.`", "`", "`"))
+        : "`" + escapeIdentifier(value) + "`";
+  }
+
+  private static String escapeIdentifier(String segment) {
+    return segment
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\0", "\\x00");
   }
 }

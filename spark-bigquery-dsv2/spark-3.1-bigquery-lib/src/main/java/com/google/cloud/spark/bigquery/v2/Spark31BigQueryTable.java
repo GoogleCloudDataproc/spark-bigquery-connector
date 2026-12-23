@@ -21,13 +21,17 @@ import com.google.cloud.spark.bigquery.DataSourceVersion;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.cloud.spark.bigquery.v2.context.BigQueryDataSourceReaderContext;
 import com.google.cloud.spark.bigquery.v2.context.BigQueryDataSourceReaderModule;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Injector;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.catalog.SupportsRead;
@@ -52,6 +56,7 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
   protected Injector injector;
   protected Supplier<StructType> schemaSupplier;
   protected TableId tableId;
+  protected ImmutableMap<String, String> tableOptions;
 
   public Spark31BigQueryTable(Injector injector, Supplier<StructType> schemaSupplier) {
     this.injector = injector;
@@ -59,6 +64,8 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
     SparkBigQueryConfig config = injector.getInstance(SparkBigQueryConfig.class);
     // if this is a real table then use it
     this.tableId = config.getQuery().isPresent() ? null : config.getTableId();
+    ImmutableMap<String, String> inputOptions = config.getInputOptions();
+    this.tableOptions = inputOptions != null ? inputOptions : ImmutableMap.of();
   }
 
   @Override
@@ -71,7 +78,7 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
       CaseInsensitiveStringMap options) {
     SparkBigQueryConfig tableScanConfig =
         SparkBigQueryConfig.from(
-            options,
+            mergeTableAndScanOptions(tableOptions, options),
             ImmutableMap.of(),
             injector.getInstance(DataSourceVersion.class),
             injector.getInstance(SparkSession.class),
@@ -84,6 +91,68 @@ public class Spark31BigQueryTable implements Table, SupportsRead, SupportsWrite 
     BigQueryDataSourceReaderContext ctx =
         readerInjector.getInstance(BigQueryDataSourceReaderContext.class);
     return ctx;
+  }
+
+  @VisibleForTesting
+  static Map<String, String> mergeTableAndScanOptions(
+      Map<String, String> tableOptions, @Nullable CaseInsensitiveStringMap scanOptions) {
+    Map<String, String> scanMap =
+        scanOptions != null ? scanOptions.asCaseSensitiveMap() : ImmutableMap.of();
+    if (isViewsDisabledOnTable(tableOptions)) {
+      rejectViewsEnabledOverride(scanMap);
+    }
+    Map<String, Map.Entry<String, String>> mergedByLowerKey = new LinkedHashMap<>();
+    putNonNullEntriesCaseInsensitive(mergedByLowerKey, tableOptions);
+    putNonNullEntriesCaseInsensitive(mergedByLowerKey, scanMap);
+    Map<String, String> merged = new LinkedHashMap<>(mergedByLowerKey.size());
+    for (Map.Entry<String, String> entry : mergedByLowerKey.values()) {
+      merged.put(entry.getKey(), entry.getValue());
+    }
+    return merged;
+  }
+
+  private static void rejectViewsEnabledOverride(Map<String, String> scanMap) {
+    for (Map.Entry<String, String> entry : scanMap.entrySet()) {
+      String key = entry.getKey();
+      if (key == null || !isViewsEnabledKey(key)) {
+        continue;
+      }
+      String value = entry.getValue();
+      if (value == null || "true".equalsIgnoreCase(value.trim())) {
+        throw new IllegalArgumentException(
+            "Cannot override table-level 'viewsEnabled=false' via scan options.");
+      }
+    }
+  }
+
+  private static void putNonNullEntriesCaseInsensitive(
+      Map<String, Map.Entry<String, String>> target, Map<String, String> source) {
+    for (Map.Entry<String, String> entry : source.entrySet()) {
+      if (entry.getKey() != null && entry.getValue() != null) {
+        target.put(entry.getKey().toLowerCase(Locale.ROOT), entry);
+      }
+    }
+  }
+
+  /**
+   * Matches {@link SparkBigQueryConfig}'s {@code Boolean.valueOf} parsing: any explicit table-level
+   * {@code viewsEnabled} value other than {@code "true"} (case-insensitive) disables views.
+   */
+  private static boolean isViewsDisabledOnTable(Map<String, String> options) {
+    String matchedValue = null;
+    for (Map.Entry<String, String> entry : options.entrySet()) {
+      if (entry.getKey() != null
+          && SparkBigQueryConfig.VIEWS_ENABLED_OPTION.equalsIgnoreCase(entry.getKey())) {
+        matchedValue = entry.getValue();
+      }
+    }
+    return matchedValue != null && !"true".equalsIgnoreCase(matchedValue);
+  }
+
+  private static boolean isViewsEnabledKey(String key) {
+    return SparkBigQueryConfig.VIEWS_ENABLED_OPTION.equalsIgnoreCase(key)
+        || ("spark.datasource.bigquery." + SparkBigQueryConfig.VIEWS_ENABLED_OPTION)
+            .equalsIgnoreCase(key);
   }
 
   @Override

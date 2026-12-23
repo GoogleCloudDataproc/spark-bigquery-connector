@@ -123,19 +123,29 @@ public class DirectBigQueryRelation extends BigQueryRelation
     ReadSessionCreator readSessionCreator =
         new ReadSessionCreator(
             options.toReadSessionCreatorConfig(), bigQueryClient, bigQueryReadClientFactory);
-    if (options.isOptimizedEmptyProjection() && requiredColumns.length == 0) {
+    // Only use the SQL COUNT(*) optimization when no raw user-supplied 'filter' option is present,
+    // so raw filter expressions stay strictly on the Storage Read API row_restriction boundary.
+    if (options.isOptimizedEmptyProjection()
+        && requiredColumns.length == 0
+        && !options.getFilter().isPresent()) {
+      String pushedFilter =
+          SparkFilterUtils.compileFilters(
+              SparkFilterUtils.handledFilters(
+                  options.getPushAllFilters(),
+                  options.getReadDataFormat(),
+                  ImmutableList.copyOf(filters)));
       TableInfo actualTable =
           readSessionCreator.getActualTable(
               table,
               ImmutableList.copyOf(requiredColumns),
-              BigQueryUtil.emptyIfNeeded(compiledFilter));
+              BigQueryUtil.emptyIfNeeded(pushedFilter));
       // For a view, actualTable is a new table that holds the view's rows at the snapshot time,
       // so the filter and the snapshot time were already applied.
       boolean isView = readSessionCreator.isInputTableAView(table);
       return (RDD<Row>)
           generateEmptyRowRDD(
               actualTable,
-              isView ? "" : compiledFilter,
+              isView ? "" : pushedFilter,
               isView ? OptionalLong.empty() : options.getSnapshotTimeMillis());
     } else if (requiredColumns.length == 0) {
       log.debug("Not using optimized empty projection");
@@ -143,7 +153,7 @@ public class DirectBigQueryRelation extends BigQueryRelation
 
     return (RDD<Row>)
         bigQueryRDDFactory.createRddFromTable(
-            getTableId(), readSessionCreator, requiredColumns, compiledFilter);
+            table, readSessionCreator, requiredColumns, compiledFilter);
   }
 
   @Override

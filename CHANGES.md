@@ -9,6 +9,18 @@
   exceed 10 GB now requires `materializationDataset`. The new
   `alwaysUseAnonymousMaterializationDataset` read option makes query and view reads always use
   anonymous temporary tables.
+* PR #1612: Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)`
+  queries on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
+  projections with `filter` (or `optimizedEmptyProjection=false`) through the BigQuery Storage Read
+  API using a single minimal non-policy-tagged column. Note that `.option("filter", ...).count()`
+  now uses Storage Read API IAM permissions (`bigquery.readsessions.create` /
+  `bigquery.tables.getData` instead of `bigquery.jobs.create`), reads one column instead of running
+  a query job, and requires Fine-Grained Reader on all columns if every column is
+  policy-tagged; prefer DataFrame `.where()` / `.filter()` predicates on regular columns to keep the
+  `SELECT COUNT(*)` path. Also honor `optimizedEmptyProjection=false` in DSv2, preserve table-level
+  options (such as `viewsEnabled=false`) across `Spark31BigQueryTable.newScanBuilder()` while
+  blocking scan-level `viewsEnabled` escalation, and escape backticks, backslashes, and control
+  characters in `SparkFilterUtils.quote()`.
 * PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
   initialization and constructor execution (`CWE-470`) by deferring class initialization
   (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before

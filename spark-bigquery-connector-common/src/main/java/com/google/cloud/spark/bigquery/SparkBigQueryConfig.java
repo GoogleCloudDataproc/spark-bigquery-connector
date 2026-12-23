@@ -341,6 +341,7 @@ public class SparkBigQueryConfig
   private QueryJobConfiguration.Priority queryJobPriority = DEFAULT_JOB_PRIORITY;
 
   private com.google.common.base.Optional<String> destinationTableKmsKeyName = empty();
+  private transient ImmutableMap<String, String> inputOptions = ImmutableMap.of();
 
   private boolean allowMapTypeConversion = ALLOW_MAP_TYPE_CONVERSION_DEFAULT;
   private boolean enableArrowTimestampRebase = true;
@@ -463,6 +464,7 @@ public class SparkBigQueryConfig
       boolean tableIsMandatory,
       Optional<TableId> overrideTableId) {
     SparkBigQueryConfig config = new SparkBigQueryConfig();
+    config.inputOptions = copyNonNullOptions(optionsInput);
 
     ImmutableMap<String, String> options = toLowerCaseKeysMap(optionsInput);
     ImmutableMap<String, String> globalOptions = normalizeConf(originalGlobalOptions);
@@ -1061,6 +1063,20 @@ public class SparkBigQueryConfig
     }
 
     return Collections.unmodifiableMap(result.build());
+  }
+
+  private static ImmutableMap<String, String> copyNonNullOptions(
+      @Nullable Map<String, String> map) {
+    if (map == null || map.isEmpty()) {
+      return ImmutableMap.of();
+    }
+    Map<String, String> copy = new LinkedHashMap<>();
+    for (Map.Entry<String, String> entry : map.entrySet()) {
+      if (entry.getKey() != null && entry.getValue() != null) {
+        copy.put(entry.getKey(), entry.getValue());
+      }
+    }
+    return ImmutableMap.copyOf(copy);
   }
 
   private static ImmutableMap<String, String> toLowerCaseKeysMap(Map<String, String> map) {
@@ -2073,6 +2089,10 @@ public class SparkBigQueryConfig
     return bigNumericDefaultPrecision;
   }
 
+  public ImmutableMap<String, String> getInputOptions() {
+    return inputOptions != null ? inputOptions : ImmutableMap.of();
+  }
+
   public int getBigNumericDefaultScale() {
     return bigNumericDefaultScale;
   }
@@ -2104,6 +2124,7 @@ public class SparkBigQueryConfig
         .setSnapshotTimeMillis(getSnapshotTimeMillis())
         .setEnableArrowTimestampRebase(enableArrowTimestampRebase)
         .setReadRowsChannelSelection(readRowsChannelSelection)
+        .setOptimizedEmptyProjection(optimizedEmptyProjection)
         .build();
   }
 

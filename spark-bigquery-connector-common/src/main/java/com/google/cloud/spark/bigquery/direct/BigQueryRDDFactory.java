@@ -83,9 +83,36 @@ public class BigQueryRDDFactory {
       ReadSessionCreator readSessionCreator,
       String[] requiredColumns,
       String filter) {
+    return createRddFromTable(
+        tableId,
+        ImmutableList.copyOf(requiredColumns),
+        readSessionCreator,
+        requiredColumns,
+        filter);
+  }
+
+  public RDD<?> createRddFromTable(
+      TableInfo table,
+      ReadSessionCreator readSessionCreator,
+      String[] requiredColumns,
+      String filter) {
+    ImmutableList<String> readSessionSelectedFields =
+        requiredColumns.length == 0
+            ? BigQueryUtil.selectMinimalColumnForEmptyProjection(table)
+            : ImmutableList.copyOf(requiredColumns);
+    return createRddFromTable(
+        table.getTableId(), readSessionSelectedFields, readSessionCreator, requiredColumns, filter);
+  }
+
+  private RDD<?> createRddFromTable(
+      TableId tableId,
+      ImmutableList<String> readSessionSelectedFields,
+      ReadSessionCreator readSessionCreator,
+      String[] requiredColumns,
+      String filter) {
     ReadSessionResponse readSessionResponse =
         readSessionCreator.create(
-            tableId, ImmutableList.copyOf(requiredColumns), BigQueryUtil.emptyIfNeeded(filter));
+            tableId, readSessionSelectedFields, BigQueryUtil.emptyIfNeeded(filter));
     ReadSession readSession = readSessionResponse.getReadSession();
     TableInfo actualTable = readSessionResponse.getReadTableInfo();
 
