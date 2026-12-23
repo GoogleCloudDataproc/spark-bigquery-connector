@@ -187,6 +187,7 @@ public class IntegrationTestUtils {
         getBigquery(location),
         Optional.empty(),
         Optional.empty(),
+        /* alwaysUseAnonymousMaterializationDataset= */ false,
         ImmutableMap.of(),
         SparkBigQueryConfig.DEFAULT_JOB_PRIORITY,
         Optional.empty(),

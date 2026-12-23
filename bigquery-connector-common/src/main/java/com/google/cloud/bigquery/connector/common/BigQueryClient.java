@@ -115,14 +115,16 @@ public class BigQueryClient {
   private final int cacheExpirationTimeInMinutes;
   private final Optional<String> materializationProject;
   private final Optional<String> materializationDataset;
+  private final boolean alwaysUseAnonymousMaterializationDataset;
   private final JobConfigurationFactory jobConfigurationFactory;
   private final Optional<BigQueryJobCompletionListener> jobCompletionListener;
   private final long bigQueryJobTimeoutInMinutes;
 
   /**
-   * @deprecated Use {@link #BigQueryClient(BigQuery, Optional, Optional, Map, Priority, Optional,
-   *     long, Optional, int)}. The given cache is ignored, and materialized query results are not
-   *     cached, as this constructor does not know which principal the client authenticates as.
+   * @deprecated Use {@link #BigQueryClient(BigQuery, Optional, Optional, boolean, Map, Priority,
+   *     Optional, long, Optional, int)}. The given cache is ignored, and materialized query results
+   *     are not cached, as this constructor does not know which principal the client authenticates
+   *     as.
    */
   @Deprecated
   public BigQueryClient(
@@ -138,6 +140,7 @@ public class BigQueryClient {
         bigQuery,
         materializationProject,
         materializationDataset,
+        /* alwaysUseAnonymousMaterializationDataset= */ false,
         labels,
         queryJobPriority,
         jobCompletionListener,
@@ -147,6 +150,8 @@ public class BigQueryClient {
   }
 
   /**
+   * @param alwaysUseAnonymousMaterializationDataset when true, query and view reads materialize
+   *     their results into anonymous temporary tables even when materializationDataset is set
    * @param callerIdentity the identity of the principal the client authenticates as, see {@link
    *     BigQueryCredentialsSupplier#getCallerIdentity()}. Materialized query results are only
    *     cached and reused when it is present.
@@ -157,6 +162,7 @@ public class BigQueryClient {
       BigQuery bigQuery,
       Optional<String> materializationProject,
       Optional<String> materializationDataset,
+      boolean alwaysUseAnonymousMaterializationDataset,
       Map<String, String> labels,
       Priority queryJobPriority,
       Optional<BigQueryJobCompletionListener> jobCompletionListener,
@@ -167,6 +173,7 @@ public class BigQueryClient {
         bigQuery,
         materializationProject,
         materializationDataset,
+        alwaysUseAnonymousMaterializationDataset,
         labels,
         queryJobPriority,
         jobCompletionListener,
@@ -182,6 +189,7 @@ public class BigQueryClient {
       BigQuery bigQuery,
       Optional<String> materializationProject,
       Optional<String> materializationDataset,
+      boolean alwaysUseAnonymousMaterializationDataset,
       Map<String, String> labels,
       Priority queryJobPriority,
       Optional<BigQueryJobCompletionListener> jobCompletionListener,
@@ -194,6 +202,7 @@ public class BigQueryClient {
     this.bigqueryRestClient = createRestClient(bigQuery);
     this.materializationProject = materializationProject;
     this.materializationDataset = materializationDataset;
+    this.alwaysUseAnonymousMaterializationDataset = alwaysUseAnonymousMaterializationDataset;
     this.destinationTableCache = destinationTableCache;
     this.ticker = ticker;
     this.callerIdentity = Preconditions.checkNotNull(callerIdentity, "callerIdentity");
@@ -860,24 +869,35 @@ public class BigQueryClient {
       int expirationTimeInMinutes,
       QueryParameterHelper queryParameterHelper,
       Optional<String> kmsKeyName) {
-    Optional<TableId> tableId =
-        materializationDataset.map(ignored -> createDestinationTableWithoutReference());
     return materializeTable(
-        querySql, tableId, expirationTimeInMinutes, queryParameterHelper, kmsKeyName);
+        querySql,
+        createReadMaterializationTableId(),
+        expirationTimeInMinutes,
+        queryParameterHelper,
+        kmsKeyName);
   }
 
-  TableId createDestinationTableWithoutReference() {
-    return createDestinationTable(Optional.empty(), Optional.empty());
+  /**
+   * Returns the destination table for materializing a query or view read. When it's empty, BigQuery
+   * writes the results to an anonymous temporary table, which needs no dataset permissions and
+   * renames duplicate column names, but is limited to 10 GB.
+   */
+  private Optional<TableId> createReadMaterializationTableId() {
+    if (alwaysUseAnonymousMaterializationDataset) {
+      return Optional.empty();
+    }
+    return materializationDataset.map(this::createDestinationTableId);
   }
 
-  TableId createDestinationTable(
-      Optional<String> referenceProject, Optional<String> referenceDataset) {
-    String project = materializationProject.orElse(referenceProject.orElse(null));
-    String dataset = materializationDataset.orElse(referenceDataset.orElse(null));
+  // Without materializationProject, the table ID has no project, so the BigQuery client fills in
+  // its own project, which is the parent (billing) project unless catalogProjectId is set.
+  private TableId createDestinationTableId(String dataset) {
     String name =
         String.format(
             "_bqc_%s", UUID.randomUUID().toString().toLowerCase(Locale.ENGLISH).replace("-", ""));
-    return project == null ? TableId.of(dataset, name) : TableId.of(project, dataset, name);
+    return materializationProject
+        .map(project -> TableId.of(project, dataset, name))
+        .orElseGet(() -> TableId.of(dataset, name));
   }
 
   /**
@@ -913,13 +933,11 @@ public class BigQueryClient {
       Map<String, String> additionalQueryJobLabels,
       QueryParameterHelper queryParameterHelper,
       Optional<String> kmsKeyName) {
-    Optional<TableId> destinationTableId =
-        materializationDataset.map(ignored -> createDestinationTableWithoutReference());
     TempTableBuilder tableBuilder =
         new TempTableBuilder(
             this,
             querySql,
-            destinationTableId,
+            createReadMaterializationTableId(),
             expirationTimeInMinutes,
             jobConfigurationFactory,
             additionalQueryJobLabels,
@@ -930,26 +948,38 @@ public class BigQueryClient {
   }
 
   /**
-   * Runs the provided query on BigQuery and saves the result in a temporary table. This method is
-   * intended to be used to materialize views, so the view location (based on its TableId) is taken
-   * as a location for the temporary table, removing the need to set the materializationProject and
-   * materializationDataset properties
+   * Runs the provided view query on BigQuery and saves the result in a temporary table. Like query
+   * reads, the temporary table is created in materializationDataset (and materializationProject,
+   * defaulting to the BigQuery client's project) when materializationDataset is set, and is an
+   * anonymous table otherwise.
    *
    * @param querySql the query to be run
-   * @param viewId the view the query came from
+   * @param expirationTimeInMinutes the expiration time of the temporary table
    * @return a reference to the table
    */
-  public TableInfo materializeViewToTable(
-      String querySql, TableId viewId, int expirationTimeInMinutes) {
-    TableId tableId =
-        createDestinationTable(
-            Optional.ofNullable(viewId.getProject()), Optional.ofNullable(viewId.getDataset()));
+  public TableInfo materializeViewToTable(String querySql, int expirationTimeInMinutes) {
     return materializeTable(
         querySql,
-        Optional.of(tableId),
+        createReadMaterializationTableId(),
         expirationTimeInMinutes,
         QueryParameterHelper.none(),
         Optional.empty());
+  }
+
+  /**
+   * Runs the provided view query on BigQuery and saves the result in a temporary table.
+   *
+   * @param querySql the query to be run
+   * @param viewId the view the query came from, which no longer affects where the temporary table
+   *     is created
+   * @param expirationTimeInMinutes the expiration time of the temporary table
+   * @return a reference to the table
+   * @deprecated Use {@link #materializeViewToTable(String, int)}, which this method calls.
+   */
+  @Deprecated
+  public TableInfo materializeViewToTable(
+      String querySql, TableId viewId, int expirationTimeInMinutes) {
+    return materializeViewToTable(querySql, expirationTimeInMinutes);
   }
 
   public Schema getQueryResultSchema(
