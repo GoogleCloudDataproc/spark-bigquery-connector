@@ -72,6 +72,32 @@ public class BigQueryDirectDataWriterContext implements DataWriterContext<Intern
       RetrySettings bigqueryDataWriterHelperRetrySettings,
       Optional<String> traceId,
       boolean writeAtLeastOnce) {
+    this(
+        partitionId,
+        taskId,
+        epochId,
+        writeClientFactory,
+        tablePath,
+        sparkSchema,
+        protoSchema,
+        bigqueryDataWriterHelperRetrySettings,
+        traceId,
+        writeAtLeastOnce,
+        BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes());
+  }
+
+  public BigQueryDirectDataWriterContext(
+      int partitionId,
+      long taskId,
+      long epochId,
+      BigQueryClientFactory writeClientFactory,
+      String tablePath,
+      StructType sparkSchema,
+      ProtoSchema protoSchema,
+      RetrySettings bigqueryDataWriterHelperRetrySettings,
+      Optional<String> traceId,
+      boolean writeAtLeastOnce,
+      long maxAppendRowsRequestBytes) {
     this.partitionId = partitionId;
     this.taskId = taskId;
     this.epochId = epochId;
@@ -106,7 +132,8 @@ public class BigQueryDirectDataWriterContext implements DataWriterContext<Intern
             bigqueryDataWriterHelperRetrySettings,
             traceId,
             partitionId,
-            writeAtLeastOnce);
+            writeAtLeastOnce,
+            maxAppendRowsRequestBytes);
   }
 
   @Override

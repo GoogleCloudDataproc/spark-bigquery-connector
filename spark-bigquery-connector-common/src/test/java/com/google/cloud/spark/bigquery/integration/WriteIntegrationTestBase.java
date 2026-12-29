@@ -3341,4 +3341,60 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
     }
     assertThat(found).isTrue();
   }
+
+  @Test
+  public void testDirectWriteManyNarrowRows() {
+    assumeThat(writeMethod, equalTo(WriteMethod.DIRECT));
+
+    // Partitioned and clustered tables add per-row metadata on the BigQuery Storage Write API
+    // backend, so packing too many narrow rows into a single AppendRows batch can exceed the
+    // backend request-size limit even when the serialized wire payload is under 20 MiB.
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (dt DATE, id INT64, c1 STRING, c2 STRING) "
+                + "PARTITION BY dt CLUSTER BY id, c1, c2",
+            testDataset, testTable));
+
+    Dataset<Row> df =
+        spark
+            .range(0, 1_500_000L, 1, 1)
+            .selectExpr("DATE '2025-01-01' AS dt", "id", "'a' AS c1", "'b' AS c2");
+    df.write()
+        .format("bigquery")
+        .mode(SaveMode.Append)
+        .option("table", fullTableName())
+        .option("writeMethod", WriteMethod.DIRECT.toString())
+        .save();
+
+    assertIdRangeSummary(1_500_000L);
+  }
+
+  @Test
+  public void testDirectWriteWithCustomMaxAppendRowsRequestBytes() {
+    assumeThat(writeMethod, equalTo(WriteMethod.DIRECT));
+
+    Dataset<Row> df = spark.range(0, 1_000L, 1, 1).toDF("id");
+    df.write()
+        .format("bigquery")
+        .mode(SaveMode.Append)
+        .option("table", fullTableName())
+        .option("writeMethod", WriteMethod.DIRECT.toString())
+        .option(SparkBigQueryConfig.MAX_APPEND_ROWS_REQUEST_BYTES_OPTION, "10000")
+        .save();
+
+    assertIdRangeSummary(1_000L);
+  }
+
+  private void assertIdRangeSummary(long expectedRowCount) {
+    TableResult result =
+        IntegrationTestUtils.runQuery(
+            String.format(
+                "SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), MAX(id) FROM `%s.%s`",
+                testDataset, testTable));
+    FieldValueList summary = result.iterateAll().iterator().next();
+    assertThat(summary.get(0).getLongValue()).isEqualTo(expectedRowCount);
+    assertThat(summary.get(1).getLongValue()).isEqualTo(expectedRowCount);
+    assertThat(summary.get(2).getLongValue()).isEqualTo(0L);
+    assertThat(summary.get(3).getLongValue()).isEqualTo(expectedRowCount - 1L);
+  }
 }

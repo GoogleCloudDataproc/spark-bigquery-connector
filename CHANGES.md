@@ -2,6 +2,9 @@
 
 ## Next
 
+* Issue #1607: Use a fixed 19,000,000-byte default request-size cap and conservative per-row
+  overhead accounting when batching BigQuery Storage Write API `AppendRows` requests, and add the
+  `maxAppendRowsRequestBytes` write option to configure a smaller per-request budget.
 * PR #1612: Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)`
   queries on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
   projections with `filter` (or `optimizedEmptyProjection=false`) through the BigQuery Storage Read
