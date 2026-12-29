@@ -68,6 +68,9 @@
 * PR #1606: Add `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` to restrict
   endpoint and proxy options (`bigQuery*Endpoint`, `proxy*`, `fs.gs.proxy.*`) to static `SparkConf`
   and Hadoop configuration. When enabled, `bigQueryHttpEndpoint` must also use `https://`.
+* Issue #1620: Indirect writes with `mode("overwrite")` now support `allowFieldRelaxation` and
+  `allowFieldAddition` when they overwrite a whole table. Dynamic partition overwrites also accept
+  these options, but don't change the table's schema.
 
 ## 0.46.2 - 2026-11-20
 

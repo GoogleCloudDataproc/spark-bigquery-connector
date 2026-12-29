@@ -26,13 +26,19 @@ import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.cloud.bigquery.Field;
+import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.Job;
 import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.JobInfo.SchemaUpdateOption;
+import com.google.cloud.bigquery.JobInfo.WriteDisposition;
 import com.google.cloud.bigquery.JobStatus;
+import com.google.cloud.bigquery.LoadJobConfiguration;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.QueryJobConfiguration.Priority;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.Schema;
+import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.Table;
 import com.google.cloud.bigquery.TableId;
@@ -537,5 +543,64 @@ public class BigQueryClientTest {
     assertThat(cache.size()).isEqualTo(0);
     assertThat(materialize(client, tenant("a"))).isNotNull();
     assertThat(queryJobs).hasSize(1);
+  }
+
+  private static final ImmutableList<SchemaUpdateOption> SCHEMA_UPDATE_OPTIONS =
+      ImmutableList.of(
+          SchemaUpdateOption.ALLOW_FIELD_ADDITION, SchemaUpdateOption.ALLOW_FIELD_RELAXATION);
+
+  /** Loads into the table with both schema update options set, and returns the submitted job. */
+  private LoadJobConfiguration loadWithSchemaUpdateOptions(
+      String table, WriteDisposition writeDisposition) throws InterruptedException {
+    TableId tableId = TableId.of("project", "dataset", table);
+    BigQueryClient.LoadDataOptions options = mock(BigQueryClient.LoadDataOptions.class);
+    when(options.getTableId()).thenReturn(tableId);
+    when(options.getLoadSchemaUpdateOptions()).thenReturn(SCHEMA_UPDATE_OPTIONS);
+    Job job = mock(Job.class);
+    when(job.getStatus()).thenReturn(mock(JobStatus.class));
+    when(job.waitFor()).thenReturn(job);
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    List<JobInfo> loadJobs = new ArrayList<>();
+    when(bigQuery.create(any(JobInfo.class)))
+        .thenAnswer(
+            invocation -> {
+              loadJobs.add(invocation.getArgument(0));
+              return job;
+            });
+
+    client(bigQuery, Optional.empty(), Optional.empty(), 0)
+        .loadDataIntoTable(
+            options,
+            ImmutableList.of("gs://bucket/file.avro"),
+            FormatOptions.avro(),
+            writeDisposition,
+            Optional.of(Schema.of(Field.of("name", StandardSQLTypeName.STRING))),
+            tableId);
+
+    assertThat(loadJobs).hasSize(1);
+    return loadJobs.get(0).getConfiguration();
+  }
+
+  @Test
+  public void testLoadOmitsSchemaUpdateOptionsWhenOverwritingTable() throws Exception {
+    LoadJobConfiguration job = loadWithSchemaUpdateOptions("t", WriteDisposition.WRITE_TRUNCATE);
+
+    assertThat(job.getWriteDisposition()).isEqualTo(WriteDisposition.WRITE_TRUNCATE);
+    assertThat(job.getSchemaUpdateOptions()).isNull();
+  }
+
+  @Test
+  public void testLoadKeepsSchemaUpdateOptionsWhenOverwritingPartition() throws Exception {
+    LoadJobConfiguration job =
+        loadWithSchemaUpdateOptions("t$20250101", WriteDisposition.WRITE_TRUNCATE);
+
+    assertThat(job.getSchemaUpdateOptions()).containsExactlyElementsIn(SCHEMA_UPDATE_OPTIONS);
+  }
+
+  @Test
+  public void testLoadKeepsSchemaUpdateOptionsWhenAppending() throws Exception {
+    LoadJobConfiguration job = loadWithSchemaUpdateOptions("t", WriteDisposition.WRITE_APPEND);
+
+    assertThat(job.getSchemaUpdateOptions()).containsExactlyElementsIn(SCHEMA_UPDATE_OPTIONS);
   }
 }
