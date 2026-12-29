@@ -1128,7 +1128,12 @@ public class BigQueryClient {
       jobConfiguration.setDecimalTargetTypes(options.getDecimalTargetTypes());
     }
 
-    if (!options.getLoadSchemaUpdateOptions().isEmpty()) {
+    // BigQuery rejects schema update options when a load overwrites a whole table. They aren't
+    // needed in that case, because the load replaces the table's schema with the one set above.
+    boolean overwritesWholeTable =
+        writeDisposition == JobInfo.WriteDisposition.WRITE_TRUNCATE
+            && !destinationTable.getTable().contains("$");
+    if (!overwritesWholeTable && !options.getLoadSchemaUpdateOptions().isEmpty()) {
       jobConfiguration.setSchemaUpdateOptions(options.getLoadSchemaUpdateOptions());
     }
 

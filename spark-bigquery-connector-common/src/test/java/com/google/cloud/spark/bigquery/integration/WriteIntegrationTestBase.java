@@ -28,6 +28,7 @@ import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.Field.Mode;
+import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.LegacySQLTypeName;
@@ -1492,6 +1493,120 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 .filter(row -> row.getString(2) != null && row.getString(2).equals("newVal1"))
                 .count())
         .isEqualTo(1);
+  }
+
+  private void overwriteWithOption(Dataset<Row> df, String option, String table) {
+    df.write()
+        .format("bigquery")
+        .mode(SaveMode.Overwrite)
+        .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+        .option("writeMethod", writeMethod.toString())
+        .option(option, "true")
+        .save(table);
+  }
+
+  private FieldList testTableFields() {
+    return bq.getTable(testDataset.toString(), testTable).getDefinition().getSchema().getFields();
+  }
+
+  @Test
+  public void testOverwriteWithAllowFieldRelaxation() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s` (id INT64, name STRING NOT NULL) AS SELECT 1, 'old'",
+            fullTableName()));
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(RowFactory.create(2L, "new"), RowFactory.create(3L, null)),
+            structType(
+                StructField.apply("id", DataTypes.LongType, true, Metadata.empty()),
+                StructField.apply("name", DataTypes.StringType, true, Metadata.empty())));
+
+    overwriteWithOption(df, "allowFieldRelaxation", fullTableName());
+
+    assertThat(testTableFields().get("name").getMode()).isEqualTo(Mode.NULLABLE);
+    assertThat(spark.read().format("bigquery").load(fullTableName()).collectAsList())
+        .containsExactly(RowFactory.create(2L, "new"), RowFactory.create(3L, null));
+  }
+
+  @Test
+  public void testOverwriteWithAllowFieldAddition() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s` (id INT64, name STRING NOT NULL) AS SELECT 1, 'old'",
+            fullTableName()));
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(RowFactory.create(2L, "new", "added")),
+            structType(
+                StructField.apply("id", DataTypes.LongType, true, Metadata.empty()),
+                StructField.apply("name", DataTypes.StringType, true, Metadata.empty()),
+                StructField.apply("extra", DataTypes.StringType, true, Metadata.empty())));
+
+    overwriteWithOption(df, "allowFieldAddition", fullTableName());
+
+    // Without allowFieldRelaxation, the existing column keeps its mode.
+    assertThat(testTableFields().get("name").getMode()).isEqualTo(Mode.REQUIRED);
+    assertThat(spark.read().format("bigquery").load(fullTableName()).collectAsList())
+        .containsExactly(RowFactory.create(2L, "new", "added"));
+  }
+
+  @Test
+  public void testOverwriteSinglePartitionWithAllowFieldRelaxation() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s` (the_date DATE, name STRING NOT NULL) PARTITION BY the_date AS "
+                + "SELECT DATE '2020-07-01', 'old' UNION ALL SELECT DATE '2020-07-02', 'kept'",
+            fullTableName()));
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(RowFactory.create(Date.valueOf("2020-07-01"), null)),
+            structType(
+                StructField.apply("the_date", DataTypes.DateType, true, Metadata.empty()),
+                StructField.apply("name", DataTypes.StringType, true, Metadata.empty())));
+
+    overwriteWithOption(df, "allowFieldRelaxation", fullTableName() + "$20200701");
+
+    assertThat(testTableFields().get("name").getMode()).isEqualTo(Mode.NULLABLE);
+    assertThat(spark.read().format("bigquery").load(fullTableName()).collectAsList())
+        .containsExactly(
+            RowFactory.create(Date.valueOf("2020-07-01"), null),
+            RowFactory.create(Date.valueOf("2020-07-02"), "kept"));
+  }
+
+  @Test
+  public void testOverwriteDynamicPartitionWithAllowFieldRelaxation() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s` (the_date DATE, name STRING NOT NULL) PARTITION BY the_date AS "
+                + "SELECT DATE '2020-07-01', 'old' UNION ALL SELECT DATE '2020-07-02', 'kept'",
+            fullTableName()));
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(RowFactory.create(Date.valueOf("2020-07-01"), "new")),
+            structType(
+                StructField.apply("the_date", DataTypes.DateType, true, Metadata.empty()),
+                StructField.apply("name", DataTypes.StringType, true, Metadata.empty())));
+
+    df.write()
+        .format("bigquery")
+        .mode(SaveMode.Overwrite)
+        .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+        .option("writeMethod", writeMethod.toString())
+        .option(
+            "spark.sql.sources.partitionOverwriteMode", PartitionOverwriteMode.DYNAMIC.toString())
+        .option("allowFieldRelaxation", "true")
+        .save(fullTableName());
+
+    assertThat(testTableFields().get("name").getMode()).isEqualTo(Mode.REQUIRED);
+    assertThat(spark.read().format("bigquery").load(fullTableName()).collectAsList())
+        .containsExactly(
+            RowFactory.create(Date.valueOf("2020-07-01"), "new"),
+            RowFactory.create(Date.valueOf("2020-07-02"), "kept"));
   }
 
   @Test

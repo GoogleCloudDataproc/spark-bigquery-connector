@@ -440,6 +440,8 @@ df.write \
 
 For some of the schema difference, the following options can work with overwrite:
 Programmatic Relaxation: Set `.option("allowFieldRelaxation", "true")` for nullability changes and `.option("allowFieldAddition", "true")` for new columns.
+These options don't change the schema when `spark.sql.sources.partitionOverwriteMode` is `DYNAMIC` and the table is
+partitioned. In that case, use BigQuery DDL to alter the table schema before writing.
 
 This behavior was introduced between version 0.22.0 and 0.41.0 to prevent accidental schema drift.
 
