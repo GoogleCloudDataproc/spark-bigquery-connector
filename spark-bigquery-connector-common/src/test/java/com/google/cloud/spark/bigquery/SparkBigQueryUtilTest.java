@@ -232,6 +232,22 @@ public class SparkBigQueryUtilTest {
   }
 
   @Test
+  public void testVerifyIndirectWriteSchemaCompatibility_fieldNameCaseDiffers() {
+    // The load job schema keeps the STRING type for these fields (see BigQueryUtil.adjustField), so
+    // overwriting the table succeeds and must not be rejected.
+    Schema wanted =
+        Schema.of(
+            Field.of("MY_DATETIME", LegacySQLTypeName.STRING),
+            Field.of(
+                "rec", LegacySQLTypeName.RECORD, Field.of("MY_TIME", LegacySQLTypeName.STRING)));
+    Schema existing =
+        Schema.of(
+            Field.of("my_datetime", LegacySQLTypeName.DATETIME),
+            Field.of("rec", LegacySQLTypeName.RECORD, Field.of("my_time", LegacySQLTypeName.TIME)));
+    SparkBigQueryUtil.verifyIndirectWriteSchemaCompatibility(wanted, existing);
+  }
+
+  @Test
   public void testVerifyIndirectWriteSchemaCompatibility_compatibleSchemas() {
     Schema wanted =
         Schema.of(
