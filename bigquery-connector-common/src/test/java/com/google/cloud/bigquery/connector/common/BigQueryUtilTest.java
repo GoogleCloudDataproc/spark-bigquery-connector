@@ -37,6 +37,7 @@ import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.HivePartitioningOptions;
 import com.google.cloud.bigquery.LegacySQLTypeName;
+import com.google.cloud.bigquery.PolicyTags;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.RangePartitioning;
 import com.google.cloud.bigquery.Schema;
@@ -53,11 +54,15 @@ import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions;
 import com.google.cloud.bigquery.storage.v1.ReadStream;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamConstants;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
@@ -69,6 +74,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -598,11 +604,182 @@ public class BigQueryUtilTest {
         () -> BigQueryUtil.createVerifiedInstance("no.such.Class", String.class));
   }
 
+  static final AtomicBoolean NON_ASSIGNABLE_CLINIT_RAN = new AtomicBoolean(false);
+  static final AtomicBoolean NON_ALLOWLISTED_CLINIT_RAN = new AtomicBoolean(false);
+
+  public static class NonAssignableClinitSentinel {
+    static {
+      NON_ASSIGNABLE_CLINIT_RAN.set(true);
+    }
+
+    public NonAssignableClinitSentinel() {}
+  }
+
+  public static class NonAllowlistedProviderClinitSentinel implements AccessTokenProvider {
+    static {
+      NON_ALLOWLISTED_CLINIT_RAN.set(true);
+    }
+
+    public NonAllowlistedProviderClinitSentinel() {}
+
+    @Override
+    public AccessToken getAccessToken() {
+      return new AccessToken("token", null);
+    }
+  }
+
+  public static class PackagePrivateConstructorProvider implements AccessTokenProvider {
+    PackagePrivateConstructorProvider() {}
+
+    @Override
+    public AccessToken getAccessToken() {
+      return new AccessToken("token", null);
+    }
+  }
+
+  static class PackagePrivateAccessTokenProvider implements AccessTokenProvider {
+    public PackagePrivateAccessTokenProvider() {}
+
+    @Override
+    public AccessToken getAccessToken() {
+      return new AccessToken("token", null);
+    }
+  }
+
+  public abstract static class AbstractAccessTokenProvider implements AccessTokenProvider {}
+
   @Test
   public void testCreateVerifiedInstanceFailedInheritance() {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> BigQueryUtil.createVerifiedInstance("java.lang.String", Map.class));
+    assertThat(exception)
+        .hasMessageThat()
+        .isEqualTo("java.lang.String does not implement java.util.Map");
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceDoesNotInvokeConstructorBeforeTypeCheck()
+      throws IOException {
+    Path tempDir = Files.createTempDirectory("bq-util-cwe470");
+    File targetFile = tempDir.resolve("should-not-be-created.txt").toFile();
+    try {
+      IllegalArgumentException exception =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  BigQueryUtil.createVerifiedInstance(
+                      "java.io.FileOutputStream",
+                      AccessTokenProvider.class,
+                      targetFile.getAbsolutePath()));
+      assertThat(exception)
+          .hasMessageThat()
+          .isEqualTo(
+              "java.io.FileOutputStream does not implement"
+                  + " com.google.cloud.bigquery.connector.common.AccessTokenProvider");
+      assertThat(targetFile.exists()).isFalse();
+    } finally {
+      targetFile.delete();
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceDoesNotRunClinitForNonAssignableClass() {
+    String sentinelName = BigQueryUtilTest.class.getName() + "$NonAssignableClinitSentinel";
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> BigQueryUtil.createVerifiedInstance(sentinelName, AccessTokenProvider.class));
+    assertThat(exception).hasMessageThat().contains("does not implement");
+    assertThat(NON_ASSIGNABLE_CLINIT_RAN.get()).isFalse();
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceWithAllowlistBlocksUnlistedWithoutClinit() {
+    String sentinelName =
+        BigQueryUtilTest.class.getName() + "$NonAllowlistedProviderClinitSentinel";
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                BigQueryUtil.createVerifiedInstance(
+                    sentinelName,
+                    AccessTokenProvider.class,
+                    ImmutableSet.of(FileCredentialsAccessTokenProvider.class.getName())));
+    assertThat(exception).hasMessageThat().contains("not permitted by the configured allowlist");
+    assertThat(NON_ALLOWLISTED_CLINIT_RAN.get()).isFalse();
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceWithEmptyAllowlistBlocksAll() {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                BigQueryUtil.createVerifiedInstance(
+                    FileCredentialsAccessTokenProvider.class.getName(),
+                    AccessTokenProvider.class,
+                    ImmutableSet.of(),
+                    "/tmp/cred.json"));
+    assertThat(exception).hasMessageThat().contains("not permitted by the configured allowlist");
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceWithAllowlistPermitsListedClass() {
+    FileCredentialsAccessTokenProvider provider =
+        (FileCredentialsAccessTokenProvider)
+            BigQueryUtil.createVerifiedInstance(
+                FileCredentialsAccessTokenProvider.class.getName(),
+                AccessTokenProvider.class,
+                ImmutableSet.of(FileCredentialsAccessTokenProvider.class.getName()),
+                "/tmp/cred.json");
+    assertThat(provider.getCredentialsPath()).isEqualTo("/tmp/cred.json");
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceRejectsNonPublicAndAbstractTypes() {
     assertThrows(
         IllegalArgumentException.class,
-        () -> BigQueryUtil.createVerifiedInstance("java.lang.String", Map.class));
+        () ->
+            BigQueryUtil.createVerifiedInstance(
+                PackagePrivateConstructorProvider.class.getName(), AccessTokenProvider.class));
+    IllegalArgumentException nonPublicException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                BigQueryUtil.createVerifiedInstance(
+                    PackagePrivateAccessTokenProvider.class.getName(), AccessTokenProvider.class));
+    assertThat(nonPublicException).hasMessageThat().contains("not a public concrete class");
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryUtil.createVerifiedInstance(
+                AbstractAccessTokenProvider.class.getName(), AccessTokenProvider.class));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryUtil.createVerifiedInstance(
+                AccessTokenProvider.class.getName(), AccessTokenProvider.class));
+  }
+
+  @Test
+  public void testCreateVerifiedInstanceRejectsInvalidClassNamesAndNullArgs() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BigQueryUtil.createVerifiedInstance(" java.lang.String", String.class));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BigQueryUtil.createVerifiedInstance("[Ljava.lang.String;", Object.class));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BigQueryUtil.createVerifiedInstance("com.example.*", AccessTokenProvider.class));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryUtil.createVerifiedInstance(
+                "java.lang.String", String.class, new Object[] {null}));
   }
 
   @Test
@@ -1781,5 +1958,76 @@ public class BigQueryUtilTest {
           .contains("write stream: " + appendSerializationError.getStreamName());
       assertThat(result.getMessage()).endsWith("row errors (append request indexes): {}");
     }
+  }
+
+  @Test
+  public void testSelectMinimalColumnForEmptyProjection() {
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(null)).isEmpty();
+    assertThat(
+            BigQueryUtil.selectMinimalColumnForEmptyProjection(
+                TableInfo.of(
+                    TableId.of("p", "d", "t"), StandardTableDefinition.newBuilder().build())))
+        .isEmpty();
+
+    // Prefers small fixed-size scalar over string/struct/array and skips policy-tagged or dotted
+    // columns.
+    Field policyTaggedBool =
+        Field.newBuilder("restricted_flag", LegacySQLTypeName.BOOLEAN)
+            .setPolicyTags(PolicyTags.newBuilder().setNames(ImmutableList.of("tag1")).build())
+            .build();
+    Field dottedInt = Field.of("dotted.col", LegacySQLTypeName.INTEGER);
+    Field repeatedInt =
+        Field.newBuilder("arr", LegacySQLTypeName.INTEGER).setMode(Mode.REPEATED).build();
+    Field recordField =
+        Field.of("rec", LegacySQLTypeName.RECORD, Field.of("sub", LegacySQLTypeName.INTEGER));
+    Field stringCol = Field.of("payload", LegacySQLTypeName.STRING);
+    Field intCol = Field.of("id", LegacySQLTypeName.INTEGER);
+
+    TableInfo mixedTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(
+                Schema.of(
+                    policyTaggedBool, dottedInt, repeatedInt, recordField, stringCol, intCol)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(mixedTable))
+        .containsExactly("id");
+
+    // Falls back to non-repeated non-fixed scalar when no fixed-size scalar is available.
+    TableInfo stringOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, repeatedInt, stringCol)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(stringOnlyTable))
+        .containsExactly("payload");
+
+    // Falls back to repeated/record column when no non-repeated scalar is available.
+    TableInfo repeatedOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, repeatedInt)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(repeatedOnlyTable))
+        .containsExactly("arr");
+
+    // Returns empty when every column has policy tags or dotted names.
+    TableInfo restrictedOnlyTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(policyTaggedBool, dottedInt)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(restrictedOnlyTable)).isEmpty();
+
+    // Skips RECORD columns that contain a policy-tagged sub-field.
+    Field restrictedRecord = Field.of("restricted_rec", LegacySQLTypeName.RECORD, policyTaggedBool);
+    TableInfo recordsTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"),
+            StandardTableDefinition.of(Schema.of(restrictedRecord, recordField)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(recordsTable))
+        .containsExactly("rec");
+
+    TableInfo onlyRestrictedRecordsTable =
+        TableInfo.of(
+            TableId.of("p", "d", "t"), StandardTableDefinition.of(Schema.of(restrictedRecord)));
+    assertThat(BigQueryUtil.selectMinimalColumnForEmptyProjection(onlyRestrictedRecordsTable))
+        .isEmpty();
   }
 }

@@ -284,17 +284,20 @@ public class SparkFilterUtils {
     if (filter instanceof StringStartsWith) {
       StringStartsWith stringStartsWith = (StringStartsWith) filter;
       return format(
-          "%s LIKE '%s%%'", quote(stringStartsWith.attribute()), escape(stringStartsWith.value()));
+          "%s LIKE '%s%%'",
+          quote(stringStartsWith.attribute()), escapeLikePattern(stringStartsWith.value()));
     }
     if (filter instanceof StringEndsWith) {
       StringEndsWith stringEndsWith = (StringEndsWith) filter;
       return format(
-          "%s LIKE '%%%s'", quote(stringEndsWith.attribute()), escape(stringEndsWith.value()));
+          "%s LIKE '%%%s'",
+          quote(stringEndsWith.attribute()), escapeLikePattern(stringEndsWith.value()));
     }
     if (filter instanceof StringContains) {
       StringContains stringContains = (StringContains) filter;
       return format(
-          "%s LIKE '%%%s%%'", quote(stringContains.attribute()), escape(stringContains.value()));
+          "%s LIKE '%%%s%%'",
+          quote(stringContains.attribute()), escapeLikePattern(stringContains.value()));
     }
 
     throw new IllegalArgumentException(format("Invalid filter: %s", filter));
@@ -349,7 +352,20 @@ public class SparkFilterUtils {
   }
 
   static String escape(String value) {
-    return value.replace("'", "\\'");
+    // Escape backslashes before single quotes and control characters so a trailing backslash
+    // cannot disarm the closing quote in GoogleSQL string literals.
+    return value
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\0", "\\x00");
+  }
+
+  static String escapeLikePattern(String value) {
+    // GoogleSQL unescapes the string literal first, then interprets \, %, and _ as LIKE
+    // metacharacters, so LIKE metacharacters must be escaped before SQL string-literal escaping.
+    return escape(value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"));
   }
 
   // Converting BigQuery field name into the quoted field name for BigQuery SQL
@@ -358,7 +374,18 @@ public class SparkFilterUtils {
   // foo.bar.baz -> `foo`.`bar`.`baz`
   static String quote(String value) {
     return value.contains(".")
-        ? Arrays.stream(value.split("\\.")).collect(Collectors.joining("`.`", "`", "`"))
-        : "`" + value + "`";
+        ? Arrays.stream(value.split("\\.", -1))
+            .map(SparkFilterUtils::escapeIdentifier)
+            .collect(Collectors.joining("`.`", "`", "`"))
+        : "`" + escapeIdentifier(value) + "`";
+  }
+
+  private static String escapeIdentifier(String segment) {
+    return segment
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\0", "\\x00");
   }
 }

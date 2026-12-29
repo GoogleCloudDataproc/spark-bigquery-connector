@@ -30,8 +30,27 @@ import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.bigquery.connector.common.BigQueryUtil;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
+import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.util.Utf8;
 import org.apache.spark.ml.linalg.SQLDataTypes;
+import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.UnsafeProjection;
+import org.apache.spark.sql.catalyst.util.ArrayData;
+import org.apache.spark.sql.catalyst.util.MapData;
 import org.apache.spark.sql.types.*;
 import org.junit.Test;
 
@@ -379,6 +398,27 @@ public class SchemaConverterTest {
                     .build(),
                 Metadata.empty());
     assertThat(field).isEqualTo(Optional.empty());
+  }
+
+  @Test
+  public void testConvertBigQueryMapToSparkMap_afterJavaSerialization() throws Exception {
+    // DataSource V1 reads compute the Spark schema on the executors, from a deserialized copy of
+    // the BigQuery schema.
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+      out.writeObject(getKeyValueRepeatedField());
+    }
+    Field deserialized;
+    try (ObjectInputStream in =
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      deserialized = (Field) in.readObject();
+    }
+    Optional<StructField> fieldOpt =
+        SchemaConverters.from(SCHEMA_CONVERTERS_CONFIGURATION)
+            .convertMap(deserialized, Metadata.empty());
+    assertThat(fieldOpt.isPresent()).isTrue();
+    assertThat(fieldOpt.get().dataType())
+        .isEqualTo(DataTypes.createMapType(DataTypes.LongType, DataTypes.StringType));
   }
 
   @Test
@@ -755,6 +795,198 @@ public class SchemaConverterTest {
     // Default is true
     assertThat(SchemaConvertersConfiguration.from(sparkConfig).getEnableArrowTimestampRebase())
         .isTrue();
+  }
+
+  @Test
+  public void testConvertAvroDecimals() {
+    Schema bqSchema =
+        Schema.of(
+            Field.newBuilder("numeric_10_2", LegacySQLTypeName.NUMERIC)
+                .setPrecision(10L)
+                .setScale(2L)
+                .build(),
+            Field.newBuilder("numeric_10", LegacySQLTypeName.NUMERIC).setPrecision(10L).build(),
+            Field.of("big_numeric", LegacySQLTypeName.BIGNUMERIC),
+            Field.newBuilder("numeric_10_2_array", LegacySQLTypeName.NUMERIC)
+                .setPrecision(10L)
+                .setScale(2L)
+                .setMode(Mode.REPEATED)
+                .build(),
+            Field.newBuilder("big_numeric_38_38_array", LegacySQLTypeName.BIGNUMERIC)
+                .setPrecision(38L)
+                .setScale(38L)
+                .setMode(Mode.REPEATED)
+                .build());
+    org.apache.avro.Schema avroSchema =
+        SchemaBuilder.record("root")
+            .fields()
+            .name("numeric_10_2")
+            .type()
+            .bytesType()
+            .noDefault()
+            .name("numeric_10")
+            .type()
+            .bytesType()
+            .noDefault()
+            .name("big_numeric")
+            .type()
+            .bytesType()
+            .noDefault()
+            .name("numeric_10_2_array")
+            .type()
+            .array()
+            .items()
+            .bytesType()
+            .noDefault()
+            .name("big_numeric_38_38_array")
+            .type()
+            .array()
+            .items()
+            .bytesType()
+            .noDefault()
+            .endRecord();
+    // BigQuery encodes each value with the column's scale: the declared one, 0 when only the
+    // precision is declared, and 38 for an unparameterized BIGNUMERIC.
+    GenericData.Record record = new GenericData.Record(avroSchema);
+    record.put("numeric_10_2", avroDecimal("1.23", 2));
+    record.put("numeric_10", avroDecimal("7", 0));
+    record.put("big_numeric", avroDecimal("1.5", 38));
+    record.put("numeric_10_2_array", Arrays.asList(avroDecimal("1.23", 2), avroDecimal("4.56", 2)));
+    record.put(
+        "big_numeric_38_38_array",
+        Arrays.asList(avroDecimal("0.000001", 38), avroDecimal("0.5", 38)));
+
+    SchemaConverters schemaConverters =
+        SchemaConverters.from(SchemaConvertersConfiguration.of(true, 38, 10));
+    InternalRow row = toUnsafeRow(schemaConverters, bqSchema, record, Optional.empty());
+
+    assertThat(row.getDecimal(0, 10, 2).toJavaBigDecimal()).isEqualTo(new BigDecimal("1.23"));
+    assertThat(row.getDecimal(1, 10, 0).toJavaBigDecimal()).isEqualTo(new BigDecimal("7"));
+    assertThat(row.getDecimal(2, 38, 10).toJavaBigDecimal())
+        .isEqualTo(new BigDecimal("1.5000000000"));
+    ArrayData numerics = row.getArray(3);
+    assertThat(numerics.getDecimal(0, 10, 2).toJavaBigDecimal()).isEqualTo(new BigDecimal("1.23"));
+    assertThat(numerics.getDecimal(1, 10, 2).toJavaBigDecimal()).isEqualTo(new BigDecimal("4.56"));
+    ArrayData bigNumerics = row.getArray(4);
+    assertThat(bigNumerics.isNullAt(0)).isFalse();
+    assertThat(bigNumerics.getDecimal(0, 38, 38).toJavaBigDecimal())
+        .isEqualTo(new BigDecimal("0.000001").setScale(38));
+    assertThat(bigNumerics.getDecimal(1, 38, 38).toJavaBigDecimal())
+        .isEqualTo(new BigDecimal("0.5").setScale(38));
+  }
+
+  private static ByteBuffer avroDecimal(String value, int scale) {
+    return ByteBuffer.wrap(new BigDecimal(value).setScale(scale).unscaledValue().toByteArray());
+  }
+
+  @Test
+  public void testConvertAvroMaps() {
+    Field mapField =
+        Field.newBuilder(
+                "map",
+                LegacySQLTypeName.RECORD,
+                Field.newBuilder("key", LegacySQLTypeName.STRING).setMode(Mode.REQUIRED).build(),
+                Field.of("value", LegacySQLTypeName.INTEGER))
+            .setMode(Mode.REPEATED)
+            .build();
+    Schema bqSchema =
+        Schema.of(
+            mapField,
+            Field.of("struct", LegacySQLTypeName.RECORD, mapField),
+            Field.newBuilder("empty_map", LegacySQLTypeName.RECORD, mapField.getSubFields())
+                .setMode(Mode.REPEATED)
+                .build());
+    org.apache.avro.Schema entrySchema =
+        SchemaBuilder.record("entry")
+            .fields()
+            .requiredString("key")
+            .optionalLong("value")
+            .endRecord();
+    org.apache.avro.Schema structSchema =
+        SchemaBuilder.record("struct")
+            .fields()
+            .name("map")
+            .type()
+            .array()
+            .items(entrySchema)
+            .noDefault()
+            .endRecord();
+    org.apache.avro.Schema avroSchema =
+        SchemaBuilder.record("root")
+            .fields()
+            .name("map")
+            .type()
+            .array()
+            .items(entrySchema)
+            .noDefault()
+            .name("struct")
+            .type(structSchema)
+            .noDefault()
+            .name("empty_map")
+            .type()
+            .array()
+            .items(entrySchema)
+            .noDefault()
+            .endRecord();
+    List<GenericRecord> entries =
+        Arrays.asList(avroMapEntry(entrySchema, "a", 1L), avroMapEntry(entrySchema, "b", null));
+    GenericData.Record struct = new GenericData.Record(structSchema);
+    struct.put("map", entries);
+    GenericData.Record record = new GenericData.Record(avroSchema);
+    record.put("map", entries);
+    record.put("struct", struct);
+    record.put("empty_map", Arrays.asList());
+
+    SchemaConverters schemaConverters = SchemaConverters.from(SCHEMA_CONVERTERS_CONFIGURATION);
+    StructType sparkSchema = schemaConverters.toSpark(bqSchema);
+    Map<String, Long> expected = new LinkedHashMap<>();
+    expected.put("a", 1L);
+    expected.put("b", null);
+    // Without a requested schema, as in DataSource V2 reads, and with the Spark schema of the
+    // table as the requested schema, as in DataSource V1 reads.
+    for (Optional<StructType> requestedSchema :
+        Arrays.asList(Optional.<StructType>empty(), Optional.of(sparkSchema))) {
+      InternalRow row = toUnsafeRow(schemaConverters, bqSchema, record, requestedSchema);
+      assertThat(toJavaMap(row.getMap(0))).containsExactlyEntriesIn(expected).inOrder();
+      assertThat(toJavaMap(row.getStruct(1, 1).getMap(0)))
+          .containsExactlyEntriesIn(expected)
+          .inOrder();
+      assertThat(toJavaMap(row.getMap(2))).isEmpty();
+    }
+  }
+
+  private static GenericRecord avroMapEntry(
+      org.apache.avro.Schema entrySchema, String key, Long value) {
+    GenericData.Record entry = new GenericData.Record(entrySchema);
+    entry.put("key", new Utf8(key));
+    entry.put("value", value);
+    return entry;
+  }
+
+  private static Map<String, Long> toJavaMap(MapData map) {
+    Map<String, Long> result = new LinkedHashMap<>();
+    for (int i = 0; i < map.numElements(); i++) {
+      result.put(
+          map.keyArray().getUTF8String(i).toString(),
+          map.valueArray().isNullAt(i) ? null : map.valueArray().getLong(i));
+    }
+    return result;
+  }
+
+  /**
+   * Converts an Avro record the way the Avro read path does, then copies it into an UnsafeRow as
+   * Spark does, which is where a value that doesn't match the column's Spark type surfaces.
+   */
+  private static InternalRow toUnsafeRow(
+      SchemaConverters schemaConverters,
+      Schema bqSchema,
+      GenericRecord record,
+      Optional<StructType> requestedSchema) {
+    List<String> names =
+        bqSchema.getFields().stream().map(Field::getName).collect(Collectors.toList());
+    InternalRow row =
+        schemaConverters.convertToInternalRow(bqSchema, names, record, requestedSchema);
+    return UnsafeProjection.create(schemaConverters.toSpark(bqSchema)).apply(row);
   }
 
   private StructField simpleStructField(String name, DataType dataType) {

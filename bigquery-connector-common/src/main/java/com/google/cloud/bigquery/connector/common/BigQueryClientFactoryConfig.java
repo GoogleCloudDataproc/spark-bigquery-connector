@@ -29,6 +29,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
 
   private final Optional<String> accessTokenProviderFQCN;
   private final Optional<String> accessTokenProviderConfig;
+  private final Optional<Set<String>> allowedAccessTokenProviders;
   private final Optional<String> credentialsKey;
   private final Optional<String> credentialsFile;
   private final Optional<String> accessToken;
@@ -62,6 +63,7 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   BigQueryClientFactoryConfig(BigQueryConfig bigQueryConfig, long bigQueryJobTimeoutInMinutes) {
     this.accessTokenProviderFQCN = bigQueryConfig.getAccessTokenProviderFQCN();
     this.accessTokenProviderConfig = bigQueryConfig.getAccessTokenProviderConfig();
+    this.allowedAccessTokenProviders = bigQueryConfig.getAllowedAccessTokenProviders();
     this.credentialsKey = bigQueryConfig.getCredentialsKey();
     this.credentialsFile = bigQueryConfig.getCredentialsFile();
     this.accessToken = bigQueryConfig.getAccessToken();
@@ -105,6 +107,11 @@ public class BigQueryClientFactoryConfig implements BigQueryConfig {
   @Override
   public Optional<String> getAccessTokenProviderConfig() {
     return accessTokenProviderConfig;
+  }
+
+  @Override
+  public Optional<Set<String>> getAllowedAccessTokenProviders() {
+    return allowedAccessTokenProviders;
   }
 
   @Override

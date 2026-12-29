@@ -114,7 +114,10 @@ class BigQueryRDDContext implements Serializable {
                       .toSpark(bqSchema));
 
       ReadRowsResponseToInternalRowIteratorConverter converter;
-      if (options.getReadDataFormat().equals(DataFormat.AVRO)) {
+      if (columnsInOrder.length == 0) {
+        converter =
+            ReadRowsResponseToInternalRowIteratorConverter.emptyProjection(Optional.of(tracer));
+      } else if (options.getReadDataFormat().equals(DataFormat.AVRO)) {
         converter =
             ReadRowsResponseToInternalRowIteratorConverter.avro(
                 bqSchema,

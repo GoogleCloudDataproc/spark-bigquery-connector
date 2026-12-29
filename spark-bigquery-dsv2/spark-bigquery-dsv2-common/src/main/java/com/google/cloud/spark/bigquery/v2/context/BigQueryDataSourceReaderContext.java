@@ -188,8 +188,11 @@ public class BigQueryDataSourceReaderContext {
 
   public Stream<InputPartitionContext<InternalRow>> planInputPartitionContexts() {
     if (isEmptySchema()) {
-      // create empty projection
-      return createEmptyProjectionPartitions();
+      if (useOptimizedEmptyProjection()) {
+        // create empty projection using BigQuery SQL COUNT(*)
+        return createEmptyProjectionPartitions();
+      }
+      return createStorageEmptyProjectionPartitions();
     }
 
     ReadSession readSession = readSessionResponse.get().getReadSession();
@@ -205,12 +208,45 @@ public class BigQueryDataSourceReaderContext {
                         selectedFields, readSessionResponse.get(), userProvidedSchema)));
   }
 
+  private boolean useOptimizedEmptyProjection() {
+    // Only use BigQuery SQL COUNT(*) when no raw user-supplied 'filter' option is present,
+    // so raw filter expressions stay strictly on the Storage Read API row_restriction boundary.
+    return isEmptySchema()
+        && readSessionCreatorConfig.isOptimizedEmptyProjection()
+        && !globalFilter.isPresent();
+  }
+
+  private Stream<InputPartitionContext<InternalRow>> createStorageEmptyProjectionPartitions() {
+    logger.debug(
+        "Not using optimized empty projection (optimizedEmptyProjection={}, hasGlobalFilter={})",
+        readSessionCreatorConfig.isOptimizedEmptyProjection(),
+        globalFilter.isPresent());
+    ReadSession readSession = readSessionResponse.get().getReadSession();
+    return readSession.getStreamsList().stream()
+        .map(
+            stream ->
+                new BigQueryInputPartitionContext(
+                    bigQueryReadClientFactory,
+                    stream.getName(),
+                    readSessionCreatorConfig.toReadRowsHelperOptions(),
+                    ReadRowsResponseToInternalRowIteratorConverter.emptyProjection()));
+  }
+
   public Optional<String> getCombinedFilter() {
     return BigQueryUtil.emptyIfNeeded(
         SparkFilterUtils.getCompiledFilter(
             readSessionCreatorConfig.getPushAllFilters(),
             readSessionCreatorConfig.getReadDataFormat(),
             globalFilter,
+            pushedFilters.toArray(new Filter[0])));
+  }
+
+  private Optional<String> getCompiledPushedFilters() {
+    return BigQueryUtil.emptyIfNeeded(
+        SparkFilterUtils.getCompiledFilter(
+            readSessionCreatorConfig.getPushAllFilters(),
+            readSessionCreatorConfig.getReadDataFormat(),
+            Optional.empty(),
             pushedFilters.toArray(new Filter[0])));
   }
 
@@ -340,13 +376,18 @@ public class BigQueryDataSourceReaderContext {
     // structs as top-level selections and uses dotted paths (e.g. "repository.url") only for
     // structs Spark actually pruned. This makes BigQuery return the schema reported by
     // readSchema().
+    // For empty projections (e.g. COUNT(*) with optimizedEmptyProjection=false or a raw filter
+    // option), select a single minimal non-policy-tagged column so Storage Read API does not scan
+    // every column of a wide table just to count rows.
     // See NestedSchemaPruning and b/534631726.
     ImmutableList<String> readSessionSelectedFields =
-        schema
-            .map(
-                effectiveSchema ->
-                    NestedSchemaPruning.toSelectedFieldPaths(fullSchema, effectiveSchema))
-            .orElse(selectedFields);
+        isEmptySchema()
+            ? BigQueryUtil.selectMinimalColumnForEmptyProjection(table)
+            : schema
+                .map(
+                    effectiveSchema ->
+                        NestedSchemaPruning.toSelectedFieldPaths(fullSchema, effectiveSchema))
+                .orElse(selectedFields);
     Optional<String> filter = getCombinedFilter();
     ReadSessionResponse response =
         readSessionCreator.create(tableId, readSessionSelectedFields, filter);
@@ -359,12 +400,17 @@ public class BigQueryDataSourceReaderContext {
   }
 
   Stream<InputPartitionContext<InternalRow>> createEmptyProjectionPartitions() {
-    Optional<String> filter = getCombinedFilter();
+    if (globalFilter.isPresent()) {
+      throw new IllegalStateException(
+          "Optimized empty projection SQL path must not be used with a raw filter option");
+    }
+    readSessionCreator.isInputTableAView(table);
+    Optional<String> filter = getCompiledPushedFilters();
     long rowCount;
     try {
       rowCount =
           bigQueryClient.calculateTableSize(
-              tableId,
+              table,
               filter,
               readSessionCreatorConfig.getSnapshotTimeMillis(),
               options.isUseMetadataStaleRowCountIfPossible());
@@ -376,9 +422,11 @@ public class BigQueryDataSourceReaderContext {
                 "Access denied while running the query job used by the optimized empty"
                     + " projection (e.g. count()) on table %s. This optimization requires the"
                     + " bigquery.jobs.create permission in project %s. Either grant this"
-                    + " permission, or set the useMetadataStaleRowCountIfPossible option to true"
+                    + " permission, set the useMetadataStaleRowCountIfPossible option to true"
                     + " to use the possibly stale row count from the table metadata (only"
-                    + " applies to native tables read without filters or snapshotTimeMillis).",
+                    + " applies to native tables read without filters or snapshotTimeMillis),"
+                    + " or set the optimizedEmptyProjection option to false to read the rows"
+                    + " through the BigQuery Storage Read API instead.",
                 getFullTableName(), bigQueryClient.getProjectId()),
             e);
       }

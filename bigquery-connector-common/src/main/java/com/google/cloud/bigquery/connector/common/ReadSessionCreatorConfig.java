@@ -48,6 +48,7 @@ public class ReadSessionCreatorConfig {
   private final OptionalLong snapshotTimeMillis;
   private final boolean enableArrowTimestampRebase;
   private final ReadRowsChannelSelection readRowsChannelSelection;
+  private final boolean optimizedEmptyProjection;
 
   ReadSessionCreatorConfig(
       boolean viewsEnabled,
@@ -75,6 +76,62 @@ public class ReadSessionCreatorConfig {
       OptionalLong snapshotTimeMillis,
       boolean enableArrowTimestampRebase,
       ReadRowsChannelSelection readRowsChannelSelection) {
+    this(
+        viewsEnabled,
+        materializationProject,
+        materializationDataset,
+        materializationExpirationTimeInMinutes,
+        readDataFormat,
+        maxReadRowsRetries,
+        viewEnabledParamName,
+        maxParallelism,
+        preferredMinParallelism,
+        defaultParallelism,
+        requestEncodedBase,
+        bigQueryStorageGrpcEndpoint,
+        bigQueryHttpEndpoint,
+        backgroundParsingThreads,
+        pushAllFilters,
+        prebufferResponses,
+        streamsPerPartition,
+        arrowCompressionCodec,
+        responseCompressionCodec,
+        traceId,
+        enableReadSessionCaching,
+        readSessionCacheDurationMins,
+        snapshotTimeMillis,
+        enableArrowTimestampRebase,
+        readRowsChannelSelection,
+        true);
+  }
+
+  ReadSessionCreatorConfig(
+      boolean viewsEnabled,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      int materializationExpirationTimeInMinutes,
+      DataFormat readDataFormat,
+      int maxReadRowsRetries,
+      String viewEnabledParamName,
+      OptionalInt maxParallelism,
+      OptionalInt preferredMinParallelism,
+      int defaultParallelism,
+      Optional<String> requestEncodedBase,
+      Optional<String> bigQueryStorageGrpcEndpoint,
+      Optional<String> bigQueryHttpEndpoint,
+      int backgroundParsingThreads,
+      boolean pushAllFilters,
+      int prebufferResponses,
+      int streamsPerPartition,
+      CompressionCodec arrowCompressionCodec,
+      ResponseCompressionCodec responseCompressionCodec,
+      Optional<String> traceId,
+      boolean enableReadSessionCaching,
+      long readSessionCacheDurationMins,
+      OptionalLong snapshotTimeMillis,
+      boolean enableArrowTimestampRebase,
+      ReadRowsChannelSelection readRowsChannelSelection,
+      boolean optimizedEmptyProjection) {
     this.viewsEnabled = viewsEnabled;
     this.viewEnabledParamName = viewEnabledParamName;
     this.materializationProject = materializationProject;
@@ -100,6 +157,7 @@ public class ReadSessionCreatorConfig {
     this.snapshotTimeMillis = snapshotTimeMillis;
     this.enableArrowTimestampRebase = enableArrowTimestampRebase;
     this.readRowsChannelSelection = readRowsChannelSelection;
+    this.optimizedEmptyProjection = optimizedEmptyProjection;
   }
 
   public boolean isViewsEnabled() {
@@ -214,5 +272,9 @@ public class ReadSessionCreatorConfig {
    */
   public ReadRowsChannelSelection getReadRowsChannelSelection() {
     return readRowsChannelSelection;
+  }
+
+  public boolean isOptimizedEmptyProjection() {
+    return optimizedEmptyProjection;
   }
 }

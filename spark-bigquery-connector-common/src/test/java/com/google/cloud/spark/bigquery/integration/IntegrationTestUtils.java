@@ -47,8 +47,6 @@ import com.google.cloud.bigquery.connector.common.BigQueryClient;
 import com.google.cloud.spark.bigquery.SchemaConverters;
 import com.google.cloud.spark.bigquery.SchemaConvertersConfiguration;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.time.Duration;
@@ -56,7 +54,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -70,9 +67,6 @@ import org.slf4j.LoggerFactory;
 public class IntegrationTestUtils {
 
   static Logger logger = LoggerFactory.getLogger(IntegrationTestUtils.class);
-
-  private static Cache<String, TableInfo> destinationTableCache =
-      CacheBuilder.newBuilder().expireAfterWrite(15, TimeUnit.MINUTES).maximumSize(1000).build();
 
   private static final ImmutableSet<String> TRANSIENT_BIGQUERY_REASONS =
       ImmutableSet.of("backendError", "internalError", "rateLimitExceeded");
@@ -193,11 +187,13 @@ public class IntegrationTestUtils {
         getBigquery(location),
         Optional.empty(),
         Optional.empty(),
-        destinationTableCache,
         ImmutableMap.of(),
         SparkBigQueryConfig.DEFAULT_JOB_PRIORITY,
         Optional.empty(),
-        6 * 60);
+        6 * 60,
+        // The test utilities do not materialize queries, so there is nothing to cache.
+        Optional.empty(),
+        0);
   }
 
   public static void createDataset(String dataset) {
