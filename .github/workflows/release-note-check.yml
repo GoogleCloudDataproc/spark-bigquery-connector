@@ -1,0 +1,171 @@
+name: Release Note Check
+
+on:
+  # zizmor: ignore[dangerous-triggers] - Checks out only scripts/ from master (never PR head ref) and validates PR metadata only.
+  pull_request_target:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}'
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  release-note-check:
+    name: Release Note Check
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout release-note validator from master
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: master
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Validate PR release-note block
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { spawnSync } = require('node:child_process');
+
+            const MARKER = '<!-- release-note-check -->';
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+
+            async function findExistingComments() {
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                {
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  per_page: 100,
+                }
+              );
+              return comments.filter(
+                (comment) =>
+                  comment.user &&
+                  comment.user.login === 'github-actions[bot]' &&
+                  typeof comment.body === 'string' &&
+                  comment.body.includes(MARKER)
+              );
+            }
+
+            async function deleteFailureComments() {
+              const existing = await findExistingComments();
+              for (const comment of existing) {
+                await github.rest.issues.deleteComment({
+                  owner,
+                  repo,
+                  comment_id: comment.id,
+                });
+              }
+            }
+
+            async function upsertFailureComment(errors) {
+              const errorList = errors.map((err) => `* ${err}`).join('\n');
+              const body = [
+                MARKER,
+                '### Release note check failed',
+                '',
+                errorList,
+                '',
+                'Add a fenced `release-note` block to the PR description (do not edit `CHANGES.md` in feature PRs).',
+                '',
+                'Example:',
+                '````markdown',
+                '```release-note',
+                'Add support for reading BigQuery JSON columns as Spark StringType.',
+                '```',
+                '````',
+                '',
+                'Or, if this change does not affect end users:',
+                '````markdown',
+                '```release-note',
+                'NONE - test-only change covering timestamp edge cases',
+                '```',
+                '````',
+              ].join('\n');
+
+              const existing = await findExistingComments();
+              if (existing.length > 0) {
+                const [primary, ...duplicates] = existing;
+                if (primary.body !== body) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: primary.id,
+                    body,
+                  });
+                }
+                for (const dup of duplicates) {
+                  await github.rest.issues.deleteComment({
+                    owner,
+                    repo,
+                    comment_id: dup.id,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  body,
+                });
+              }
+            }
+
+            const headRepo = (
+              (pr.head && pr.head.repo && pr.head.repo.full_name) ||
+              ''
+            ).toLowerCase();
+            const baseRepo = `${owner}/${repo}`.toLowerCase();
+            const validatorInput = JSON.stringify({
+              body: pr.body || '',
+              author: (pr.user && pr.user.login) || '',
+              head_ref: (pr.head && pr.head.ref) || '',
+              is_cross_repository: headRepo !== baseRepo,
+              labels: (pr.labels || []).map((label) => label.name || ''),
+            });
+
+            const proc = spawnSync(
+              'python3',
+              ['scripts/collect_release_notes.py', '--check', '--json-input'],
+              { input: validatorInput, encoding: 'utf8' }
+            );
+            if (proc.error) {
+              throw proc.error;
+            }
+            if (proc.status !== 0 && proc.status !== 1) {
+              throw new Error(
+                `release-note validator exited with ${proc.status}: ${proc.stderr}`
+              );
+            }
+
+            const result = JSON.parse(proc.stdout);
+            if (!result.ok) {
+              await upsertFailureComment(result.errors);
+              core.setFailed(
+                `Release note check failed: ${result.errors.join(' ')}`
+              );
+              return;
+            }
+
+            await deleteFailureComments();
+            if (result.exempt_reason) {
+              core.info(`Exempt from release-note check: ${result.exempt_reason}.`);
+            } else {
+              core.info('Valid release-note block found.');
+            }

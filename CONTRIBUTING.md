@@ -22,6 +22,44 @@ use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
 information on using pull requests.
 
+## Release notes
+
+Do not edit `CHANGES.md` in feature or bug-fix pull requests. Instead, include
+a fenced `release-note` block in the pull request description (pre-populated by
+`.github/PULL_REQUEST_TEMPLATE.md`). Maintainers run
+`scripts/collect_release_notes.py` before each release to collect these blocks
+into `CHANGES.md`.
+
+Write a 1–3 line user-facing summary without a leading bullet or PR number:
+
+````markdown
+```release-note
+Add support for reading BigQuery JSON columns as Spark StringType.
+```
+````
+
+For multi-line entries, use indented `*` sub-bullets:
+
+````markdown
+```release-note
+Upgrade bundled Netty dependency to 4.2.x to address CVEs:
+  * Restores NioSocketChannel as the default transport.
+  * Drops unused native transport binaries from shaded JARs.
+```
+````
+
+For changes that do not affect end users (such as test-only changes, internal
+refactors, or typo fixes), write `NONE - <reason>`:
+
+````markdown
+```release-note
+NONE - test-only change covering timestamp edge cases
+```
+````
+
+Do not include blank lines or `## ` headings inside the `release-note` block;
+the release pipeline strips blank lines and stops extracting at `## `.
+
 ## Community Guidelines
 
 This project follows [Google's Open Source Community
