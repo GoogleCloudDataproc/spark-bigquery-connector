@@ -126,8 +126,7 @@ final class ReadRowsThroughputStats {
           streamKey,
           hasValidFinalRate
               ? OptionalDouble.of(finalWindowRate.getAsDouble())
-              : OptionalDouble.empty(),
-          ticker.read());
+              : OptionalDouble.empty());
     }
   }
 
@@ -154,7 +153,7 @@ final class ReadRowsThroughputStats {
     if (session == null) {
       return Double.NaN;
     }
-    return session.medianExcluding(streamKey, ticker.read());
+    return session.medianExcluding(streamKey);
   }
 
   @VisibleForTesting
@@ -196,8 +195,7 @@ final class ReadRowsThroughputStats {
       activeRates.put(streamKey, bytesPerSecond);
     }
 
-    synchronized void markFinished(
-        Object streamKey, OptionalDouble finalWindowRate, long nowNanos) {
+    synchronized void markFinished(Object streamKey, OptionalDouble finalWindowRate) {
       Double previousRate = activeRates.remove(streamKey);
       Double rateToRetain =
           finalWindowRate.isPresent()
@@ -206,6 +204,7 @@ final class ReadRowsThroughputStats {
       if (rateToRetain == null || finishedRetentionNanos == 0) {
         return;
       }
+      long nowNanos = ticker.read();
       pruneExpiredFinished(nowNanos);
       while (finishedSamples.size() >= maxFinishedPerSession) {
         finishedSamples.removeFirst();
@@ -217,8 +216,8 @@ final class ReadRowsThroughputStats {
       activeRates.remove(streamKey);
     }
 
-    synchronized double medianExcluding(Object streamKey, long nowNanos) {
-      pruneExpiredFinished(nowNanos);
+    synchronized double medianExcluding(Object streamKey) {
+      pruneExpiredFinished(ticker.read());
       List<Double> samples = new ArrayList<>(activeRates.size() + finishedSamples.size());
       for (Map.Entry<Object, Double> entry : activeRates.entrySet()) {
         if (!entry.getKey().equals(streamKey)) {

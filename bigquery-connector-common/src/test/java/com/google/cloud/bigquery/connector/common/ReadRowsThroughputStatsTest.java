@@ -26,7 +26,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.Test;
 
 public class ReadRowsThroughputStatsTest {
@@ -230,5 +233,95 @@ public class ReadRowsThroughputStatsTest {
     }
     // Finished samples remain available after all active streams are removed.
     assertThat(stats.medianExcluding(SESSION_A, new Object())).isWithin(1e-6).of(50_000_000.0);
+  }
+
+  @Test(timeout = 30_000)
+  public void concurrentMarkFinishedKeepsSampleTimestampsMonotonicUnderLock() throws Exception {
+    long retentionNanos = TimeUnit.SECONDS.toNanos(60);
+    AtomicLong clock = new AtomicLong(0);
+    CountDownLatch thread1InMarkFinishedTicker = new CountDownLatch(1);
+    CountDownLatch thread2Done = new CountDownLatch(1);
+    AtomicBoolean pausedOnce = new AtomicBoolean(false);
+    AtomicReference<Thread> thread2Ref = new AtomicReference<>();
+
+    Ticker coordinatingTicker =
+        new Ticker() {
+          @Override
+          public long read() {
+            if (isCalledFromMarkFinished()) {
+              long now = clock.getAndAdd(TimeUnit.SECONDS.toNanos(10));
+              if (pausedOnce.compareAndSet(false, true)) {
+                thread1InMarkFinishedTicker.countDown();
+                // Wait until thread 2 either blocks on SessionStats's monitor (expected when
+                // ticker.read() runs under the monitor) or finishes markFinished out of order.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (System.nanoTime() < deadline && thread2Done.getCount() > 0) {
+                  Thread t2 = thread2Ref.get();
+                  if (t2 != null && t2.getState() == Thread.State.BLOCKED) {
+                    break;
+                  }
+                  LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                }
+              }
+              return now;
+            }
+            return clock.get();
+          }
+
+          private boolean isCalledFromMarkFinished() {
+            StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+            for (int i = 0; i < stack.length - 1; i++) {
+              if (stack[i].getClassName().equals(getClass().getName())
+                  && "read".equals(stack[i].getMethodName())) {
+                StackTraceElement caller = stack[i + 1];
+                return "markFinished".equals(caller.getMethodName())
+                    && caller.getClassName().startsWith(ReadRowsThroughputStats.class.getName());
+              }
+            }
+            return false;
+          }
+        };
+
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            coordinatingTicker,
+            retentionNanos,
+            /* maxSessions= */ 16,
+            /* maxActivePerSession= */ 16,
+            /* maxFinishedPerSession= */ 16,
+            TimeUnit.MINUTES.toNanos(10));
+    // Pre-create SESSION_A so concurrent markFinished calls contend only on SessionStats's monitor.
+    Object warmup = new Object();
+    stats.recordActive(SESSION_A, warmup, 1.0);
+    stats.remove(SESSION_A, warmup);
+
+    Thread thread1 =
+        new Thread(
+            () -> stats.markFinished(SESSION_A, new Object(), OptionalDouble.of(100_000_000.0)));
+    thread1.setDaemon(true);
+    Thread thread2 =
+        new Thread(
+            () -> {
+              try {
+                thread1InMarkFinishedTicker.await(5, TimeUnit.SECONDS);
+                stats.markFinished(SESSION_A, new Object(), OptionalDouble.of(200_000_000.0));
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              } finally {
+                thread2Done.countDown();
+              }
+            });
+    thread2.setDaemon(true);
+    thread2Ref.set(thread2);
+    thread2.start();
+    thread1.start();
+    thread1.join(5_000);
+    thread2.join(5_000);
+    assertThat(thread1.isAlive()).isFalse();
+    assertThat(thread2.isAlive()).isFalse();
+
+    // Advance so thread 1's sample (t = 0) has expired while thread 2's sample (t = 10 s) has not.
+    clock.set(retentionNanos);
+    assertThat(stats.medianExcluding(SESSION_A, new Object())).isWithin(1e-6).of(200_000_000.0);
   }
 }

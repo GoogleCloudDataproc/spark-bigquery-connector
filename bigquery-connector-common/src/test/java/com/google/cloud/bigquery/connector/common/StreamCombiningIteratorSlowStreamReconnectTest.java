@@ -62,11 +62,14 @@ import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -152,16 +155,28 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
 
   @After
   public void tearDown() throws Exception {
-    iterators.forEach(StreamCombiningIterator::cancel);
-    service.stop();
-    client.close();
-    client.awaitTermination(5, TimeUnit.SECONDS);
-    for (BigQueryReadClient extra : extraClients) {
-      extra.close();
-      extra.awaitTermination(5, TimeUnit.SECONDS);
+    try {
+      // Cancel iterators on a bounded daemon thread so a deadlocked test still tears down cleanly.
+      Thread canceller =
+          newDaemonThread(
+              () -> {
+                for (StreamCombiningIterator iterator : iterators) {
+                  iterator.cancel();
+                }
+              });
+      canceller.start();
+      canceller.join(2_000);
+    } finally {
+      service.stop();
+      client.close();
+      client.awaitTermination(5, TimeUnit.SECONDS);
+      for (BigQueryReadClient extra : extraClients) {
+        extra.close();
+        extra.awaitTermination(5, TimeUnit.SECONDS);
+      }
+      server.shutdownNow();
+      server.awaitTermination(5, TimeUnit.SECONDS);
     }
-    server.shutdownNow();
-    server.awaitTermination(5, TimeUnit.SECONDS);
   }
 
   @Test(timeout = 60_000)
@@ -743,6 +758,203 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
   }
 
   @Test(timeout = 30_000)
+  public void onStartDoesNotDeadlockWithConcurrentConsumerRequest() throws Exception {
+    FakeTicker ticker = new FakeTicker();
+    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+    CountDownLatch inOnStart = new CountDownLatch(1);
+    AtomicReference<Thread> consumerThreadRef = new AtomicReference<>();
+    AtomicReference<Throwable> threadError = new AtomicReference<>();
+    // Call #2 invokes onStart synchronously (like ReadRowsAttemptCallable.start() in production).
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+        new ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>() {
+          @Override
+          public void call(
+              ReadRowsRequest request,
+              ResponseObserver<ReadRowsResponse> observer,
+              ApiCallContext context) {
+            ScriptedCall call =
+                new ScriptedCall(
+                    request, observer, ((GrpcCallContext) context).getChannelAffinity());
+            calls.add(call);
+            if (calls.size() == 2) {
+              call.controller.onDisableAutoInboundFlowControl =
+                  () -> {
+                    inOnStart.countDown();
+                    // Wait until the consumer thread holds Observer.this and blocks on
+                    // controllerLock inside Observer.request().
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (System.nanoTime() < deadline) {
+                      Thread consumer = consumerThreadRef.get();
+                      if (consumer != null && consumer.getState() == Thread.State.BLOCKED) {
+                        return;
+                      }
+                      LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                    }
+                  };
+              observer.onStart(call.controller);
+            }
+          }
+        };
+
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    stats.recordActive(SESSION_A, new Object(), 500_000_000.0);
+    SlowStreamReconnectConfig config = scriptedConfig(stats, ticker, /* maxReconnects= */ 1);
+
+    StreamCombiningIterator iterator =
+        new StreamCombiningIterator(
+            () -> scriptedCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "0")),
+            /* bufferEntriesPerStream= */ 1,
+            /* numRetries= */ 0,
+            Optional.of(selector),
+            Optional.of(config));
+    ScriptedCall first = calls.get(0);
+    first.observer.onStart(first.controller);
+
+    List<Long> startRows = new ArrayList<>();
+    first.observer.onResponse(FakeReadService.response(0));
+    startRows.add((long) iterator.next().getStats().getProgress().getAtResponseStart());
+    ticker.advanceSeconds(5);
+    first.observer.onResponse(FakeReadService.response(10));
+    startRows.add((long) iterator.next().getStats().getProgress().getAtResponseStart());
+    ticker.advanceSeconds(5);
+
+    Thread consumerThread =
+        newDaemonThread(
+            () -> {
+              try {
+                assertThat(inOnStart.await(5, TimeUnit.SECONDS)).isTrue();
+                ReadRowsResponse response = iterator.next();
+                startRows.add((long) response.getStats().getProgress().getAtResponseStart());
+              } catch (Throwable t) {
+                threadError.compareAndSet(null, t);
+              }
+            });
+    consumerThreadRef.set(consumerThread);
+    Thread reconnectThread =
+        newDaemonThread(
+            () -> {
+              try {
+                first.observer.onResponse(FakeReadService.response(20));
+              } catch (Throwable t) {
+                threadError.compareAndSet(null, t);
+              }
+            });
+    consumerThread.start();
+    reconnectThread.start();
+    reconnectThread.join(2_000);
+    consumerThread.join(2_000);
+
+    assertThat(reconnectThread.isAlive()).isFalse();
+    assertThat(consumerThread.isAlive()).isFalse();
+    iterators.add(iterator);
+    assertThat(threadError.get()).isNull();
+    assertThat(calls).hasSize(2);
+
+    ScriptedCall second = calls.get(1);
+    assertThat(second.controller.requested).isEqualTo(1);
+    second.observer.onResponse(FakeReadService.response(30));
+    second.observer.onComplete();
+    startRows.addAll(readAllStartRows(iterator, 0));
+    assertThat(startRows).isEqualTo(expectedStartRows(4));
+  }
+
+  @Test(timeout = 30_000)
+  public void cancelRacingWithWindowPublishLeavesNoActiveStatsEntry() throws Exception {
+    // Runs both a deterministic contention interleaving (cancel queued on controllerLock while
+    // onResponse exits controllerLock) and repeated concurrent cancel-vs-onResponse races to
+    // verify no active stats entry leaks after cancellation.
+    for (int iteration = 0; iteration < 200; iteration++) {
+      FakeTicker baseTicker = new FakeTicker();
+      AtomicReference<StreamCombiningIterator> iteratorRef = new AtomicReference<>();
+      AtomicReference<Thread> cancelThreadRef = new AtomicReference<>();
+      AtomicInteger reads = new AtomicInteger();
+      boolean triggerFromTicker = (iteration % 2 == 0);
+      Ticker ticker =
+          new Ticker() {
+            @Override
+            public long read() {
+              long value = baseTicker.read();
+              // On the 3rd response's ticker read (closing the 10 s window), queue cancel() on
+              // controllerLock so it contends directly with maybeReconnect.
+              if (triggerFromTicker && reads.incrementAndGet() == 4) {
+                Thread cancelThread = newDaemonThread(() -> iteratorRef.get().cancel());
+                cancelThreadRef.set(cancelThread);
+                cancelThread.start();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (System.nanoTime() < deadline
+                    && cancelThread.getState() != Thread.State.BLOCKED
+                    && cancelThread.isAlive()) {
+                  LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(100));
+                }
+              }
+              return value;
+            }
+          };
+
+      List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+      ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+          newScriptedCallable(calls);
+      ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, baseTicker);
+      ReadRowsThroughputStats stats =
+          new ReadRowsThroughputStats(
+              baseTicker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+      SlowStreamReconnectConfig config = scriptedConfig(stats, ticker, /* maxReconnects= */ 1);
+
+      StreamCombiningIterator iterator =
+          new StreamCombiningIterator(
+              () -> scriptedCallable,
+              ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "0")),
+              /* bufferEntriesPerStream= */ 4,
+              /* numRetries= */ 0,
+              Optional.of(selector),
+              Optional.of(config));
+      iteratorRef.set(iterator);
+      ScriptedCall first = calls.get(0);
+      first.observer.onStart(first.controller);
+
+      first.observer.onResponse(FakeReadService.response(0));
+      baseTicker.advanceSeconds(5);
+      first.observer.onResponse(FakeReadService.response(10));
+      baseTicker.advanceSeconds(5);
+
+      if (triggerFromTicker) {
+        first.observer.onResponse(FakeReadService.response(20));
+        Thread cancelThread = cancelThreadRef.get();
+        assertThat(cancelThread).isNotNull();
+        cancelThread.join(5_000);
+        assertThat(cancelThread.isAlive()).isFalse();
+      } else {
+        // Consume the first two buffered responses so hasNext() wakes immediately on the 3rd
+        // response right before maybeReconnect runs.
+        assertThat(iterator.hasNext()).isTrue();
+        iterator.next();
+        assertThat(iterator.hasNext()).isTrue();
+        iterator.next();
+        CountDownLatch consumerReady = new CountDownLatch(1);
+        Thread cancelOnResponse =
+            newDaemonThread(
+                () -> {
+                  consumerReady.countDown();
+                  if (iterator.hasNext()) {
+                    iterator.cancel();
+                  }
+                });
+        cancelOnResponse.start();
+        assertThat(consumerReady.await(5, TimeUnit.SECONDS)).isTrue();
+        first.observer.onResponse(FakeReadService.response(20));
+        cancelOnResponse.join(5_000);
+        assertThat(cancelOnResponse.isAlive()).isFalse();
+      }
+
+      assertThat(stats.medianExcluding(SESSION_A, new Object())).isNaN();
+    }
+  }
+
+  @Test(timeout = 30_000)
   public void readRowsHelperUsesThroughputStatsOnlyWhenSlowStreamReconnectIsEnabled()
       throws Exception {
     ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
@@ -856,6 +1068,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
   private static final class ScriptedController implements StreamController {
     volatile int requested;
     volatile boolean cancelled;
+    volatile Runnable onDisableAutoInboundFlowControl;
 
     @Override
     public void cancel() {
@@ -863,7 +1076,13 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     }
 
     @Override
-    public void disableAutoInboundFlowControl() {}
+    public void disableAutoInboundFlowControl() {
+      // No-op unless a test registers a hook to synchronize with onStart.
+      Runnable hook = onDisableAutoInboundFlowControl;
+      if (hook != null) {
+        hook.run();
+      }
+    }
 
     @Override
     public void request(int count) {
@@ -923,9 +1142,15 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     return iterator;
   }
 
+  private static Thread newDaemonThread(Runnable runnable) {
+    Thread thread = new Thread(runnable);
+    thread.setDaemon(true);
+    return thread;
+  }
+
   private static Thread startReader(StreamCombiningIterator iterator) {
     Thread thread =
-        new Thread(
+        newDaemonThread(
             () -> {
               try {
                 while (iterator.hasNext()) {
@@ -935,7 +1160,6 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
                 // Cancelled at the end of the test.
               }
             });
-    thread.setDaemon(true);
     thread.start();
     return thread;
   }
@@ -991,7 +1215,9 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     volatile long fastDelayMillis = FAST_DELAY_MILLIS;
     private final Set<Integer> slowChannels = ConcurrentHashMap.newKeySet();
     private final Map<String, List<Attempt>> attemptsByStream = new ConcurrentHashMap<>();
-    private final ExecutorService senders = Executors.newCachedThreadPool();
+    private final ExecutorService senders =
+        Executors.newCachedThreadPool(
+            StreamCombiningIteratorSlowStreamReconnectTest::newDaemonThread);
 
     @Override
     public void readRows(

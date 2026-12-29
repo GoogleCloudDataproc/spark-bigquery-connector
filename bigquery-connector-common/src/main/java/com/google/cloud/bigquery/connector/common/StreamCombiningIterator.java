@@ -615,6 +615,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     // The ReadRows request.  Uses a builder so offset can easily be set for retry.
     ReadRowsRequest.Builder builder;
     private final Optional<String> sessionId;
+    // Key used in ReadRowsThroughputStats so stats entries do not retain Observer or the iterator.
+    private final Object statsKey = new Object();
 
     // The channel acquired from channelSelector for the current call, or NO_CHANNEL.
     final AtomicInteger channel = new AtomicInteger(NO_CHANNEL);
@@ -732,6 +734,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       long bytes;
       int responsesInWindow;
       boolean throttled;
+      double waitFraction = 0.0;
+      double bytesPerSecond = 0.0;
       synchronized (controllerLock) {
         if (currentAttempt != attempt || !windowStarted) {
           return;
@@ -745,6 +749,12 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         responsesInWindow = windowResponses;
         throttled = windowThrottled;
         startWindow(now);
+        if (!throttled && responsesInWindow >= config.minResponses && waitNanos > 0) {
+          waitFraction = (double) waitNanos / elapsed;
+          bytesPerSecond = bytes * 1e9 / waitNanos;
+          double measuredRate = bytesPerSecond;
+          sessionId.ifPresent(id -> config.stats.recordActive(id, statsKey, measuredRate));
+        }
       }
       if (throttled) {
         log.debug(
@@ -761,11 +771,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
             TimeUnit.NANOSECONDS.toMillis(waitNanos));
         return;
       }
-      double waitFraction = (double) waitNanos / elapsed;
-      double bytesPerSecond = bytes * 1e9 / waitNanos;
-      sessionId.ifPresent(id -> config.stats.recordActive(id, this, bytesPerSecond));
       double reference =
-          sessionId.map(id -> config.stats.medianExcluding(id, this)).orElse(Double.NaN);
+          sessionId.map(id -> config.stats.medianExcluding(id, statsKey)).orElse(Double.NaN);
       boolean slow =
           waitFraction >= config.minWaitFraction
               && bytesPerSecond < config.slowBytesPerSecond
@@ -812,10 +819,10 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           // counting them, matching the error-retry path.
           enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
           resetWindowState();
+          removeActiveStats();
         }
         reconnects++;
         int slowChannel = attempt.channel;
-        removeActiveStats();
         if (slowChannel != NO_CHANNEL) {
           channelSelector.ifPresent(
               selector -> selector.putOnCooldown(slowChannel, config.channelCooldownNanos));
@@ -868,10 +875,12 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           // stay above the refill threshold and nothing would be requested from the new stream.
           enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
           resetWindowState();
-          // Regiest one more because request always decrements.
+          // Register one more because request always decrements.
           enqueuedCount.incrementAndGet();
-          request();
         }
+        // Call request() outside controllerLock so lock order stays lock -> Observer.this ->
+        // controllerLock, matching the consumer thread's next() -> observer.request().
+        request();
       }
     }
 
@@ -886,8 +895,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
             currentAttempt = null;
             controller = null;
             resetWindowState();
+            removeActiveStats();
           }
-          removeActiveStats();
           builder.setOffset(readRowsCount);
           retries++;
           try {
@@ -899,9 +908,9 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           synchronized (controllerLock) {
             currentAttempt = null;
             controller = null;
+            removeActiveStats();
           }
           releaseChannel();
-          removeActiveStats();
           if (BigQueryUtil.isReadSessionExpired(t)) {
             RuntimeException runtimeException =
                 new RuntimeException(
@@ -927,37 +936,36 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         synchronized (controllerLock) {
           currentAttempt = null;
           controller = null;
+          recordCompletedStats();
         }
         releaseChannel();
-        recordCompletedStats();
         observersLeft.decrementAndGet();
         maybeFinished();
       }
     }
 
+    // Called with controllerLock held.
     private void recordCompletedStats() {
       if (!slowStreamReconnect.isPresent() || !sessionId.isPresent()) {
         return;
       }
       SlowStreamReconnectConfig config = slowStreamReconnect.get();
       OptionalDouble finalWindowRate = OptionalDouble.empty();
-      synchronized (controllerLock) {
-        if (windowStarted
-            && !windowThrottled
-            && windowResponses >= config.minResponses
-            && windowWaitNanos >= config.minCompletedStreamWaitNanos) {
-          double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
-          if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
-            finalWindowRate = OptionalDouble.of(bytesPerSecond);
-          }
+      if (windowStarted
+          && !windowThrottled
+          && windowResponses >= config.minResponses
+          && windowWaitNanos >= config.minCompletedStreamWaitNanos) {
+        double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
+        if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
+          finalWindowRate = OptionalDouble.of(bytesPerSecond);
         }
       }
-      config.stats.markFinished(sessionId.get(), this, finalWindowRate);
+      config.stats.markFinished(sessionId.get(), statsKey, finalWindowRate);
     }
 
     private void removeActiveStats() {
       if (slowStreamReconnect.isPresent() && sessionId.isPresent()) {
-        slowStreamReconnect.get().stats.remove(sessionId.get(), this);
+        slowStreamReconnect.get().stats.remove(sessionId.get(), statsKey);
       }
     }
 
@@ -1026,9 +1034,9 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           }
           controller = null;
         }
+        removeActiveStats();
       }
       releaseChannel();
-      removeActiveStats();
     }
 
     /** Observer of one ReadRows call of this stream. Drops its callbacks once it is stale. */
