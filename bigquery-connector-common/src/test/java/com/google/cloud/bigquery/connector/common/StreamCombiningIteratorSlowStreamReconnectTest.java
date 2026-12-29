@@ -16,7 +16,6 @@
 package com.google.cloud.bigquery.connector.common;
 
 import static com.google.common.truth.Truth.assertThat;
-import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -676,102 +675,6 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     assertThat(calls).hasSize(1);
     first.observer.onComplete();
     assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(3));
-  }
-
-  @Test(timeout = 30_000)
-  public void channelErrorPutsChannelOnCooldownAndExcludesItOnRetry() throws Exception {
-    FakeTicker ticker = new FakeTicker();
-    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
-    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
-        newScriptedCallable(calls);
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
-    // Channels 0 and 1 are busy so the stream starts on channel 2.
-    selector.acquire();
-    selector.acquire();
-
-    StreamCombiningIterator iterator =
-        new StreamCombiningIterator(
-            () -> scriptedCallable,
-            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "0")),
-            4,
-            /* numRetries= */ 1,
-            Optional.of(selector),
-            Optional.empty());
-    iterators.add(iterator);
-    ScriptedCall first = calls.get(0);
-    assertThat(first.channel).isEqualTo(2);
-    first.observer.onStart(first.controller);
-
-    // Retryable INTERNAL error puts channel 2 on cooldown and retries on a different channel even
-    // though channel 2 has 0 active streams after release.
-    first.observer.onError(
-        Status.INTERNAL
-            .withDescription("Connection closed with unknown cause")
-            .asRuntimeException());
-
-    assertThat(calls).hasSize(2);
-    ScriptedCall retry = calls.get(1);
-    assertThat(retry.channel).isNotEqualTo(2);
-    assertThat(selector.isCoolingDown(2)).isTrue();
-    retry.observer.onStart(retry.controller);
-    retry.observer.onResponse(FakeReadService.response(0));
-    retry.observer.onComplete();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(1));
-
-    // Terminal UNAVAILABLE also puts its channel on cooldown so subsequent streams avoid it.
-    ReadRowsChannelSelector selectorUnavailable = new ReadRowsChannelSelector(POOL_SIZE, ticker);
-    calls.clear();
-    StreamCombiningIterator unavailable =
-        new StreamCombiningIterator(
-            () -> scriptedCallable,
-            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "1")),
-            1,
-            0,
-            Optional.of(selectorUnavailable),
-            Optional.empty());
-    iterators.add(unavailable);
-    ScriptedCall unavailableCall = calls.get(0);
-    unavailableCall.observer.onStart(unavailableCall.controller);
-    unavailableCall.observer.onError(Status.UNAVAILABLE.asRuntimeException());
-    assertThrows(RuntimeException.class, unavailable::hasNext);
-    assertThat(selectorUnavailable.isCoolingDown(unavailableCall.channel)).isTrue();
-
-    // Terminal DEADLINE_EXCEEDED also puts its channel on cooldown.
-    ReadRowsChannelSelector selectorDeadline = new ReadRowsChannelSelector(POOL_SIZE, ticker);
-    calls.clear();
-    StreamCombiningIterator deadline =
-        new StreamCombiningIterator(
-            () -> scriptedCallable,
-            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "2")),
-            1,
-            0,
-            Optional.of(selectorDeadline),
-            Optional.empty());
-    iterators.add(deadline);
-    ScriptedCall deadlineCall = calls.get(0);
-    deadlineCall.observer.onStart(deadlineCall.controller);
-    deadlineCall.observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
-    assertThrows(RuntimeException.class, deadline::hasNext);
-    assertThat(selectorDeadline.isCoolingDown(deadlineCall.channel)).isTrue();
-
-    // A non-channel error (INVALID_ARGUMENT) does not put the channel on cooldown.
-    ReadRowsChannelSelector selectorBadArg = new ReadRowsChannelSelector(POOL_SIZE, ticker);
-    calls.clear();
-    StreamCombiningIterator failing =
-        new StreamCombiningIterator(
-            () -> scriptedCallable,
-            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "3")),
-            1,
-            0,
-            Optional.of(selectorBadArg),
-            Optional.empty());
-    iterators.add(failing);
-    ScriptedCall badArgCall = calls.get(0);
-    badArgCall.observer.onStart(badArgCall.controller);
-    badArgCall.observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
-
-    assertThrows(RuntimeException.class, failing::hasNext);
-    assertThat(selectorBadArg.isCoolingDown(badArgCall.channel)).isFalse();
   }
 
   @Test(timeout = 30_000)

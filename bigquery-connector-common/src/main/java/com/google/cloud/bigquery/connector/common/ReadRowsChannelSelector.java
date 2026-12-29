@@ -34,10 +34,10 @@ import org.slf4j.LoggerFactory;
  * channels. Ties are broken by rotating the starting channel, so that equally loaded channels are
  * used evenly.
  *
- * <p>Channels that are slow or encounter connection errors can be placed on a temporary cooldown
- * via {@link #putOnCooldown(int, long)}. While a channel is cooling down, {@link #acquire()} and
- * {@link #acquireExcluding(int)} avoid it even if it has fewer active streams than other channels,
- * falling back to plain least-loaded selection if every eligible channel is cooling down.
+ * <p>Slow channels can be placed on a temporary cooldown via {@link #putOnCooldown(int, long)}.
+ * While a channel is cooling down, {@link #acquire()} and {@link #acquireExcluding(int)} avoid it
+ * even if it has fewer active streams than other channels, falling back to plain least-loaded
+ * selection if every eligible channel is cooling down.
  *
  * <p>This applies to long-lived streams regardless of the transport or of what makes a connection
  * slow (network path, proxy, or server), since it limits the number of streams that a single slow
@@ -85,7 +85,7 @@ public class ReadRowsChannelSelector {
 
   /**
    * Like {@link #acquire()}, but never returns {@code excluded} unless it is the only channel in
-   * the pool. Used to move a stream off its current connection on reconnect or retry.
+   * the pool. Used to move a stream off its current connection on reconnect.
    */
   public synchronized int acquireExcluding(int excluded) {
     Preconditions.checkElementIndex(excluded, activeStreams.length, "excluded");
