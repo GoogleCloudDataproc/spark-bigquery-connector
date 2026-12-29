@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.api.client.http.HttpTransport;
@@ -26,6 +27,7 @@ import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.Job;
 import com.google.cloud.bigquery.JobInfo;
 import com.google.cloud.bigquery.JobStatus;
@@ -33,6 +35,7 @@ import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.QueryJobConfiguration.Priority;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.Schema;
+import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.Table;
 import com.google.cloud.bigquery.TableId;
@@ -54,6 +57,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class BigQueryClientTest {
 
@@ -114,6 +118,45 @@ public class BigQueryClientTest {
 
   private static final TableInfo TABLE =
       TableInfo.of(TableId.of("p", "d", "t"), StandardTableDefinition.of(Schema.of()));
+
+  @Test
+  public void testCreateTableWithTableInfo() {
+    BigQuery bigQuery = mockBigQuery("p", Optional.empty());
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 0);
+    TableInfo tableInfo = TABLE.toBuilder().setDescription("Orders by region").build();
+    Table created = mockTable(tableInfo.getTableId());
+    when(bigQuery.create(any(TableInfo.class))).thenReturn(created);
+
+    assertThat(client.createTable(tableInfo)).isSameInstanceAs(created);
+    verify(bigQuery).create(tableInfo);
+  }
+
+  @Test
+  public void testCreateTableWithOptions() {
+    BigQuery bigQuery = mockBigQuery("p", Optional.empty());
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 0);
+    TableId tableId = TABLE.getTableId();
+    Schema schema = Schema.of(Field.of("region", StandardSQLTypeName.STRING));
+    BigQueryClient.CreateTableOptions options =
+        BigQueryClient.CreateTableOptions.of(
+            Optional.of("key"),
+            ImmutableMap.of("source", "spark"),
+            Optional.of(ImmutableList.of("region")));
+    Table created = mockTable(tableId);
+    when(bigQuery.create(any(TableInfo.class))).thenReturn(created);
+
+    assertThat(client.createTable(tableId, schema, options)).isSameInstanceAs(created);
+
+    ArgumentCaptor<TableInfo> captor = ArgumentCaptor.forClass(TableInfo.class);
+    verify(bigQuery).create(captor.capture());
+    TableInfo tableInfo = captor.getValue();
+    StandardTableDefinition definition = tableInfo.getDefinition();
+    assertThat(tableInfo.getTableId()).isEqualTo(tableId);
+    assertThat(definition.getSchema()).isEqualTo(schema);
+    assertThat(definition.getClustering().getFields()).containsExactly("region");
+    assertThat(tableInfo.getEncryptionConfiguration().getKmsKeyName()).isEqualTo("key");
+    assertThat(tableInfo.getLabels()).containsExactly("source", "spark");
+  }
 
   @Test
   public void testTableSizeSqlWithoutSnapshotTime() {
