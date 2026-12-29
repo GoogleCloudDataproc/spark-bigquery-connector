@@ -741,7 +741,11 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           return;
         }
         elapsed = now - windowStartNanos;
-        if (elapsed < config.windowNanos) {
+        // Wait for both a full window and at least minWindowResponses before closing the window,
+        // so very slow streams with large responses are evaluated instead of discarded and reset.
+        // Completely stalled streams (0 responses) never re-enter onResponse and would need a
+        // separate timer.
+        if (elapsed < config.windowNanos || windowResponses < config.minWindowResponses) {
           return;
         }
         waitNanos = windowWaitNanos;
@@ -749,11 +753,15 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         responsesInWindow = windowResponses;
         throttled = windowThrottled;
         startWindow(now);
-        if (!throttled && responsesInWindow >= config.minResponses && waitNanos > 0) {
+        if (!throttled && waitNanos > 0) {
           waitFraction = (double) waitNanos / elapsed;
-          bytesPerSecond = bytes * 1e9 / waitNanos;
-          double measuredRate = bytesPerSecond;
-          sessionId.ifPresent(id -> config.stats.recordActive(id, statsKey, measuredRate));
+          // Only publish server-bound windows; consumer-bound windows can deliver buffered frames
+          // with tiny wait times and inflate the session reference.
+          if (waitFraction >= config.minWaitFraction) {
+            bytesPerSecond = bytes * 1e9 / waitNanos;
+            double measuredRate = bytesPerSecond;
+            sessionId.ifPresent(id -> config.stats.recordActive(id, statsKey, measuredRate));
+          }
         }
       }
       if (throttled) {
@@ -763,19 +771,17 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
             builder.getReadStream());
         return;
       }
-      if (responsesInWindow < config.minResponses || waitNanos <= 0) {
+      if (waitNanos <= 0 || waitFraction < config.minWaitFraction) {
         log.debug(
-            "Skipping slow-stream evaluation for ReadRows stream {}: responses={}, waitMs={}",
-            builder.getReadStream(),
-            responsesInWindow,
-            TimeUnit.NANOSECONDS.toMillis(waitNanos));
+            "Skipping slow-stream evaluation for ReadRows stream {}: consumer-bound window"
+                + " (responses={}, wait={}%)",
+            builder.getReadStream(), responsesInWindow, Math.round(waitFraction * 100));
         return;
       }
       double reference =
           sessionId.map(id -> config.stats.medianExcluding(id, statsKey)).orElse(Double.NaN);
       boolean slow =
-          waitFraction >= config.minWaitFraction
-              && bytesPerSecond < config.slowBytesPerSecond
+          bytesPerSecond < config.slowBytesPerSecond
               && !Double.isNaN(reference)
               && bytesPerSecond * config.relativeFactor < reference;
       if (log.isDebugEnabled()) {
@@ -953,11 +959,14 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       OptionalDouble finalWindowRate = OptionalDouble.empty();
       if (windowStarted
           && !windowThrottled
-          && windowResponses >= config.minResponses
+          && windowResponses >= config.minCompletedStreamResponses
           && windowWaitNanos >= config.minCompletedStreamWaitNanos) {
-        double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
-        if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
-          finalWindowRate = OptionalDouble.of(bytesPerSecond);
+        long elapsed = config.ticker.read() - windowStartNanos;
+        if (elapsed > 0 && (double) windowWaitNanos / elapsed >= config.minWaitFraction) {
+          double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
+          if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
+            finalWindowRate = OptionalDouble.of(bytesPerSecond);
+          }
         }
       }
       config.stats.markFinished(sessionId.get(), statsKey, finalWindowRate);
