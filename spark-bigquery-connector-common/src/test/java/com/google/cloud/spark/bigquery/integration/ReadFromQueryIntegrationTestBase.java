@@ -167,6 +167,24 @@ class ReadFromQueryIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV
         result.addProperty("count", df.count());
         result.addProperty("schemaMatches", df.schema().equals(expectedSchema));
 
+      } else if ("ALWAYS_ANONYMOUS".equals(scenario)) {
+        // Duplicate column names and a missing materializationDataset both fail with an explicit
+        // destination table.
+        String duplicateColumnsQuery =
+            String.format(
+                "SELECT corpus, corpus FROM `bigquery-public-data.samples.shakespeare` WHERE word='spark' AND '%s'='%s'",
+                random, random);
+        df =
+            spark
+                .read()
+                .format("bigquery")
+                .option("viewsEnabled", true)
+                .option("materializationDataset", testDataset + "_missing")
+                .option("alwaysUseAnonymousMaterializationDataset", true)
+                .load(duplicateColumnsQuery);
+        result.add("schemaColumns", new Gson().toJsonTree(df.columns()).getAsJsonArray());
+        result.addProperty("count", df.count());
+
       } else if ("BAD_QUERY".equals(scenario)) {
         String badSql = "SELECT bogus_column FROM `bigquery-public-data.samples.shakespeare`";
         spark
@@ -297,6 +315,9 @@ class ReadFromQueryIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV
         if (job.getConfiguration() instanceof QueryJobConfiguration) {
           QueryJobConfiguration qConfig = (QueryJobConfiguration) job.getConfiguration();
           jobJson.addProperty("query", qConfig.getQuery());
+          if (qConfig.getDestinationTable() != null) {
+            jobJson.addProperty("destinationDataset", qConfig.getDestinationTable().getDataset());
+          }
           if (qConfig.getDestinationEncryptionConfiguration() != null) {
             jobJson.addProperty(
                 "kmsKeyName", qConfig.getDestinationEncryptionConfiguration().getKmsKeyName());
@@ -414,6 +435,29 @@ class ReadFromQueryIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV
 
     assertThat(result.get("status").getAsString()).isEqualTo("success");
     assertThat(result.get("schemaMatches").getAsBoolean()).isTrue();
+    validateResult(result);
+  }
+
+  @Test
+  public void testReadFromQueryAlwaysUsingAnonymousTable() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadFromQueryIntegrationTestBase::readQueryApp,
+            testDataset.toString(),
+            testTable,
+            ImmutableMap.of("scenario", "ALWAYS_ANONYMOUS"));
+
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    // BigQuery renames duplicate column names only in anonymous temporary tables.
+    assertThat(result.getAsJsonArray("schemaColumns"))
+        .containsExactlyElementsIn(
+            new Gson().toJsonTree(Arrays.asList("corpus", "corpus_1")).getAsJsonArray())
+        .inOrder();
+    JsonArray jobInfos = result.getAsJsonArray("jobInfos");
+    assertThat(jobInfos.size()).isEqualTo(1);
+    // Anonymous temporary tables are created in hidden datasets, whose names start with "_".
+    assertThat(jobInfos.get(0).getAsJsonObject().get("destinationDataset").getAsString())
+        .startsWith("_");
     validateResult(result);
   }
 

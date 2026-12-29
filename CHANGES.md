@@ -2,6 +2,13 @@
 
 ## Next
 
+* PR #1596: View reads now materialize the same way as query reads: into an anonymous temporary
+  table when `materializationDataset` is not set, and into `materializationDataset` (in
+  `materializationProject` or the parent project) when it is set. This lets the connector read views
+  in datasets where it cannot create tables, such as public datasets. Reading a view whose results
+  exceed 10 GB now requires `materializationDataset`. The new
+  `alwaysUseAnonymousMaterializationDataset` read option makes query and view reads always use
+  anonymous temporary tables.
 * PR #1612: Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)`
   queries on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
   projections with `filter` (or `optimizedEmptyProjection=false`) through the BigQuery Storage Read
