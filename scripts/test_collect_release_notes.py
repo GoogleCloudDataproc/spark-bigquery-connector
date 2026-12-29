@@ -40,9 +40,11 @@ class FakeGitHubClient:
       self,
       prs: dict[int, crn.PullRequest] | None = None,
       commit_pulls: dict[str, list[int]] | None = None,
+      not_found_prs: set[int] | None = None,
   ) -> None:
     self._prs = prs or {}
     self._commit_pulls = commit_pulls or {}
+    self._not_found_prs = not_found_prs or set()
     self.fetched_prs: list[int] = []
     self.queried_commits: list[str] = []
 
@@ -52,6 +54,10 @@ class FakeGitHubClient:
 
   def get_pull_request(self, number: int) -> crn.PullRequest:
     self.fetched_prs.append(number)
+    if number in self._not_found_prs:
+      raise crn.PullRequestNotFoundError(
+          f"Could not resolve to a PullRequest with the number of {number}"
+      )
     return self._prs[number]
 
 
@@ -191,6 +197,95 @@ class ParseReleaseNoteBlockTest(unittest.TestCase):
       with self.subTest(body=body):
         status, _ = crn.parse_release_note_block(body)
         self.assertEqual(status, expected_status)
+
+
+class CheckModeTest(unittest.TestCase):
+
+  def test_check_cli_plain_body_and_template(self) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    template_text = (
+        repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md"
+    ).read_text(encoding="utf-8")
+
+    with mock.patch("sys.stdin", io.StringIO(template_text)):
+      out = io.StringIO()
+      with redirect_stdout(out):
+        rc = crn.main(["--check"])
+    self.assertEqual(rc, 1)
+    data = json.loads(out.getvalue())
+    self.assertFalse(data["ok"])
+    self.assertIsNone(data["exempt_reason"])
+    self.assertEqual(len(data["errors"]), 1)
+
+    with mock.patch(
+        "sys.stdin",
+        io.StringIO("```release-note\nAdd JSON column support.\n```"),
+    ):
+      out = io.StringIO()
+      with redirect_stdout(out):
+        rc = crn.main(["--check"])
+    self.assertEqual(rc, 0)
+    self.assertEqual(
+        json.loads(out.getvalue()),
+        {"ok": True, "exempt_reason": None, "errors": []},
+    )
+
+  def test_check_cli_json_input_exemptions_and_fork_spoof(self) -> None:
+    exempt_cases = [
+        (
+            {"body": "", "author": "dependabot[bot]"},
+            "automated dependency bot (dependabot[bot])",
+        ),
+        (
+            {"body": "", "author": "renovate[bot]"},
+            "automated dependency bot (renovate[bot])",
+        ),
+        (
+            {"body": "", "author": "dataproc-robot"},
+            "automated release author (dataproc-robot)",
+        ),
+        (
+            {
+                "body": "",
+                "author": "maintainer",
+                "head_ref": "release-0.47.0",
+                "is_cross_repository": False,
+            },
+            "release branch (release-0.47.0)",
+        ),
+        (
+            {"body": "", "author": "maintainer", "labels": ["release"]},
+            "release label",
+        ),
+    ]
+    for payload, expected_reason in exempt_cases:
+      with self.subTest(payload=payload):
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+          out = io.StringIO()
+          with redirect_stdout(out):
+            rc = crn.main(["--check", "--json-input"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(out.getvalue()),
+            {"ok": True, "exempt_reason": expected_reason, "errors": []},
+        )
+
+    # Fork PR using a release-* branch name must not be exempt.
+    fork_payload = {
+        "body": "",
+        "author": "external-user",
+        "head_ref": "release-spoof",
+        "is_cross_repository": True,
+        "labels": [],
+    }
+    with mock.patch("sys.stdin", io.StringIO(json.dumps(fork_payload))):
+      out = io.StringIO()
+      with redirect_stdout(out):
+        rc = crn.main(["--check", "--json-input"])
+    self.assertEqual(rc, 1)
+    data = json.loads(out.getvalue())
+    self.assertFalse(data["ok"])
+    self.assertIsNone(data["exempt_reason"])
 
 
 class FormatReleaseNoteEntryTest(unittest.TestCase):
@@ -377,7 +472,7 @@ class ChangesMdUpdateTest(unittest.TestCase):
         "* Old entry.\n",
     )
 
-  def test_find_existing_pr_numbers_matches_new_and_legacy_without_false_positives(
+  def test_find_existing_pr_numbers_matches_only_top_level_bullets(
       self,
   ) -> None:
     changes = (
@@ -385,6 +480,9 @@ class ChangesMdUpdateTest(unittest.TestCase):
         "## Next\n\n"
         "* PR #1612: Existing legacy entry. Based on PR #1307.\n"
         '* Revert "Add foo (#1701)" (#1702)\n'
+        "  * Follow-up to (#1703).\n"
+        "  * PR #1704: Indented mention should not be matched.\n"
+        "  Wrapped continuation line ending with (#1705).\n"
         "* Existing new-format entry. (#1700).\n\n"
         "## 0.46.2 - 2026-11-20\n\n"
         "* Older release entry. (#1567)\n"
@@ -526,6 +624,49 @@ class CollectReleaseNotesEndToEndTest(unittest.TestCase):
         [crn.Commit("aaaa0009", "Hotfix committed directly")],
     )
 
+  def test_issue_number_in_commit_subject_falls_back_to_commit_pulls(
+      self,
+  ) -> None:
+    commits = [
+        # Rebase-merged commit ending with issue #1525 (not a PR) -> resolves to PR #1530.
+        crn.Commit("bbbb0001", "Fix count() overflow (#1525)"),
+        # Direct commit ending with the same issue #1525 -> no PR -> unmatched_commits.
+        crn.Commit("bbbb0002", "Follow-up fix for (#1525)"),
+    ]
+    prs = {
+        1530: crn.PullRequest(
+            number=1530,
+            title="Fix count() overflow",
+            body="```release-note\nFix count() overflow in empty projections.\n```",
+            author="alice",
+        )
+    }
+    client = FakeGitHubClient(
+        prs=prs,
+        commit_pulls={"bbbb0001": [1530], "bbbb0002": []},
+        not_found_prs={1525},
+    )
+
+    result = crn.collect_release_notes(
+        commits=commits,
+        github_client=client,
+        existing_pr_numbers=set(),
+        from_tag="0.46.2",
+        to_ref="HEAD",
+    )
+
+    # #1525 is cached as not-a-PR so get_pull_request is only attempted once for it.
+    self.assertEqual(client.fetched_prs, [1525, 1530])
+    self.assertEqual(client.queried_commits, ["bbbb0001", "bbbb0002"])
+    self.assertEqual(
+        result.added_entries,
+        [(1530, "* Fix count() overflow in empty projections. (#1530)")],
+    )
+    self.assertEqual(
+        result.unmatched_commits,
+        [crn.Commit("bbbb0002", "Follow-up fix for (#1525)")],
+    )
+
   def test_cli_dry_run_write_and_idempotent_rerun_in_real_git_repo(
       self,
   ) -> None:
@@ -621,14 +762,16 @@ class CollectReleaseNotesEndToEndTest(unittest.TestCase):
         self.assertIn("Skipped (already in `## Next`): #42", rerun_out.getvalue())
         self.assertEqual(changes.read_text(encoding="utf-8"), expected_changes)
 
-  def test_release_label_non_dependabot_bot_and_dependabot_manual_override(
+  def test_aligned_exemptions_bots_and_dependabot_manual_override(
       self,
   ) -> None:
     commits = [
         crn.Commit("11111111", "Prep release 0.47.0 (#1801)"),
         crn.Commit("22222222", "Automated release PR (#1802)"),
-        crn.Commit("33333333", "Update actions (#1803)"),
-        crn.Commit("44444444", "Bump netty (#1804)"),
+        crn.Commit("33333333", "Same-repo release branch PR (#1803)"),
+        crn.Commit("44444444", "Fork release branch PR (#1804)"),
+        crn.Commit("55555555", "Update actions (#1805)"),
+        crn.Commit("66666666", "Bump netty (#1806)"),
     ]
     prs = {
         1801: crn.PullRequest(
@@ -638,22 +781,40 @@ class CollectReleaseNotesEndToEndTest(unittest.TestCase):
             author="maintainer",
             labels=("release",),
         ),
+        # Unlabeled dataproc-robot PR is exempt just like in the workflow.
         1802: crn.PullRequest(
             number=1802,
             title="Release 0.47.0",
             body="Automated release commits.",
             author="dataproc-robot",
-            labels=("release",),
         ),
+        # Unlabeled same-repo release-* branch PR is exempt just like in the workflow.
         1803: crn.PullRequest(
             number=1803,
+            title="Prepare 0.47.0 release",
+            body="Release branch edits.",
+            author="maintainer",
+            head_ref="release-0.47.0",
+            is_cross_repository=False,
+        ),
+        # Cross-repo fork using release-* branch name is NOT exempt.
+        1804: crn.PullRequest(
+            number=1804,
+            title="Fork PR on release branch name",
+            body="No release note.",
+            author="external",
+            head_ref="release-spoof",
+            is_cross_repository=True,
+        ),
+        1805: crn.PullRequest(
+            number=1805,
             title="Update GitHub Actions",
             body="Renovate update.",
             author="renovate[bot]",
             is_bot=True,
         ),
-        1804: crn.PullRequest(
-            number=1804,
+        1806: crn.PullRequest(
+            number=1806,
             title="Bump io.netty:netty-all from 4.2.17.Final to 4.2.19.Final",
             body="```release-note\nCVE-2026-99999: Netty upgraded to 4.2.19.Final.\n```",
             author="dependabot[bot]",
@@ -670,24 +831,37 @@ class CollectReleaseNotesEndToEndTest(unittest.TestCase):
     )
     self.assertEqual(
         result.added_entries,
-        [(1804, "* CVE-2026-99999: Netty upgraded to 4.2.19.Final. (#1804)")],
+        [(1806, "* CVE-2026-99999: Netty upgraded to 4.2.19.Final. (#1806)")],
     )
     self.assertEqual(
         result.none_prs,
         [
             (1801, "Prep release 0.47.0", "exempt (release label)"),
-            (1802, "Release 0.47.0", "exempt (release label)"),
+            (
+                1802,
+                "Release 0.47.0",
+                "exempt (automated release author (dataproc-robot))",
+            ),
+            (
+                1803,
+                "Prepare 0.47.0 release",
+                "exempt (release branch (release-0.47.0))",
+            ),
         ],
     )
     self.assertEqual(
+        result.missing_note_prs,
+        [(1804, "Fork PR on release branch name", "missing `release-note` block")],
+    )
+    self.assertEqual(
         result.unparsed_bot_prs,
-        [(1803, "renovate[bot]", "Update GitHub Actions")],
+        [(1805, "renovate[bot]", "Update GitHub Actions")],
     )
 
 
 class GhCliClientTest(unittest.TestCase):
 
-  def test_get_commit_pulls_prefers_merged_and_handles_404_and_errors(
+  def test_get_commit_pulls_returns_only_merged_and_handles_errors(
       self,
   ) -> None:
     client = crn.GhCliClient("GoogleCloudDataproc/spark-bigquery-connector")
@@ -705,6 +879,18 @@ class GhCliClientTest(unittest.TestCase):
     with mock.patch("subprocess.run", return_value=merged_resp):
       self.assertEqual(client.get_commit_pulls("abc123"), [11])
 
+    unmerged_only_resp = subprocess.CompletedProcess(
+        args=[],
+        returncode=0,
+        stdout=json.dumps([
+            {"number": 10, "merged_at": None},
+            {"number": 12, "merged_at": ""},
+        ]),
+        stderr="",
+    )
+    with mock.patch("subprocess.run", return_value=unmerged_only_resp):
+      self.assertEqual(client.get_commit_pulls("abc123"), [])
+
     not_found_resp = subprocess.CompletedProcess(
         args=[], returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)"
     )
@@ -718,7 +904,7 @@ class GhCliClientTest(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         client.get_commit_pulls("abc123")
 
-  def test_get_pull_request_parses_json_and_null_author(self) -> None:
+  def test_get_pull_request_parses_json_not_found_and_errors(self) -> None:
     client = crn.GhCliClient("GoogleCloudDataproc/spark-bigquery-connector")
     resp = subprocess.CompletedProcess(
         args=[],
@@ -729,6 +915,8 @@ class GhCliClientTest(unittest.TestCase):
             "body": None,
             "author": None,
             "labels": [{"name": "release"}],
+            "headRefName": "release-0.47.0",
+            "isCrossRepository": False,
         }),
         stderr="",
     )
@@ -738,73 +926,40 @@ class GhCliClientTest(unittest.TestCase):
     self.assertEqual(pr.body, "")
     self.assertEqual(pr.author, "")
     self.assertEqual(pr.labels, ("release",))
+    self.assertEqual(pr.head_ref, "release-0.47.0")
+    self.assertFalse(pr.is_cross_repository)
+
+    issue_not_pr_resp = subprocess.CompletedProcess(
+        args=[],
+        returncode=1,
+        stdout="",
+        stderr="GraphQL: Could not resolve to a PullRequest with the number of 1525.",
+    )
+    with mock.patch("subprocess.run", return_value=issue_not_pr_resp):
+      with self.assertRaises(crn.PullRequestNotFoundError):
+        client.get_pull_request(1525)
+
+    auth_err_resp = subprocess.CompletedProcess(
+        args=[],
+        returncode=1,
+        stdout="",
+        stderr="HTTP 401: Bad credentials",
+    )
+    with mock.patch("subprocess.run", return_value=auth_err_resp):
+      with self.assertRaises(RuntimeError):
+        client.get_pull_request(99)
 
 
-@unittest.skipUnless(shutil.which("node"), "node is required for workflow parity test")
-class WorkflowJsParityTest(unittest.TestCase):
+@unittest.skipUnless(shutil.which("node"), "node is required for workflow script test")
+class ReleaseNoteCheckWorkflowTest(unittest.TestCase):
 
-  def test_workflow_js_matches_python_validator_on_corpus(self) -> None:
+  def test_workflow_script_invokes_python_validator_and_manages_comments(
+      self,
+  ) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     workflow_text = (
         repo_root / ".github" / "workflows" / "release-note-check.yml"
     ).read_text(encoding="utf-8")
-    template_text = (
-        repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md"
-    ).read_text(encoding="utf-8")
-
-    corpus = [
-        ("valid single line", "```release-note\nAdd JSON support.\n```", True),
-        (
-            "valid multiline",
-            "```release-note\r\nUpgrade Netty:\r\n  * Item 1.\r\n  * Item 2.\r\n```",
-            True,
-        ),
-        ("valid NONE", "```release-note\nNONE - test-only change\n```", True),
-        (
-            "valid NONE multiline",
-            "```release-note\nNONE -\ntest-only change\n```",
-            True,
-        ),
-        (
-            "valid bulleted NONE",
-            "```release-note\n* NONE - internal refactor\n```",
-            True,
-        ),
-        (
-            "valid sentence starting with None",
-            "```release-note\nNone of the existing flags changed.\n```",
-            True,
-        ),
-        (
-            "valid after inline triple backticks",
-            "```release-note``` is required.\n\n```release-note\nReal note.\n```",
-            True,
-        ),
-        (
-            "valid after outer example fence",
-            "````markdown\n```release-note\nExample\n```\n````\n\n```release-note\nReal note.\n```",
-            True,
-        ),
-        ("valid tilde fence", "~~~release-note\nFix bug.\n~~~", True),
-        ("unmodified template", template_text, False),
-        ("missing block", "No block here.", False),
-        ("empty block", "```release-note\n```", False),
-        ("blank line inside", "```release-note\nA\n\nB\n```", False),
-        ("heading inside", "```release-note\n## Heading\n* A\n```", False),
-        ("inline double hash", "```release-note\nSee ## Next\n```", False),
-        ("bare NONE", "```release-note\nNONE\n```", False),
-        ("NONE placeholder", "```release-note\nNONE - <reason>\n```", False),
-        (
-            "NONE placeholder multiline",
-            "```release-note\nNONE - <reason>\nextra\n```",
-            False,
-        ),
-        ("bulleted bare NONE", "```release-note\n- NONE\n```", False),
-        ("bulleted TODO", "```release-note\n* TODO: fill in\n```", False),
-        ("empty bullet", "```release-note\n* \n```", False),
-        ("multiple blocks", "```release-note\nA\n```\n```release-note\nB\n```", False),
-        ("unclosed block", "```release-note\nUnclosed", False),
-    ]
 
     marker = "          script: |\n"
     start_idx = workflow_text.index(marker) + len(marker)
@@ -818,64 +973,107 @@ class WorkflowJsParityTest(unittest.TestCase):
     runner_js = """
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const runScript = new AsyncFunction('context', 'github', 'core', input.script);
+const runScript = new AsyncFunction('context', 'github', 'core', 'require', input.script);
 (async () => {
   const results = [];
   for (const item of input.cases) {
-    let failed = false;
+    const calls = { created: [], updated: [], deleted: [], failed: [], info: [] };
     const context = {
       repo: { owner: 'GoogleCloudDataproc', repo: 'spark-bigquery-connector' },
       payload: {
         pull_request: {
           number: 1,
           body: item.body,
-          user: { login: 'contributor' },
-          head: { ref: 'feat', repo: { full_name: 'contributor/repo' } },
-          labels: [],
+          user: { login: item.author || 'contributor' },
+          head: {
+            ref: item.headRef || 'feat',
+            repo: { full_name: item.headRepo || 'contributor/spark-bigquery-connector' },
+          },
+          labels: (item.labels || []).map((name) => ({ name })),
         },
       },
     };
     const github = {
-      paginate: async () => [],
+      paginate: async (fn, params) => fn(params),
       rest: {
         issues: {
-          listComments: async () => [],
-          createComment: async () => {},
-          updateComment: async () => {},
-          deleteComment: async () => {},
+          listComments: async () => item.comments || [],
+          createComment: async (args) => { calls.created.push(args); },
+          updateComment: async (args) => { calls.updated.push(args); },
+          deleteComment: async (args) => { calls.deleted.push(args); },
         },
       },
     };
     const core = {
-      setFailed: () => { failed = true; },
-      info: () => {},
+      setFailed: (msg) => { calls.failed.push(msg); },
+      info: (msg) => { calls.info.push(msg); },
     };
-    await runScript(context, github, core);
-    results.push({ name: item.name, passed: !failed });
+    await runScript(context, github, core, require);
+    results.push({ name: item.name, calls });
   }
   process.stdout.write(JSON.stringify(results));
 })();
 """
+    bot_comment = {
+        "id": 42,
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- release-note-check -->\nold failure",
+    }
+    cases = [
+        {
+            "name": "valid_deletes_prior_comment",
+            "body": "```release-note\nAdd JSON column support.\n```",
+            "comments": [bot_comment],
+        },
+        {
+            "name": "invalid_posts_comment",
+            "body": "No block here.",
+            "comments": [],
+        },
+        {
+            "name": "exempt_same_repo_release_branch",
+            "body": "",
+            "author": "maintainer",
+            "headRef": "release-0.47.0",
+            "headRepo": "GoogleCloudDataproc/spark-bigquery-connector",
+            "comments": [bot_comment],
+        },
+        {
+            "name": "fork_release_branch_rejected",
+            "body": "",
+            "author": "external",
+            "headRef": "release-spoof",
+            "headRepo": "external/spark-bigquery-connector",
+            "comments": [],
+        },
+    ]
+
     proc = subprocess.run(
         ["node", "-e", runner_js],
-        input=json.dumps({
-            "script": script_src,
-            "cases": [{"name": name, "body": body} for name, body, _ in corpus],
-        }),
+        cwd=repo_root,
+        input=json.dumps({"script": script_src, "cases": cases}),
         capture_output=True,
         text=True,
         check=True,
     )
-    js_results = {item["name"]: item["passed"] for item in json.loads(proc.stdout)}
+    by_name = {item["name"]: item["calls"] for item in json.loads(proc.stdout)}
 
-    for name, body, expected_valid in corpus:
-      with self.subTest(case=name):
-        py_status, _ = crn.parse_release_note_block(body)
-        py_valid = py_status in {"note", "none"}
-        self.assertEqual(py_valid, expected_valid, f"Python mismatch on {name}")
-        self.assertEqual(
-            js_results[name], expected_valid, f"Workflow JS mismatch on {name}"
-        )
+    self.assertEqual(by_name["valid_deletes_prior_comment"]["failed"], [])
+    self.assertEqual(
+        [c["comment_id"] for c in by_name["valid_deletes_prior_comment"]["deleted"]],
+        [42],
+    )
+    self.assertEqual(len(by_name["invalid_posts_comment"]["failed"]), 1)
+    self.assertEqual(len(by_name["invalid_posts_comment"]["created"]), 1)
+    self.assertEqual(by_name["exempt_same_repo_release_branch"]["failed"], [])
+    self.assertEqual(
+        [
+            c["comment_id"]
+            for c in by_name["exempt_same_repo_release_branch"]["deleted"]
+        ],
+        [42],
+    )
+    self.assertEqual(len(by_name["fork_release_branch_rejected"]["failed"]), 1)
 
 
 if __name__ == "__main__":

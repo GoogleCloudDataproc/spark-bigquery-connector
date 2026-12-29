@@ -14,13 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect PR release notes into the `## Next` section of CHANGES.md.
+"""Collect or validate PR release notes for `CHANGES.md`.
 
-Walks git ancestry (`<from-tag>..<to-ref>`), extracts PR numbers from
-squash-merge commit subjects (falling back to GitHub's `/commits/<sha>/pulls`
-API), fetches each PR's `release-note` block via the `gh` CLI, normalizes
-formatting, and appends new bullets under `## Next` in `CHANGES.md` without
-overwriting existing entries.
+In collection mode (default), walks git ancestry (`<from-tag>..<to-ref>`),
+extracts PR numbers from squash-merge commit subjects (falling back to GitHub's
+`/commits/<sha>/pulls` API), fetches each PR's `release-note` block via the
+`gh` CLI, normalizes formatting, and appends new bullets under `## Next` in
+`CHANGES.md` without overwriting existing entries.
+
+In validation mode (`--check`), validates a PR description (or JSON metadata
+payload with `--json-input`) from stdin and prints a JSON result to stdout.
 """
 
 from __future__ import annotations
@@ -54,14 +57,26 @@ _DEPENDABOT_TITLE_RE = re.compile(
     r"(?:\s+in\s+\S+)?\s*$",
     re.IGNORECASE,
 )
+_TOP_LEVEL_BULLET_RE = re.compile(r"^[-*]\s")
 _EXISTING_PAREN_PR_RE = re.compile(r"\(#(\d+)\)\.?\s*$")
-_EXISTING_LEGACY_PR_RE = re.compile(r"^\s*[-*]\s+PR\s+#(\d+)\b")
+_EXISTING_LEGACY_PR_RE = re.compile(r"^[-*]\s+PR\s+#(\d+)\b")
 _HEADING_DOUBLE_HASH_RE = re.compile(r"^\s*##(?:\s|$)")
 
 _DEPENDABOT_LOGINS = frozenset(
     {"dependabot[bot]", "app/dependabot", "dependabot"}
 )
-_KNOWN_BOT_LOGINS = frozenset({"dataproc-robot", "renovate[bot]", "app/renovate"})
+_EXEMPT_BOT_LOGINS = _DEPENDABOT_LOGINS | frozenset(
+    {"renovate[bot]", "app/renovate"}
+)
+_RELEASE_AUTOMATION_LOGINS = frozenset({"dataproc-robot"})
+_EXEMPT_LABELS = frozenset({"release"})
+_KNOWN_BOT_LOGINS = _RELEASE_AUTOMATION_LOGINS | frozenset(
+    {"renovate[bot]", "app/renovate"}
+)
+
+
+class PullRequestNotFoundError(Exception):
+  """Raised when a GitHub number does not resolve to a pull request."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +93,8 @@ class PullRequest:
   author: str
   is_bot: bool = False
   labels: tuple[str, ...] = ()
+  head_ref: str = ""
+  is_cross_repository: bool = True
 
 
 @dataclass
@@ -125,17 +142,10 @@ class GhCliClient:
     payload = json.loads(result.stdout)
     if not isinstance(payload, list):
       return []
-    merged = [
-        int(pr["number"])
-        for pr in payload
-        if isinstance(pr, dict) and "number" in pr and pr.get("merged_at")
-    ]
-    if merged:
-      return merged
     return [
         int(pr["number"])
         for pr in payload
-        if isinstance(pr, dict) and "number" in pr
+        if isinstance(pr, dict) and "number" in pr and pr.get("merged_at")
     ]
 
   def get_pull_request(self, number: int) -> PullRequest:
@@ -148,16 +158,21 @@ class GhCliClient:
             "--repo",
             self._repo,
             "--json",
-            "number,title,body,author,labels",
+            "number,title,body,author,labels,headRefName,isCrossRepository",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     if result.returncode != 0:
+      stderr = result.stderr.strip()
+      if "Could not resolve to a PullRequest" in stderr:
+        raise PullRequestNotFoundError(
+            f"PR #{number} not found: {stderr}"
+        )
       raise RuntimeError(
           f"gh pr view failed for PR #{number}: "
-          f"{result.stderr.strip() or result.stdout.strip()}"
+          f"{stderr or result.stdout.strip()}"
       )
     data = json.loads(result.stdout)
     author_obj = data.get("author") or {}
@@ -168,6 +183,7 @@ class GhCliClient:
         for label in (data.get("labels") or [])
         if isinstance(label, dict) and label.get("name")
     )
+    is_cross_repo = data.get("isCrossRepository")
     return PullRequest(
         number=int(data["number"]),
         title=str(data.get("title") or ""),
@@ -175,6 +191,8 @@ class GhCliClient:
         author=author_login,
         is_bot=is_bot,
         labels=labels,
+        head_ref=str(data.get("headRefName") or ""),
+        is_cross_repository=True if is_cross_repo is None else bool(is_cross_repo),
     )
 
 
@@ -187,6 +205,41 @@ def extract_pr_number_from_subject(subject: str) -> int | None:
 
 def is_release_bookkeeping_commit(subject: str) -> bool:
   return bool(_RELEASE_BOOKKEEPING_RE.match(subject.strip()))
+
+
+def get_release_exemption_reason(
+    author: str,
+    head_ref: str,
+    is_cross_repository: bool,
+    labels: Sequence[str],
+) -> str | None:
+  """Returns an exemption reason for release-automation or release-prep PRs."""
+  login = author.strip().lower()
+  if login in _RELEASE_AUTOMATION_LOGINS:
+    return f"automated release author ({login})"
+  if not is_cross_repository and head_ref.startswith("release-"):
+    return f"release branch ({head_ref})"
+  if any(label.strip().lower() in _EXEMPT_LABELS for label in labels):
+    return "release label"
+  return None
+
+
+def get_check_exemption_reason(
+    author: str,
+    head_ref: str,
+    is_cross_repository: bool,
+    labels: Sequence[str],
+) -> str | None:
+  """Returns an exemption reason for the PR check workflow, or None."""
+  login = author.strip().lower()
+  if login in _EXEMPT_BOT_LOGINS:
+    return f"automated dependency bot ({login})"
+  return get_release_exemption_reason(
+      author=author,
+      head_ref=head_ref,
+      is_cross_repository=is_cross_repository,
+      labels=labels,
+  )
 
 
 def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
@@ -235,39 +288,88 @@ def extract_release_note_blocks(body: str) -> tuple[list[list[str]], bool]:
   return blocks, (in_fence and in_release_note)
 
 
-def parse_release_note_block(body: str) -> tuple[str, list[str] | str]:
-  """Parses and validates the `release-note` block in a PR body.
+def _analyze_release_note_block(
+    body: str,
+) -> tuple[str, list[str] | str, list[str]]:
+  """Parses and validates a PR body's `release-note` block.
 
-  Returns a `(status, payload)` pair where `status` is one of:
-    * `"note"`: `payload` is the list of non-empty lines in the block.
-    * `"none"`: `payload` is the reason string from `NONE - <reason>`.
-    * `"missing"`: `payload` is a short explanation.
-    * `"invalid"`: `payload` is a short explanation.
+  Returns `(status, payload, errors)` where `errors` holds user-facing
+  validation messages for the PR check workflow.
   """
   blocks, unclosed = extract_release_note_blocks(body)
   if unclosed:
-    return ("invalid", "unclosed `release-note` block")
+    return (
+        "invalid",
+        "unclosed `release-note` block",
+        [
+            "Unclosed `release-note` code block. Close it with a matching ```"
+            " fence."
+        ],
+    )
   if not blocks:
-    return ("missing", "missing `release-note` block")
+    return (
+        "missing",
+        "missing `release-note` block",
+        ["Missing a fenced `release-note` block in the PR description."],
+    )
   if len(blocks) > 1:
-    return ("invalid", "multiple `release-note` blocks")
+    return (
+        "invalid",
+        "multiple `release-note` blocks",
+        [
+            "Found multiple `release-note` blocks in the PR description."
+            " Include only one."
+        ],
+    )
 
   lines = blocks[0]
   if any("<!--" in line or "-->" in line for line in lines):
-    return ("invalid", "contains HTML comment or unmodified template placeholder")
+    return (
+        "invalid",
+        "contains HTML comment or unmodified template placeholder",
+        [
+            "Remove the template placeholder or HTML comment from the"
+            " `release-note` block and write a release note or"
+            " `NONE - <reason>`."
+        ],
+    )
   if not lines or all(line.strip() == "" for line in lines):
-    return ("invalid", "empty `release-note` block")
+    return (
+        "invalid",
+        "empty `release-note` block",
+        [
+            "The `release-note` block is empty. Write a 1–3 line user-facing"
+            " summary or `NONE - <reason>`."
+        ],
+    )
+
+  errors: list[str] = []
+  short_reasons: list[str] = []
+
   if any(line.strip() == "" for line in lines):
-    return ("invalid", "contains blank lines inside `release-note` block")
+    short_reasons.append("contains blank lines inside `release-note` block")
+    errors.append(
+        "Do not include blank lines inside the `release-note` block. Use"
+        " indented `*` sub-bullets for multi-line notes."
+    )
   if any("## " in line or _HEADING_DOUBLE_HASH_RE.match(line) for line in lines):
-    return ("invalid", "contains `## ` inside `release-note` block")
+    short_reasons.append("contains `## ` inside `release-note` block")
+    errors.append(
+        "Do not include `## ` (such as Markdown headings) inside the"
+        " `release-note` block (they break automated release-note extraction)."
+    )
 
   first = lines[0].strip()
   bullet_prefix = _LEADING_BULLET_PREFIX_RE.match(first)
   if bullet_prefix:
     first = (bullet_prefix.group(1) or "").strip()
   if not first:
-    return ("invalid", "empty first line in `release-note` block")
+    short_reasons.append("empty first line in `release-note` block")
+    errors.append(
+        "The `release-note` block must start with a user-facing summary or"
+        " `NONE - <reason>`."
+    )
+    return ("invalid", short_reasons[0], errors)
 
   none_match = _NONE_WITH_HYPHEN_RE.match(first)
   if none_match:
@@ -280,16 +382,65 @@ def parse_release_note_block(body: str) -> tuple[str, list[str] | str]:
         or _PLACEHOLDER_ANGLE_RE.match(line1_reason)
         or _PLACEHOLDER_ANGLE_RE.match(reason)
     ):
-      return ("invalid", "`NONE -` missing a reason")
-    return ("none", reason)
+      short_reasons.append("`NONE -` missing a reason")
+      errors.append(
+          "Provide a brief reason after `NONE -` (for example, `NONE -"
+          " test-only change`)."
+      )
+    if errors:
+      return ("invalid", short_reasons[0], errors)
+    return ("none", reason, [])
 
   if _NONE_WITHOUT_HYPHEN_CI_RE.match(first) or _NONE_ALLCAPS_SPACE_RE.match(first):
-    return ("invalid", "bare `NONE` without `- <reason>`")
+    short_reasons.append("bare `NONE` without `- <reason>`")
+    errors.append(
+        "Use `NONE - <reason>` with a hyphen and a brief reason (for example,"
+        " `NONE - test-only change`)."
+    )
+  elif _PLACEHOLDER_ANGLE_RE.match(first) or _PLACEHOLDER_TODO_RE.match(first):
+    short_reasons.append("unmodified template placeholder")
+    errors.append(
+        "Replace the template placeholder with a user-facing summary or `NONE -"
+        " <reason>`."
+    )
 
-  if _PLACEHOLDER_ANGLE_RE.match(first) or _PLACEHOLDER_TODO_RE.match(first):
-    return ("invalid", "unmodified template placeholder")
+  if errors:
+    return ("invalid", short_reasons[0], errors)
+  return ("note", lines, [])
 
-  return ("note", lines)
+
+def parse_release_note_block(body: str) -> tuple[str, list[str] | str]:
+  """Parses and validates the `release-note` block in a PR body.
+
+  Returns a `(status, payload)` pair where `status` is one of:
+    * `"note"`: `payload` is the list of non-empty lines in the block.
+    * `"none"`: `payload` is the reason string from `NONE - <reason>`.
+    * `"missing"`: `payload` is a short explanation.
+    * `"invalid"`: `payload` is a short explanation.
+  """
+  status, payload, _ = _analyze_release_note_block(body)
+  return (status, payload)
+
+
+def check_pull_request(
+    body: str,
+    author: str = "",
+    head_ref: str = "",
+    is_cross_repository: bool = True,
+    labels: Sequence[str] = (),
+) -> dict[str, object]:
+  """Validates a PR for the release-note check workflow."""
+  exempt_reason = get_check_exemption_reason(
+      author=author,
+      head_ref=head_ref,
+      is_cross_repository=is_cross_repository,
+      labels=labels,
+  )
+  if exempt_reason is not None:
+    return {"ok": True, "exempt_reason": exempt_reason, "errors": []}
+
+  _, _, errors = _analyze_release_note_block(body)
+  return {"ok": len(errors) == 0, "exempt_reason": None, "errors": errors}
 
 
 def format_release_note_entry(lines: Sequence[str], pr_number: int) -> str:
@@ -390,7 +541,10 @@ def find_existing_next_pr_numbers(changes_text: str) -> set[int]:
 
   found: set[int] = set()
   for line in section_lines:
-    for match in _EXISTING_PAREN_PR_RE.finditer(line):
+    if not _TOP_LEVEL_BULLET_RE.match(line):
+      continue
+    match = _EXISTING_PAREN_PR_RE.search(line)
+    if match:
       found.add(int(match.group(1)))
     legacy_match = _EXISTING_LEGACY_PR_RE.match(line)
     if legacy_match:
@@ -413,7 +567,7 @@ def append_entries_to_changes(
   header_idx, end_idx = _find_next_section_bounds(lines)
   existing_body = lines[header_idx + 1 : end_idx]
 
-  # Preserve existing lines inside `## Next`, stripping only trailing blanks
+  # Preserve existing lines inside `## Next`, stripping only outer blanks
   # so new entries sit cleanly right below existing bullets.
   while existing_body and existing_body[-1].strip() == "":
     existing_body.pop()
@@ -476,6 +630,46 @@ def git_commits_in_range(
   return commits
 
 
+def _classify_pull_request(pr: PullRequest, result: CollectionResult) -> None:
+  status, payload = parse_release_note_block(pr.body)
+
+  if status == "note":
+    assert isinstance(payload, list)
+    entry = format_release_note_entry(payload, pr.number)
+    result.added_entries.append((pr.number, entry))
+    return
+  if status == "none":
+    assert isinstance(payload, str)
+    result.none_prs.append((pr.number, pr.title, payload))
+    return
+  if is_dependabot_author(pr.author):
+    parsed = parse_dependabot_title(pr.title)
+    if parsed is not None:
+      lib, version = parsed
+      entry = format_dependabot_entry(lib, version, pr.number)
+      result.added_entries.append((pr.number, entry))
+    else:
+      result.unparsed_bot_prs.append((pr.number, pr.author, pr.title))
+    return
+
+  release_exempt = get_release_exemption_reason(
+      author=pr.author,
+      head_ref=pr.head_ref,
+      is_cross_repository=pr.is_cross_repository,
+      labels=pr.labels,
+  )
+  if release_exempt is not None:
+    result.none_prs.append((pr.number, pr.title, f"exempt ({release_exempt})"))
+    return
+
+  if is_bot_pr(pr):
+    result.unparsed_bot_prs.append((pr.number, pr.author, pr.title))
+    return
+
+  assert isinstance(payload, str)
+  result.missing_note_prs.append((pr.number, pr.title, payload))
+
+
 def collect_release_notes(
     commits: Sequence[Commit],
     github_client: GitHubClient,
@@ -488,58 +682,44 @@ def collect_release_notes(
       from_tag=from_tag, to_ref=to_ref, commits_scanned=len(commits)
   )
 
-  ordered_pr_numbers: list[int] = []
   seen_prs: set[int] = set()
+  not_a_pr_numbers: set[int] = set()
 
   for commit in commits:
     if is_release_bookkeeping_commit(commit.subject):
       continue
 
-    pr_num = extract_pr_number_from_subject(commit.subject)
-    if pr_num is not None:
-      pr_nums = [pr_num]
-    else:
-      pr_nums = github_client.get_commit_pulls(commit.sha)
+    subject_pr = extract_pr_number_from_subject(commit.subject)
+    if subject_pr is not None and subject_pr not in not_a_pr_numbers:
+      if subject_pr in seen_prs:
+        continue
+      if subject_pr in existing_pr_numbers:
+        seen_prs.add(subject_pr)
+        result.skipped_existing_prs.append(subject_pr)
+        continue
+      try:
+        pr = github_client.get_pull_request(subject_pr)
+      except PullRequestNotFoundError:
+        not_a_pr_numbers.add(subject_pr)
+      else:
+        seen_prs.add(subject_pr)
+        _classify_pull_request(pr, result)
+        continue
 
+    pr_nums = github_client.get_commit_pulls(commit.sha)
     if not pr_nums:
       result.unmatched_commits.append(commit)
       continue
 
     for num in pr_nums:
-      if num not in seen_prs:
-        seen_prs.add(num)
-        ordered_pr_numbers.append(num)
-
-  for num in ordered_pr_numbers:
-    if num in existing_pr_numbers:
-      result.skipped_existing_prs.append(num)
-      continue
-
-    pr = github_client.get_pull_request(num)
-    status, payload = parse_release_note_block(pr.body)
-
-    if status == "note":
-      assert isinstance(payload, list)
-      entry = format_release_note_entry(payload, pr.number)
-      result.added_entries.append((pr.number, entry))
-    elif status == "none":
-      assert isinstance(payload, str)
-      result.none_prs.append((pr.number, pr.title, payload))
-    elif is_dependabot_author(pr.author):
-      parsed = parse_dependabot_title(pr.title)
-      if parsed is not None:
-        lib, version = parsed
-        entry = format_dependabot_entry(lib, version, pr.number)
-        result.added_entries.append((pr.number, entry))
-      else:
-        result.unparsed_bot_prs.append((pr.number, pr.author, pr.title))
-    elif any(label.lower() == "release" for label in pr.labels):
-      result.none_prs.append((pr.number, pr.title, "exempt (release label)"))
-    elif is_bot_pr(pr):
-      result.unparsed_bot_prs.append((pr.number, pr.author, pr.title))
-    else:
-      assert isinstance(payload, str)
-      result.missing_note_prs.append((pr.number, pr.title, payload))
+      if num in seen_prs:
+        continue
+      seen_prs.add(num)
+      if num in existing_pr_numbers:
+        result.skipped_existing_prs.append(num)
+        continue
+      pr = github_client.get_pull_request(num)
+      _classify_pull_request(pr, result)
 
   return result
 
@@ -609,8 +789,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   parser = argparse.ArgumentParser(
       description=(
           "Collect PR release-note blocks since the previous release tag and "
-          "append them to `## Next` in CHANGES.md."
+          "append them to `## Next` in CHANGES.md, or validate a single PR "
+          "description with --check."
       )
+  )
+  parser.add_argument(
+      "--check",
+      action="store_true",
+      help=(
+          "Validate a PR description read from stdin and print JSON to stdout "
+          "(exit 0 on pass/exempt, 1 on validation failure)."
+      ),
+  )
+  parser.add_argument(
+      "--json-input",
+      action="store_true",
+      help=(
+          "With --check, read a JSON object from stdin containing body, "
+          "author, head_ref, is_cross_repository, and labels."
+      ),
   )
   parser.add_argument(
       "--from-tag",
@@ -652,8 +849,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   return parser.parse_args(argv)
 
 
+def _run_check_mode(json_input: bool) -> int:
+  raw = sys.stdin.read()
+  if json_input:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+      raise ValueError("--json-input expects a JSON object on stdin.")
+    labels_raw = payload.get("labels") or []
+    labels = [str(label) for label in labels_raw]
+    is_cross_repo = payload.get("is_cross_repository")
+    result = check_pull_request(
+        body=str(payload.get("body") or ""),
+        author=str(payload.get("author") or ""),
+        head_ref=str(payload.get("head_ref") or ""),
+        is_cross_repository=(
+            True if is_cross_repo is None else bool(is_cross_repo)
+        ),
+        labels=labels,
+    )
+  else:
+    result = check_pull_request(body=raw)
+
+  print(json.dumps(result))
+  return 0 if result["ok"] else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
   args = parse_args(argv)
+  if args.check:
+    return _run_check_mode(json_input=args.json_input)
+
   repo_dir = args.repo_dir.resolve()
   changes_file = (
       args.changes_file

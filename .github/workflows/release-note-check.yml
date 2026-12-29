@@ -1,7 +1,7 @@
 name: Release Note Check
 
 on:
-  # zizmor: ignore[dangerous-triggers] - Metadata-only check; never checks out or executes PR code.
+  # zizmor: ignore[dangerous-triggers] - Checks out only scripts/ from master (never PR head ref) and validates PR metadata only.
   pull_request_target:
     types:
       - opened
@@ -23,180 +23,26 @@ jobs:
     if: github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: write
 
     steps:
+      - name: Checkout release-note validator from master
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: master
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Validate PR release-note block
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const MARKER = '<!-- release-note-check -->';
-            const EXEMPT_BOT_AUTHORS = new Set([
-              'dependabot[bot]',
-              'renovate[bot]',
-            ]);
-            const RELEASE_AUTOMATION_AUTHORS = new Set([
-              'dataproc-robot',
-            ]);
-            const EXEMPT_LABELS = new Set([
-              'release',
-            ]);
+            const { spawnSync } = require('node:child_process');
 
+            const MARKER = '<!-- release-note-check -->';
             const pr = context.payload.pull_request;
             const { owner, repo } = context.repo;
-
-            function isClosingFence(line, fenceChar, fenceLen) {
-              const match = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
-              return Boolean(
-                match &&
-                  match[1][0] === fenceChar &&
-                  match[1].length >= fenceLen
-              );
-            }
-
-            function extractReleaseNoteBlocks(body) {
-              const normalized = (body || '').replace(/\r\n?/g, '\n');
-              const lines = normalized.split('\n');
-              const blocks = [];
-              let inFence = false;
-              let fenceChar = '';
-              let fenceLen = 0;
-              let inReleaseNote = false;
-              let currentBlock = [];
-
-              for (const line of lines) {
-                if (!inFence) {
-                  const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-                  if (openMatch) {
-                    const candidateChar = openMatch[1][0];
-                    // CommonMark §4.5: backtick fence info strings cannot contain backticks.
-                    if (candidateChar === '`' && openMatch[2].includes('`')) {
-                      continue;
-                    }
-                    fenceChar = candidateChar;
-                    fenceLen = openMatch[1].length;
-                    const info = openMatch[2].trim().toLowerCase();
-                    inFence = true;
-                    inReleaseNote = info === 'release-note';
-                    currentBlock = [];
-                  }
-                } else {
-                  if (isClosingFence(line, fenceChar, fenceLen)) {
-                    if (inReleaseNote) {
-                      blocks.push(currentBlock);
-                    }
-                    inFence = false;
-                    inReleaseNote = false;
-                    currentBlock = [];
-                  } else if (inReleaseNote) {
-                    currentBlock.push(line);
-                  }
-                }
-              }
-
-              return { blocks, unclosed: inFence && inReleaseNote };
-            }
-
-            function validateReleaseNote(body) {
-              const { blocks, unclosed } = extractReleaseNoteBlocks(body);
-              const errors = [];
-
-              if (unclosed) {
-                errors.push(
-                  'Unclosed `release-note` code block. Close it with a matching ``` fence.'
-                );
-                return errors;
-              }
-
-              if (blocks.length === 0) {
-                errors.push(
-                  'Missing a fenced `release-note` block in the PR description.'
-                );
-                return errors;
-              }
-
-              if (blocks.length > 1) {
-                errors.push(
-                  'Found multiple `release-note` blocks in the PR description. Include only one.'
-                );
-                return errors;
-              }
-
-              const lines = blocks[0];
-
-              if (lines.some((line) => line.includes('<!--') || line.includes('-->'))) {
-                errors.push(
-                  'Remove the template placeholder or HTML comment from the `release-note` block and write a release note or `NONE - <reason>`.'
-                );
-                return errors;
-              }
-
-              if (lines.length === 0 || lines.every((line) => line.trim() === '')) {
-                errors.push(
-                  'The `release-note` block is empty. Write a 1–3 line user-facing summary or `NONE - <reason>`.'
-                );
-                return errors;
-              }
-
-              if (lines.some((line) => line.trim() === '')) {
-                errors.push(
-                  'Do not include blank lines inside the `release-note` block. Use indented `*` sub-bullets for multi-line notes.'
-                );
-              }
-
-              if (lines.some((line) => line.includes('## ') || /^\s*##(\s|$)/.test(line))) {
-                errors.push(
-                  'Do not include `## ` (such as Markdown headings) inside the `release-note` block (they break automated release-note extraction).'
-                );
-              }
-
-              let firstLine = lines[0].trim();
-              const bulletPrefix = firstLine.match(/^[-*+](?:\s+(.*)|)$/);
-              if (bulletPrefix) {
-                firstLine = (bulletPrefix[1] || '').trim();
-              }
-              if (!firstLine) {
-                errors.push(
-                  'The `release-note` block must start with a user-facing summary or `NONE - <reason>`.'
-                );
-                return errors;
-              }
-
-              const noneWithHyphen = firstLine.match(/^NONE\s*-\s*(.*)$/i);
-              if (noneWithHyphen) {
-                const line1Reason = noneWithHyphen[1].trim();
-                const reasonParts = [
-                  line1Reason,
-                  ...lines.slice(1).map((line) => line.trim()),
-                ];
-                const reason = reasonParts.filter(Boolean).join(' ');
-                if (
-                  !reason ||
-                  /^<[^>]+>$/.test(line1Reason) ||
-                  /^<[^>]+>$/.test(reason)
-                ) {
-                  errors.push(
-                    'Provide a brief reason after `NONE -` (for example, `NONE - test-only change`).'
-                  );
-                }
-              } else if (
-                /^NONE(?:\s*[:–—.]|\s*$)/i.test(firstLine) ||
-                /^NONE\s+\S/.test(firstLine)
-              ) {
-                errors.push(
-                  'Use `NONE - <reason>` with a hyphen and a brief reason (for example, `NONE - test-only change`).'
-                );
-              } else if (
-                /^<[^>]+>$/.test(firstLine) ||
-                /^(?:TODO|TBD)(?:\b|$)/i.test(firstLine)
-              ) {
-                errors.push(
-                  'Replace the template placeholder with a user-facing summary or `NONE - <reason>`.'
-                );
-              }
-
-              return errors;
-            }
 
             async function findExistingComments() {
               const comments = await github.paginate(
@@ -281,35 +127,45 @@ jobs:
               }
             }
 
-            const authorLogin = ((pr.user && pr.user.login) || '').toLowerCase();
-            const headRef = (pr.head && pr.head.ref) || '';
-            const headRepo = ((pr.head && pr.head.repo && pr.head.repo.full_name) || '').toLowerCase();
+            const headRepo = (
+              (pr.head && pr.head.repo && pr.head.repo.full_name) ||
+              ''
+            ).toLowerCase();
             const baseRepo = `${owner}/${repo}`.toLowerCase();
-            const labels = (pr.labels || []).map((label) => (label.name || '').toLowerCase());
+            const validatorInput = JSON.stringify({
+              body: pr.body || '',
+              author: (pr.user && pr.user.login) || '',
+              head_ref: (pr.head && pr.head.ref) || '',
+              is_cross_repository: headRepo !== baseRepo,
+              labels: (pr.labels || []).map((label) => label.name || ''),
+            });
 
-            let exemptReason = null;
-            if (EXEMPT_BOT_AUTHORS.has(authorLogin)) {
-              exemptReason = `automated dependency bot (${authorLogin})`;
-            } else if (RELEASE_AUTOMATION_AUTHORS.has(authorLogin)) {
-              exemptReason = `automated release author (${authorLogin})`;
-            } else if (headRepo === baseRepo && headRef.startsWith('release-')) {
-              exemptReason = `release branch (${headRef})`;
-            } else if (labels.some((label) => EXEMPT_LABELS.has(label))) {
-              exemptReason = 'release label';
+            const proc = spawnSync(
+              'python3',
+              ['scripts/collect_release_notes.py', '--check', '--json-input'],
+              { input: validatorInput, encoding: 'utf8' }
+            );
+            if (proc.error) {
+              throw proc.error;
+            }
+            if (proc.status !== 0 && proc.status !== 1) {
+              throw new Error(
+                `release-note validator exited with ${proc.status}: ${proc.stderr}`
+              );
             }
 
-            if (exemptReason) {
-              await deleteFailureComments();
-              core.info(`Exempt from release-note check: ${exemptReason}.`);
-              return;
-            }
-
-            const errors = validateReleaseNote(pr.body);
-            if (errors.length > 0) {
-              await upsertFailureComment(errors);
-              core.setFailed(`Release note check failed: ${errors.join(' ')}`);
+            const result = JSON.parse(proc.stdout);
+            if (!result.ok) {
+              await upsertFailureComment(result.errors);
+              core.setFailed(
+                `Release note check failed: ${result.errors.join(' ')}`
+              );
               return;
             }
 
             await deleteFailureComments();
-            core.info('Valid release-note block found.');
+            if (result.exempt_reason) {
+              core.info(`Exempt from release-note check: ${result.exempt_reason}.`);
+            } else {
+              core.info('Valid release-note block found.');
+            }
