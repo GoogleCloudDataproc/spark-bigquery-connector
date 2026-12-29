@@ -26,6 +26,7 @@ import com.google.protobuf.ByteString;
 import java.io.Serializable;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.types.StructType;
@@ -79,6 +80,15 @@ public interface ReadRowsResponseToInternalRowIteratorConverter {
         fromJavaUtil(bigQueryStorageReadRowsTracer),
         responseCompressionCodec,
         enableTimestampRebase);
+  }
+
+  static ReadRowsResponseToInternalRowIteratorConverter emptyProjection() {
+    return emptyProjection(Optional.empty());
+  }
+
+  static ReadRowsResponseToInternalRowIteratorConverter emptyProjection(
+      final Optional<BigQueryStorageReadRowsTracer> bigQueryStorageReadRowsTracer) {
+    return new EmptyProjection(fromJavaUtil(bigQueryStorageReadRowsTracer));
   }
 
   Iterator<InternalRow> convert(ReadRowsResponse response);
@@ -183,6 +193,52 @@ public interface ReadRowsResponseToInternalRowIteratorConverter {
         return Ints.saturatedCast(response.getUncompressedByteSize());
       }
       return response.getArrowRecordBatch().getSerializedRecordBatch().size();
+    }
+  }
+
+  class EmptyProjection implements ReadRowsResponseToInternalRowIteratorConverter, Serializable {
+
+    private static final long serialVersionUID = 1L;
+    private final com.google.common.base.Optional<BigQueryStorageReadRowsTracer>
+        bigQueryStorageReadRowsTracer;
+
+    public EmptyProjection(
+        com.google.common.base.Optional<BigQueryStorageReadRowsTracer>
+            bigQueryStorageReadRowsTracer) {
+      this.bigQueryStorageReadRowsTracer = bigQueryStorageReadRowsTracer;
+    }
+
+    @Override
+    public Iterator<InternalRow> convert(ReadRowsResponse response) {
+      long rowCount = Math.max(0L, response.getRowCount());
+      if (bigQueryStorageReadRowsTracer.isPresent()) {
+        bigQueryStorageReadRowsTracer.get().rowsParseFinished(rowCount);
+      }
+      return new Iterator<InternalRow>() {
+        private long remaining = rowCount;
+
+        @Override
+        public boolean hasNext() {
+          return remaining > 0;
+        }
+
+        @Override
+        public InternalRow next() {
+          if (remaining <= 0) {
+            throw new NoSuchElementException();
+          }
+          remaining--;
+          return InternalRow.empty();
+        }
+      };
+    }
+
+    @Override
+    public int getBatchSizeInBytes(ReadRowsResponse response) {
+      if (response.getUncompressedByteSize() > 0) {
+        return Ints.saturatedCast(response.getUncompressedByteSize());
+      }
+      return response.getSerializedSize();
     }
   }
 }

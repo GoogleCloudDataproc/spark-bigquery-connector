@@ -18,6 +18,9 @@ package com.google.cloud.spark.bigquery;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.auth.Credentials;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.ImpersonatedCredentials;
 import com.google.cloud.bigquery.connector.common.UserAgentProvider;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
@@ -221,6 +224,82 @@ public class InjectorBuilderTest {
           .isPresent();
     } finally {
       spark.conf().unset("spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf");
+    }
+  }
+
+  @Test
+  public void testUseExplicitCredentialsOnlyIgnoresSessionCredentialsAndImpersonation() {
+    SparkSession spark =
+        SparkSession.builder()
+            .master("local[1]")
+            .appName("explicit-credentials-security-test")
+            .getOrCreate()
+            .newSession();
+    spark.conf().set("spark.datasource.bigquery.gcpAccessToken", "global-session-token");
+    spark
+        .conf()
+        .set(
+            "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+            "global-sa@example.iam.gserviceaccount.com");
+    spark
+        .conf()
+        .set(
+            "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice",
+            "alice-sa@example.iam.gserviceaccount.com");
+    spark
+        .conf()
+        .set(
+            "spark.datasource.bigquery.credentialsScopes",
+            "https://www.googleapis.com/auth/bigquery.readonly");
+    try {
+      Injector injector =
+          new InjectorBuilder()
+              .withSpark(spark)
+              .withOptions(
+                  ImmutableMap.of(
+                      "table",
+                      "foo.bar",
+                      "gcpAccessToken",
+                      "per-query-token",
+                      "useExplicitCredentialsOnly",
+                      "true"))
+              .build();
+      SparkBigQueryConfig config = injector.getInstance(SparkBigQueryConfig.class);
+      Credentials credentials = config.createCredentials();
+      assertThat(credentials).isInstanceOf(GoogleCredentials.class);
+      assertThat(credentials).isNotInstanceOf(ImpersonatedCredentials.class);
+      assertThat(((GoogleCredentials) credentials).getAccessToken().getTokenValue())
+          .isEqualTo("per-query-token");
+      assertThat(config.getImpersonationServiceAccount()).isEmpty();
+      assertThat(config.getImpersonationServiceAccountsForUsers()).hasValue(ImmutableMap.of());
+      assertThat(config.getCredentialsScopes()).isEmpty();
+
+      spark.conf().set("spark.datasource.bigquery.useExplicitCredentialsOnly", "true");
+      Injector invalidConfInjector =
+          new InjectorBuilder()
+              .withSpark(spark)
+              .withOptions(ImmutableMap.of("table", "foo.bar", "gcpAccessToken", "per-query-token"))
+              .build();
+      RuntimeException confError =
+          assertThrows(
+              RuntimeException.class,
+              () -> invalidConfInjector.getInstance(SparkBigQueryConfig.class));
+      assertThat(
+              Throwables.getCausalChain(confError).stream()
+                  .map(Throwable::getMessage)
+                  .filter(
+                      msg ->
+                          msg != null
+                              && msg.contains(
+                                  "can only be set via per-query options or table properties"))
+                  .findFirst())
+          .isPresent();
+    } finally {
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessToken");
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccount");
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.Alice");
+      spark.conf().unset("spark.datasource.bigquery.credentialsScopes");
+      spark.conf().unset("spark.datasource.bigquery.useExplicitCredentialsOnly");
     }
   }
 }

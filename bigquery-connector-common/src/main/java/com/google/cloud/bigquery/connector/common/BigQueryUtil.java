@@ -1455,4 +1455,91 @@ public class BigQueryUtil {
   public static boolean isCdcPseudoColumn(Field field) {
     return BigQueryUtil.CDC_PSEUDO_COLUMNS.contains(field.getName().toUpperCase(Locale.ENGLISH));
   }
+
+  private static final ImmutableSet<LegacySQLTypeName> SMALL_FIXED_SIZE_TYPES =
+      ImmutableSet.of(
+          LegacySQLTypeName.BOOLEAN,
+          LegacySQLTypeName.INTEGER,
+          LegacySQLTypeName.FLOAT,
+          LegacySQLTypeName.DATE,
+          LegacySQLTypeName.TIME,
+          LegacySQLTypeName.DATETIME,
+          LegacySQLTypeName.TIMESTAMP);
+
+  /**
+   * Selects a single lightweight top-level column for empty-projection Storage Read API scans so
+   * the server does not transfer all columns of a wide table just to count rows.
+   *
+   * <p>Columns with policy tags are skipped so column-level access control on unrelated columns
+   * does not fail an empty-projection count, and names containing '.' are skipped because {@link
+   * ReadSessionCreator} treats dotted names as nested struct paths. Returns an empty list if no
+   * suitable column can be chosen, letting the Storage Read API fall back to its default behavior.
+   */
+  public static ImmutableList<String> selectMinimalColumnForEmptyProjection(
+      @Nullable TableInfo tableInfo) {
+    FieldList fields = getSchemaFields(tableInfo);
+    if (fields == null) {
+      return ImmutableList.of();
+    }
+    String fallbackScalar = null;
+    String fallbackAny = null;
+    for (Field field : fields) {
+      if (!isEligibleEmptyProjectionField(field)) {
+        continue;
+      }
+      String name = field.getName();
+      if (isSmallFixedSizeScalar(field)) {
+        return ImmutableList.of(name);
+      }
+      if (isNonRepeatedScalar(field)) {
+        if (fallbackScalar == null) {
+          fallbackScalar = name;
+        }
+      } else if (fallbackAny == null) {
+        fallbackAny = name;
+      }
+    }
+    return Optional.ofNullable(fallbackScalar != null ? fallbackScalar : fallbackAny)
+        .map(ImmutableList::of)
+        .orElseGet(ImmutableList::of);
+  }
+
+  private static boolean isNonRepeatedScalar(Field field) {
+    return field.getMode() != Mode.REPEATED && !LegacySQLTypeName.RECORD.equals(field.getType());
+  }
+
+  private static boolean isSmallFixedSizeScalar(Field field) {
+    return isNonRepeatedScalar(field) && SMALL_FIXED_SIZE_TYPES.contains(field.getType());
+  }
+
+  @Nullable
+  private static FieldList getSchemaFields(@Nullable TableInfo tableInfo) {
+    if (tableInfo == null
+        || tableInfo.getDefinition() == null
+        || tableInfo.getDefinition().getSchema() == null) {
+      return null;
+    }
+    return tableInfo.getDefinition().getSchema().getFields();
+  }
+
+  private static boolean isEligibleEmptyProjectionField(Field field) {
+    String name = field.getName();
+    return name != null && !name.isEmpty() && !name.contains(".") && !hasPolicyTags(field);
+  }
+
+  private static boolean hasPolicyTags(Field field) {
+    if (field.getPolicyTags() != null
+        && field.getPolicyTags().getNames() != null
+        && !field.getPolicyTags().getNames().isEmpty()) {
+      return true;
+    }
+    if (field.getSubFields() != null) {
+      for (Field subField : field.getSubFields()) {
+        if (hasPolicyTags(subField)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 }
