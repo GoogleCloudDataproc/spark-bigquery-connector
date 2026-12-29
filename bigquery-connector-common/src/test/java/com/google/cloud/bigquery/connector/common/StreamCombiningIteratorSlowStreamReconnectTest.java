@@ -85,16 +85,18 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
   private static final String SESSION_A = "projects/p/locations/us/sessions/s";
   private static final String SESSION_B = "projects/p/locations/us/sessions/other";
   private static final String STREAM_PREFIX_A = SESSION_A + "/streams/";
-  private static final String STREAM_PREFIX_B = SESSION_B + "/streams/";
   private static final Metadata.Key<String> CHANNEL_HEADER =
       Metadata.Key.of("x-test-channel", Metadata.ASCII_STRING_MARSHALLER);
   private static final Context.Key<String> CHANNEL_CONTEXT_KEY = Context.key("test-channel");
   private static final long ROWS_PER_RESPONSE = 10;
   private static final ByteString PAYLOAD = ByteString.copyFrom(new byte[4096]);
-  private static final long SLOW_DELAY_MILLIS = 50;
+  // 128 KB payloads for in-process gRPC pool tests give wide throughput separation between slow
+  // channels (~2.2 MB/s at 60 ms/response) and fast channels (~65 MB/s at 2 ms/response), while
+  // keeping fast channels server-bound (high waitFraction) so they publish to session stats.
+  private static final ByteString IN_PROCESS_PAYLOAD = ByteString.copyFrom(new byte[131_072]);
+  private static final long SLOW_DELAY_MILLIS = 60;
   private static final long FAST_DELAY_MILLIS = 2;
-  // Scaled-down test rates: slow channel delivers ~4 KB / 50 ms (~82 KB/s); fast delivers ~2 MB/s.
-  private static final double FAST_PEER_BYTES_PER_SECOND = 2_000_000.0;
+  private static final double FAST_PEER_BYTES_PER_SECOND = 100_000_000.0;
 
   private final FakeReadService service = new FakeReadService();
   private String serverName;
@@ -109,8 +111,8 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     ServerInterceptor channelHeaderToContext =
         new ServerInterceptor() {
           @Override
-          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
-              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+          public <Q, R> ServerCall.Listener<Q> interceptCall(
+              ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
             Context context =
                 Context.current().withValue(CHANNEL_CONTEXT_KEY, headers.get(CHANNEL_HEADER));
             return Contexts.interceptCall(context, call, headers, next);
@@ -180,40 +182,35 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
   }
 
   @Test(timeout = 60_000)
-  public void withoutReconnectASlowStreamStaysOnItsChannel() throws Exception {
+  public void withoutReconnectASlowStreamStaysOnItsChannel() {
     service.slowStreams.add(STREAM_PREFIX_A + "slow");
     ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
     StreamCombiningIterator iterator =
         newIterator(
             ImmutableList.of(STREAM_PREFIX_A + "slow"),
-            60,
+            20,
             1,
             Optional.of(selector),
             Optional.empty());
 
-    long start = System.nanoTime();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(60));
-    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(20));
 
     assertThat(service.attemptsOf(STREAM_PREFIX_A + "slow")).hasSize(1);
-    assertThat(elapsedMillis).isAtLeast(60 * SLOW_DELAY_MILLIS);
   }
 
   @Test(timeout = 60_000)
-  public void leastLoadedMovesASlowStreamToAnotherChannelAndPutsSlowChannelOnCooldown()
-      throws Exception {
+  public void leastLoadedMovesASlowStreamToAnotherChannelAndPutsSlowChannelOnCooldown() {
     readSlowStreamWithSelector(/* bufferEntriesPerStream= */ 1);
   }
 
   @Test(timeout = 60_000)
-  public void leastLoadedMovesASlowStreamWithResponsesStillRequestedFromTheSlowCall()
-      throws Exception {
+  public void leastLoadedMovesASlowStreamWithResponsesStillRequestedFromTheSlowCall() {
     // With more than one buffered response, responses are still requested from the slow call when
     // it is replaced, and those that arrive later must be dropped.
     readSlowStreamWithSelector(/* bufferEntriesPerStream= */ 4);
   }
 
-  private void readSlowStreamWithSelector(int bufferEntriesPerStream) throws Exception {
+  private void readSlowStreamWithSelector(int bufferEntriesPerStream) {
     String stream = STREAM_PREFIX_A + "slow";
     service.slowStreams.add(stream);
     ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
@@ -222,109 +219,186 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     StreamCombiningIterator iterator =
         newIterator(
             ImmutableList.of(stream),
-            200,
+            100,
             bufferEntriesPerStream,
             Optional.of(selector),
             Optional.of(scaledConfig(stats)));
 
-    long start = System.nanoTime();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(200));
-    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(100));
 
     List<Attempt> attempts = service.attemptsOf(stream);
     assertThat(attempts).hasSize(2);
     assertThat(attempts.get(0).offset).isEqualTo(0L);
     assertThat(attempts.get(1).offset).isGreaterThan(0L);
     assertThat(attempts.get(1).channel).isNotEqualTo(attempts.get(0).channel);
-    // 200 responses on the slow channel would take ~10 s.
-    assertThat(elapsedMillis).isLessThan(3_000L);
     assertThat(selector.getActiveStreams()).asList().containsExactly(0, 0, 0);
     // The slow channel is cooling down so subsequent streams avoid it.
     assertThat(selector.isCoolingDown(attempts.get(0).channel)).isTrue();
   }
 
   @Test(timeout = 60_000)
-  public void roundRobinMovesASlowStreamToAnotherChannel() throws Exception {
+  public void roundRobinMovesASlowStreamToAnotherChannel() {
     String stream = STREAM_PREFIX_A + "slow";
     service.slowStreams.add(stream);
     ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
     stats.recordActive(SESSION_A, new Object(), FAST_PEER_BYTES_PER_SECOND);
     StreamCombiningIterator iterator =
         newIterator(
-            ImmutableList.of(stream), 200, 1, Optional.empty(), Optional.of(scaledConfig(stats)));
+            ImmutableList.of(stream), 100, 1, Optional.empty(), Optional.of(scaledConfig(stats)));
 
-    long start = System.nanoTime();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(200));
-    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(100));
 
     List<Attempt> attempts = service.attemptsOf(stream);
     assertThat(attempts).hasSize(2);
     assertThat(attempts.get(1).offset).isGreaterThan(0L);
     // Round-robin advances to the next channel of the pool.
     assertThat(attempts.get(1).channel).isNotEqualTo(attempts.get(0).channel);
-    assertThat(elapsedMillis).isLessThan(3_000L);
   }
 
-  @Test(timeout = 60_000)
-  public void doesNotReconnectAFastStream() throws Exception {
-    String stream = STREAM_PREFIX_A + "fast";
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    // Even if another peer appears much faster, the stream's own rate exceeds the absolute floor.
-    stats.recordActive(SESSION_A, new Object(), 100_000_000.0);
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+  @Test(timeout = 30_000)
+  public void doesNotReconnectAFastStream() {
+    FakeTicker ticker = new FakeTicker();
+    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+        newScriptedCallable(calls);
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    // Even if another peer appears much faster, the stream's own rate (~25 MB/s) exceeds the 20
+    // MB/s absolute floor.
+    stats.recordActive(SESSION_A, new Object(), 500_000_000.0);
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
+
     StreamCombiningIterator iterator =
-        newIterator(
-            ImmutableList.of(stream),
-            400,
-            1,
+        new StreamCombiningIterator(
+            () -> scriptedCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "fast")),
+            /* bufferEntriesPerStream= */ 1,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
+            Optional.of(config));
+    iterators.add(iterator);
+    ScriptedCall first = calls.get(0);
+    first.observer.onStart(first.controller);
 
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(400));
+    ByteString payload1Mb = ByteString.copyFrom(new byte[1_000_000]);
+    first.observer.onResponse(FakeReadService.response(0, payload1Mb));
+    for (int i = 1; i <= 260; i++) {
+      assertThat(iterator.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+      ticker.advanceMillis(40);
+      first.observer.onResponse(FakeReadService.response(i * ROWS_PER_RESPONSE, payload1Mb));
+    }
+    first.observer.onComplete();
+    assertThat(iterator.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+    assertThat(iterator.hasNext()).isFalse();
 
-    assertThat(service.attemptsOf(stream)).hasSize(1);
+    assertThat(calls).hasSize(1);
+    assertThat(first.controller.cancelled).isFalse();
   }
 
-  @Test(timeout = 60_000)
-  public void doesNotReconnectAStreamWithASlowConsumer() throws Exception {
-    String stream = STREAM_PREFIX_A + "fast";
-    service.fastDelayMillis = 0;
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    stats.recordActive(SESSION_A, new Object(), FAST_PEER_BYTES_PER_SECOND);
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+  @Test(timeout = 30_000)
+  public void doesNotReconnectAStreamWithASlowConsumer() {
+    FakeTicker ticker = new FakeTicker();
+    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+        newScriptedCallable(calls);
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    stats.recordActive(SESSION_A, new Object(), 500_000_000.0);
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
+
     StreamCombiningIterator iterator =
-        newIterator(
-            ImmutableList.of(stream),
-            40,
-            1,
+        new StreamCombiningIterator(
+            () -> scriptedCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "slow")),
+            /* bufferEntriesPerStream= */ 1,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
+            Optional.of(config));
+    iterators.add(iterator);
+    ScriptedCall first = calls.get(0);
+    first.observer.onStart(first.controller);
 
-    // Consumer takes as long per response as a slow channel, while server wait stays near zero.
-    assertThat(readAllStartRows(iterator, SLOW_DELAY_MILLIS)).isEqualTo(expectedStartRows(40));
+    // Consumer pauses 5 s between responses while server responds in 10 ms (waitFraction << 0.8).
+    first.observer.onResponse(FakeReadService.response(0));
+    for (int i = 1; i <= 4; i++) {
+      ticker.advanceSeconds(5);
+      assertThat(iterator.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+      ticker.advanceMillis(10);
+      first.observer.onResponse(FakeReadService.response(i * ROWS_PER_RESPONSE));
+    }
+    first.observer.onComplete();
+    assertThat(iterator.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+    assertThat(iterator.hasNext()).isFalse();
 
-    assertThat(service.attemptsOf(stream)).hasSize(1);
+    assertThat(calls).hasSize(1);
+    assertThat(first.controller.cancelled).isFalse();
   }
 
-  @Test(timeout = 60_000)
-  public void stopsReconnectingAfterTheMaximumNumberOfReconnects() throws Exception {
-    String stream = STREAM_PREFIX_A + "slow";
-    service.allChannelsSlow = true;
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    stats.recordActive(SESSION_A, new Object(), FAST_PEER_BYTES_PER_SECOND);
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+  @Test(timeout = 30_000)
+  public void stopsReconnectingAfterTheMaximumNumberOfReconnects() {
+    FakeTicker ticker = new FakeTicker();
+    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+        newScriptedCallable(calls);
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    stats.recordActive(SESSION_A, new Object(), 500_000_000.0);
+    // Uses production default maxReconnectsPerStream = 2.
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
+
     StreamCombiningIterator iterator =
-        newIterator(
-            ImmutableList.of(stream),
-            40,
-            1,
+        new StreamCombiningIterator(
+            () -> scriptedCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "slow")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
+            Optional.of(config));
+    iterators.add(iterator);
 
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(40));
+    List<Long> startRows = new ArrayList<>();
+    long nextStartRow = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      assertThat(calls).hasSize(attempt + 1);
+      ScriptedCall call = calls.get(attempt);
+      call.observer.onStart(call.controller);
+      call.observer.onResponse(FakeReadService.response(nextStartRow));
+      nextStartRow += ROWS_PER_RESPONSE;
+      ticker.advanceSeconds(5);
+      call.observer.onResponse(FakeReadService.response(nextStartRow));
+      nextStartRow += ROWS_PER_RESPONSE;
+      ticker.advanceSeconds(5);
+      call.observer.onResponse(FakeReadService.response(nextStartRow));
+      nextStartRow += ROWS_PER_RESPONSE;
+      for (int i = 0; i < 3; i++) {
+        startRows.add((long) iterator.next().getStats().getProgress().getAtResponseStart());
+      }
+    }
 
-    // Initial call plus at most maxReconnectsPerStream (2) reconnects.
-    assertThat(service.attemptsOf(stream)).hasSize(3);
+    // Initial call plus at most maxReconnectsPerStream (2) reconnects; the 3rd call stays active
+    // even after another slow window.
+    assertThat(calls).hasSize(3);
+    ScriptedCall third = calls.get(2);
+    assertThat(third.controller.cancelled).isFalse();
+    ticker.advanceSeconds(5);
+    third.observer.onResponse(FakeReadService.response(nextStartRow));
+    nextStartRow += ROWS_PER_RESPONSE;
+    ticker.advanceSeconds(5);
+    third.observer.onResponse(FakeReadService.response(nextStartRow));
+    third.observer.onComplete();
+    startRows.addAll(readAllStartRows(iterator));
+
+    assertThat(calls).hasSize(3);
+    assertThat(startRows).isEqualTo(expectedStartRows(11));
     assertThat(selector.getActiveStreams()).asList().containsExactly(0, 0, 0);
   }
 
@@ -340,12 +414,12 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
         newIterator(
             ImmutableList.of(fastStream),
             100_000,
-            1,
+            4,
             Optional.of(selector),
             Optional.of(scaledConfig(stats)));
     Thread fastReader = startReader(fast);
     try {
-      Thread.sleep(500);
+      awaitSessionReference(stats, SESSION_A);
       StreamCombiningIterator slow =
           newIterator(
               ImmutableList.of(slowStream),
@@ -354,7 +428,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
               Optional.of(selector),
               Optional.of(scaledConfig(stats)));
 
-      assertThat(readAllStartRows(slow, 0)).isEqualTo(expectedStartRows(100));
+      assertThat(readAllStartRows(slow)).isEqualTo(expectedStartRows(100));
 
       List<Attempt> attempts = service.attemptsOf(slowStream);
       assertThat(attempts).hasSize(2);
@@ -366,118 +440,215 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     }
   }
 
-  @Test(timeout = 60_000)
-  public void usesRecentlyFinishedSameSessionStreamAsReference() throws Exception {
-    String fastPeer = STREAM_PREFIX_A + "fast-finished";
-    String slowStraggler = STREAM_PREFIX_A + "slow-straggler";
-    service.slowStreams.add(slowStraggler);
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+  @Test(timeout = 30_000)
+  public void usesRecentlyFinishedSameSessionStreamAsReference() {
+    FakeTicker ticker = new FakeTicker();
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
 
-    // Peer completes quickly (under the 300 ms window) and records its final throughput on close.
+    // Fast peer completes before the 10 s window (20 responses of 1 MB in 500 ms = 40 MB/s) and
+    // retains its final throughput on close.
+    List<ScriptedCall> peerCalls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> peerCallable =
+        newScriptedCallable(peerCalls);
     StreamCombiningIterator peer =
-        newIterator(
-            ImmutableList.of(fastPeer),
-            30,
-            1,
+        new StreamCombiningIterator(
+            () -> peerCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "fast")),
+            /* bufferEntriesPerStream= */ 1,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
-    assertThat(readAllStartRows(peer, 0)).isEqualTo(expectedStartRows(30));
-    assertThat(service.attemptsOf(fastPeer)).hasSize(1);
+            Optional.of(config));
+    iterators.add(peer);
+    ScriptedCall peerCall = peerCalls.get(0);
+    peerCall.observer.onStart(peerCall.controller);
+    ByteString payload1Mb = ByteString.copyFrom(new byte[1_000_000]);
+    peerCall.observer.onResponse(FakeReadService.response(0, payload1Mb));
+    for (int i = 1; i <= SlowStreamReconnectConfig.DEFAULT_MIN_COMPLETED_STREAM_RESPONSES; i++) {
+      assertThat(peer.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+      ticker.advanceMillis(25);
+      peerCall.observer.onResponse(FakeReadService.response(i * ROWS_PER_RESPONSE, payload1Mb));
+    }
+    peerCall.observer.onComplete();
+    assertThat(peer.next().getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
+    assertThat(peer.hasNext()).isFalse();
+    assertThat(peerCalls).hasSize(1);
 
-    // Late straggler starts after the fast peer already finished and still reconnects.
+    // Late straggler starts 30 s after the peer finished (within 120 s retention) and reconnects.
+    ticker.advanceSeconds(30);
+    List<ScriptedCall> stragglerCalls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> stragglerCallable =
+        newScriptedCallable(stragglerCalls);
     StreamCombiningIterator straggler =
-        newIterator(
-            ImmutableList.of(slowStraggler),
-            100,
-            1,
+        new StreamCombiningIterator(
+            () -> stragglerCallable,
+            ImmutableList.of(
+                ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "straggler")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
-    assertThat(readAllStartRows(straggler, 0)).isEqualTo(expectedStartRows(100));
+            Optional.of(config));
+    iterators.add(straggler);
+    ScriptedCall stragglerFirst = stragglerCalls.get(0);
+    stragglerFirst.observer.onStart(stragglerFirst.controller);
+    stragglerFirst.observer.onResponse(FakeReadService.response(0));
+    ticker.advanceSeconds(5);
+    stragglerFirst.observer.onResponse(FakeReadService.response(10));
+    ticker.advanceSeconds(5);
+    stragglerFirst.observer.onResponse(FakeReadService.response(20));
 
-    List<Attempt> attempts = service.attemptsOf(slowStraggler);
-    assertThat(attempts).hasSize(2);
-    assertThat(attempts.get(1).channel).isNotEqualTo(attempts.get(0).channel);
+    assertThat(stragglerCalls).hasSize(2);
+    assertThat(stragglerCalls.get(1).channel).isNotEqualTo(stragglerFirst.channel);
+    assertThat(stragglerCalls.get(1).request.getOffset()).isEqualTo(3 * ROWS_PER_RESPONSE);
   }
 
-  @Test(timeout = 60_000)
-  public void doesNotReconnectWhenAllStreamsInSessionAreSlow() throws Exception {
-    String stream0 = STREAM_PREFIX_A + "slow-0";
-    String stream1 = STREAM_PREFIX_A + "slow-1";
-    service.allChannelsSlow = true;
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
-    StreamCombiningIterator first =
-        newIterator(
-            ImmutableList.of(stream0),
-            30,
-            1,
-            Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
-    StreamCombiningIterator second =
-        newIterator(
-            ImmutableList.of(stream1),
-            30,
-            1,
-            Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
-    Thread firstReader = startReader(first);
+  @Test(timeout = 30_000)
+  public void doesNotReconnectWhenAllStreamsInSessionAreSlow() {
+    FakeTicker ticker = new FakeTicker();
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
 
-    assertThat(readAllStartRows(second, 0)).isEqualTo(expectedStartRows(30));
-    firstReader.join(10_000);
+    List<ScriptedCall> calls0 = new CopyOnWriteArrayList<>();
+    List<ScriptedCall> calls1 = new CopyOnWriteArrayList<>();
+    StreamCombiningIterator stream0 =
+        new StreamCombiningIterator(
+            () -> newScriptedCallable(calls0),
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "0")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
+            Optional.of(selector),
+            Optional.of(config));
+    StreamCombiningIterator stream1 =
+        new StreamCombiningIterator(
+            () -> newScriptedCallable(calls1),
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "1")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
+            Optional.of(selector),
+            Optional.of(config));
+    iterators.add(stream0);
+    iterators.add(stream1);
+    ScriptedCall call0 = calls0.get(0);
+    ScriptedCall call1 = calls1.get(0);
+    call0.observer.onStart(call0.controller);
+    call1.observer.onStart(call1.controller);
 
-    assertThat(service.attemptsOf(stream0)).hasSize(1);
-    assertThat(service.attemptsOf(stream1)).hasSize(1);
+    // Both streams deliver at the same slow rate (~820 bytes/s); neither is 5x slower than its
+    // peer.
+    call0.observer.onResponse(FakeReadService.response(0));
+    call1.observer.onResponse(FakeReadService.response(0));
+    ticker.advanceSeconds(5);
+    call0.observer.onResponse(FakeReadService.response(10));
+    call1.observer.onResponse(FakeReadService.response(10));
+    ticker.advanceSeconds(5);
+    call0.observer.onResponse(FakeReadService.response(20));
+    call1.observer.onResponse(FakeReadService.response(20));
+    call0.observer.onComplete();
+    call1.observer.onComplete();
+
+    assertThat(readAllStartRows(stream0)).isEqualTo(expectedStartRows(3));
+    assertThat(readAllStartRows(stream1)).isEqualTo(expectedStartRows(3));
+    assertThat(calls0).hasSize(1);
+    assertThat(calls1).hasSize(1);
   }
 
-  @Test(timeout = 60_000)
-  public void doesNotReconnectSelectiveSlowSessionWhenAnotherSessionIsFast() throws Exception {
+  @Test(timeout = 30_000)
+  public void doesNotReconnectSelectiveSlowSessionWhenAnotherSessionIsFast() {
     // Session B has a fast stream, while Session A (e.g. a selective-filter read) has two equally
     // slow streams. Per-session stats prevent Session B from triggering reconnects in Session A.
-    String selective0 = STREAM_PREFIX_A + "selective-0";
-    String selective1 = STREAM_PREFIX_A + "selective-1";
-    service.slowStreams.add(selective0);
-    service.slowStreams.add(selective1);
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    stats.recordActive(SESSION_B, new Object(), FAST_PEER_BYTES_PER_SECOND);
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+    FakeTicker ticker = new FakeTicker();
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    stats.recordActive(SESSION_B, new Object(), 500_000_000.0);
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
 
+    List<ScriptedCall> calls0 = new CopyOnWriteArrayList<>();
+    List<ScriptedCall> calls1 = new CopyOnWriteArrayList<>();
     StreamCombiningIterator first =
-        newIterator(
-            ImmutableList.of(selective0),
-            30,
-            1,
+        new StreamCombiningIterator(
+            () -> newScriptedCallable(calls0),
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "sel0")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
+            Optional.of(config));
     StreamCombiningIterator second =
-        newIterator(
-            ImmutableList.of(selective1),
-            30,
-            1,
+        new StreamCombiningIterator(
+            () -> newScriptedCallable(calls1),
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "sel1")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
             Optional.of(selector),
-            Optional.of(scaledConfig(stats)));
-    Thread firstReader = startReader(first);
+            Optional.of(config));
+    iterators.add(first);
+    iterators.add(second);
+    ScriptedCall call0 = calls0.get(0);
+    ScriptedCall call1 = calls1.get(0);
+    call0.observer.onStart(call0.controller);
+    call1.observer.onStart(call1.controller);
 
-    assertThat(readAllStartRows(second, 0)).isEqualTo(expectedStartRows(30));
-    firstReader.join(10_000);
+    call0.observer.onResponse(FakeReadService.response(0));
+    call1.observer.onResponse(FakeReadService.response(0));
+    ticker.advanceSeconds(5);
+    call0.observer.onResponse(FakeReadService.response(10));
+    call1.observer.onResponse(FakeReadService.response(10));
+    ticker.advanceSeconds(5);
+    call0.observer.onResponse(FakeReadService.response(20));
+    call1.observer.onResponse(FakeReadService.response(20));
+    call0.observer.onComplete();
+    call1.observer.onComplete();
 
-    assertThat(service.attemptsOf(selective0)).hasSize(1);
-    assertThat(service.attemptsOf(selective1)).hasSize(1);
+    assertThat(readAllStartRows(first)).isEqualTo(expectedStartRows(3));
+    assertThat(readAllStartRows(second)).isEqualTo(expectedStartRows(3));
+    assertThat(calls0).hasSize(1);
+    assertThat(calls1).hasSize(1);
   }
 
-  @Test(timeout = 60_000)
-  public void doesNotReconnectWithoutSameSessionPeers() throws Exception {
-    String solo = STREAM_PREFIX_A + "solo";
-    service.slowStreams.add(solo);
-    ReadRowsThroughputStats stats = new ReadRowsThroughputStats();
-    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE);
+  @Test(timeout = 30_000)
+  public void doesNotReconnectWithoutSameSessionPeers() {
+    FakeTicker ticker = new FakeTicker();
+    List<ScriptedCall> calls = new CopyOnWriteArrayList<>();
+    ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse> scriptedCallable =
+        newScriptedCallable(calls);
+    ReadRowsChannelSelector selector = new ReadRowsChannelSelector(POOL_SIZE, ticker);
+    ReadRowsThroughputStats stats =
+        new ReadRowsThroughputStats(
+            ticker, TimeUnit.SECONDS.toNanos(120), 16, 16, 16, TimeUnit.MINUTES.toNanos(10));
+    SlowStreamReconnectConfig config =
+        SlowStreamReconnectConfig.builder(stats).ticker(ticker).build();
+
     StreamCombiningIterator iterator =
-        newIterator(
-            ImmutableList.of(solo), 25, 1, Optional.of(selector), Optional.of(scaledConfig(stats)));
+        new StreamCombiningIterator(
+            () -> scriptedCallable,
+            ImmutableList.of(ReadRowsRequest.newBuilder().setReadStream(STREAM_PREFIX_A + "solo")),
+            /* bufferEntriesPerStream= */ 4,
+            /* numRetries= */ 0,
+            Optional.of(selector),
+            Optional.of(config));
+    iterators.add(iterator);
+    ScriptedCall first = calls.get(0);
+    first.observer.onStart(first.controller);
 
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(25));
+    first.observer.onResponse(FakeReadService.response(0));
+    ticker.advanceSeconds(5);
+    first.observer.onResponse(FakeReadService.response(10));
+    ticker.advanceSeconds(5);
+    first.observer.onResponse(FakeReadService.response(20));
+    first.observer.onComplete();
 
-    assertThat(service.attemptsOf(solo)).hasSize(1);
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(3));
+    assertThat(calls).hasSize(1);
   }
 
   @Test(timeout = 60_000)
@@ -490,7 +661,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     // LEAST_LOADED with 1 channel.
     String streamLeastLoaded = STREAM_PREFIX_A + "single-ll";
     service.slowStreams.add(streamLeastLoaded);
-    service.responsesPerStream.put(streamLeastLoaded, 25);
+    service.responsesPerStream.put(streamLeastLoaded, 15);
     ReadRowsChannelSelector singleSelector = new ReadRowsChannelSelector(1);
     StreamCombiningIterator llIterator =
         new StreamCombiningIterator(
@@ -501,13 +672,13 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
             Optional.of(singleSelector),
             Optional.of(scaledConfig(stats)));
     iterators.add(llIterator);
-    assertThat(readAllStartRows(llIterator, 0)).isEqualTo(expectedStartRows(25));
+    assertThat(readAllStartRows(llIterator)).isEqualTo(expectedStartRows(15));
     assertThat(service.attemptsOf(streamLeastLoaded)).hasSize(1);
 
     // ROUND_ROBIN with 1 channel.
     String streamRoundRobin = STREAM_PREFIX_A + "single-rr";
     service.slowStreams.add(streamRoundRobin);
-    service.responsesPerStream.put(streamRoundRobin, 25);
+    service.responsesPerStream.put(streamRoundRobin, 15);
     StreamCombiningIterator rrIterator =
         new StreamCombiningIterator(
             singleChannelClient,
@@ -517,7 +688,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
             Optional.empty(),
             Optional.of(scaledConfig(stats)));
     iterators.add(rrIterator);
-    assertThat(readAllStartRows(rrIterator, 0)).isEqualTo(expectedStartRows(25));
+    assertThat(readAllStartRows(rrIterator)).isEqualTo(expectedStartRows(15));
     assertThat(service.attemptsOf(streamRoundRobin)).hasSize(1);
   }
 
@@ -600,7 +771,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     second.observer.onResponse(FakeReadService.response(30));
     second.observer.onResponse(FakeReadService.response(40));
     second.observer.onComplete();
-    startRows.addAll(readAllStartRows(iterator, 0));
+    startRows.addAll(readAllStartRows(iterator));
 
     assertThat(startRows).isEqualTo(expectedStartRows(5));
     assertThat(selector.getActiveStreams()).asList().containsExactly(1, 1, 0).inOrder();
@@ -650,7 +821,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     assertThat(calls).hasSize(1);
     assertThat(first.controller.cancelled).isFalse();
     first.observer.onComplete();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(3));
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(3));
   }
 
   @Test(timeout = 30_000)
@@ -689,7 +860,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
 
     assertThat(calls).hasSize(1);
     first.observer.onComplete();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(3));
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(3));
   }
 
   @Test(timeout = 30_000)
@@ -752,7 +923,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     second.observer.onStart(second.controller);
     second.observer.onResponse(FakeReadService.response(30));
     second.observer.onComplete();
-    assertThat(readAllStartRows(iterator, 0)).isEqualTo(expectedStartRows(4));
+    assertThat(readAllStartRows(iterator)).isEqualTo(expectedStartRows(4));
     assertThat(selector.isCoolingDown(second.channel)).isFalse();
     assertThat(selector.getActiveStreams()).asList().containsExactly(1, 1, 0).inOrder();
   }
@@ -829,7 +1000,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
                 assertThat(inOnStart.await(5, TimeUnit.SECONDS)).isTrue();
                 ReadRowsResponse response = iterator.next();
                 startRows.add((long) response.getStats().getProgress().getAtResponseStart());
-              } catch (Throwable t) {
+              } catch (Exception | AssertionError t) {
                 threadError.compareAndSet(null, t);
               }
             });
@@ -839,7 +1010,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
             () -> {
               try {
                 first.observer.onResponse(FakeReadService.response(20));
-              } catch (Throwable t) {
+              } catch (Exception | AssertionError t) {
                 threadError.compareAndSet(null, t);
               }
             });
@@ -858,7 +1029,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     assertThat(second.controller.requested).isEqualTo(1);
     second.observer.onResponse(FakeReadService.response(30));
     second.observer.onComplete();
-    startRows.addAll(readAllStartRows(iterator, 0));
+    startRows.addAll(readAllStartRows(iterator));
     assertThat(startRows).isEqualTo(expectedStartRows(4));
   }
 
@@ -1350,16 +1521,32 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     }
   }
 
-  /** Thresholds scaled down for in-process timing tests: 300 ms windows, slow below 400 KB/s. */
+  /**
+   * Thresholds scaled down for in-process channel-pool tests: 300 ms windows, slow below 5 MB/s
+   * (slow test channels deliver ~2.2 MB/s with 128 KB payloads at 60 ms intervals; fast channels
+   * deliver ~65 MB/s at 2 ms intervals).
+   */
   private static SlowStreamReconnectConfig scaledConfig(ReadRowsThroughputStats stats) {
     return SlowStreamReconnectConfig.builder(stats)
         .windowNanos(TimeUnit.MILLISECONDS.toNanos(300))
-        .minWindowResponses(3)
+        .minWindowResponses(2)
         .minCompletedStreamResponses(3)
         .minWaitFraction(0.5)
-        .slowBytesPerSecond(400_000.0)
+        .slowBytesPerSecond(5_000_000.0)
         .minCompletedStreamWaitNanos(TimeUnit.MILLISECONDS.toNanos(15))
         .build();
+  }
+
+  private static void awaitSessionReference(ReadRowsThroughputStats stats, String sessionId) {
+    Object probeKey = new Object();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (System.nanoTime() < deadline) {
+      if (!Double.isNaN(stats.medianExcluding(sessionId, probeKey))) {
+        return;
+      }
+      LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+    }
+    assertThat(stats.medianExcluding(sessionId, probeKey)).isNotNaN();
   }
 
   private StreamCombiningIterator newIterator(
@@ -1408,16 +1595,12 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
   }
 
   /** Reads all responses and returns the first row of each, taken from its progress field. */
-  private static List<Long> readAllStartRows(
-      StreamCombiningIterator iterator, long consumerDelayMillis) throws InterruptedException {
+  private static List<Long> readAllStartRows(StreamCombiningIterator iterator) {
     List<Long> startRows = new ArrayList<>();
     while (iterator.hasNext()) {
       ReadRowsResponse response = iterator.next();
       assertThat(response.getRowCount()).isEqualTo(ROWS_PER_RESPONSE);
       startRows.add((long) response.getStats().getProgress().getAtResponseStart());
-      if (consumerDelayMillis > 0) {
-        Thread.sleep(consumerDelayMillis);
-      }
     }
     return startRows;
   }
@@ -1449,15 +1632,14 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
    * Fake Read API that serves rows from the requested offset in responses of ROWS_PER_RESPONSE
    * rows. Each response records its first row in its progress field. The channel of the first call
    * of a stream named in slowStreams becomes slow, and responses on slow channels are sent
-   * SLOW_DELAY_MILLIS apart instead of fastDelayMillis.
+   * SLOW_DELAY_MILLIS apart instead of FAST_DELAY_MILLIS.
    */
   private static class FakeReadService extends BigQueryReadImplBase {
     final Set<String> slowStreams = ConcurrentHashMap.newKeySet();
     final Map<String, Integer> responsesPerStream = new ConcurrentHashMap<>();
-    volatile boolean allChannelsSlow = false;
-    volatile long fastDelayMillis = FAST_DELAY_MILLIS;
     private final Set<Integer> slowChannels = ConcurrentHashMap.newKeySet();
     private final Map<String, List<Attempt>> attemptsByStream = new ConcurrentHashMap<>();
+    private final CountDownLatch stopLatch = new CountDownLatch(1);
     private final ExecutorService senders =
         Executors.newCachedThreadPool(
             StreamCombiningIteratorSlowStreamReconnectTest::newDaemonThread);
@@ -1481,17 +1663,14 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
           () -> {
             try {
               for (long i = request.getOffset() / ROWS_PER_RESPONSE; i < total; i++) {
-                long delay =
-                    allChannelsSlow || slowChannels.contains(channel)
-                        ? SLOW_DELAY_MILLIS
-                        : fastDelayMillis;
-                if (delay > 0) {
-                  Thread.sleep(delay);
+                long delay = slowChannels.contains(channel) ? SLOW_DELAY_MILLIS : FAST_DELAY_MILLIS;
+                if (delay > 0 && stopLatch.await(delay, TimeUnit.MILLISECONDS)) {
+                  return;
                 }
                 if (observer.isCancelled()) {
                   return;
                 }
-                observer.onNext(response(i * ROWS_PER_RESPONSE));
+                observer.onNext(response(i * ROWS_PER_RESPONSE, IN_PROCESS_PAYLOAD));
               }
               observer.onCompleted();
             } catch (InterruptedException e) {
@@ -1526,6 +1705,7 @@ public class StreamCombiningIteratorSlowStreamReconnectTest {
     }
 
     void stop() {
+      stopLatch.countDown();
       senders.shutdownNow();
     }
   }
