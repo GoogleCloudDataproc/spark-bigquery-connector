@@ -185,15 +185,13 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       Optional<SlowStreamReconnectConfig> slowStreamReconnect,
       Function<String, Optional<String>> identityTokenSupplier) {
     this(
-        client::readRowsCallable,
-        resolveClientEndpoint(client),
-        isSingleChannelPool(client, channelSelector),
-        requests,
-        bufferEntriesPerStream,
-        numRetries,
-        channelSelector,
-        slowStreamReconnect,
-        identityTokenSupplier);
+        InitParams.builder(client::readRowsCallable, requests, bufferEntriesPerStream, numRetries)
+            .resolvedEndpoint(resolveClientEndpoint(client))
+            .singleChannelPool(isSingleChannelPool(client, channelSelector))
+            .channelSelector(channelSelector)
+            .slowStreamReconnect(slowStreamReconnect)
+            .identityTokenSupplier(identityTokenSupplier)
+            .build());
   }
 
   /** Takes the ReadRows callable directly so unit tests can script callbacks deterministically. */
@@ -206,30 +204,18 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       Optional<ReadRowsChannelSelector> channelSelector,
       Optional<SlowStreamReconnectConfig> slowStreamReconnect) {
     this(
-        readRowsCallable,
-        /* resolvedEndpoint= */ null,
-        channelSelector.map(selector -> selector.getNumChannels() <= 1).orElse(false),
-        requests,
-        bufferEntriesPerStream,
-        numRetries,
-        channelSelector,
-        slowStreamReconnect,
-        StreamCombiningIterator::getCachedIdentityToken);
+        InitParams.builder(readRowsCallable, requests, bufferEntriesPerStream, numRetries)
+            .singleChannelPool(
+                channelSelector.map(selector -> selector.getNumChannels() <= 1).orElse(false))
+            .channelSelector(channelSelector)
+            .slowStreamReconnect(slowStreamReconnect)
+            .build());
   }
 
-  private StreamCombiningIterator(
-      Supplier<ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>> readRowsCallable,
-      String resolvedEndpoint,
-      boolean singleChannelPool,
-      Collection<ReadRowsRequest.Builder> requests,
-      int bufferEntriesPerStream,
-      int numRetries,
-      Optional<ReadRowsChannelSelector> channelSelector,
-      Optional<SlowStreamReconnectConfig> slowStreamReconnect,
-      Function<String, Optional<String>> identityTokenSupplier) {
-    this.readRowsCallable = readRowsCallable;
-    this.channelSelector = channelSelector;
-    if (slowStreamReconnect.isPresent() && singleChannelPool) {
+  private StreamCombiningIterator(InitParams params) {
+    this.readRowsCallable = params.readRowsCallable;
+    this.channelSelector = params.channelSelector;
+    if (params.slowStreamReconnect.isPresent() && params.singleChannelPool) {
       // Reconnecting on a single-channel pool reuses the same TCP connection and cannot move to
       // another network path.
       log.debug(
@@ -237,39 +223,129 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
               + " channel");
       this.slowStreamReconnect = Optional.empty();
     } else {
-      this.slowStreamReconnect = slowStreamReconnect;
+      this.slowStreamReconnect = params.slowStreamReconnect;
     }
-    this.identityTokenSupplier = identityTokenSupplier;
-    this.trustedIdentityTokenEndpoint = isTrustedIdentityTokenEndpoint(resolvedEndpoint);
+    this.identityTokenSupplier = params.identityTokenSupplier;
+    this.trustedIdentityTokenEndpoint = isTrustedIdentityTokenEndpoint(params.resolvedEndpoint);
     if (!this.trustedIdentityTokenEndpoint) {
       log.debug(
           "Omitting identity token for non-Google or unresolved Storage Read endpoint: {}",
-          resolvedEndpoint);
+          params.resolvedEndpoint);
     }
-    observersLeft = new AtomicInteger(requests.size());
-    this.bufferEntriesPerStream = bufferEntriesPerStream;
+    observersLeft = new AtomicInteger(params.requests.size());
+    this.bufferEntriesPerStream = params.bufferEntriesPerStream;
     Preconditions.checkArgument(
         this.bufferEntriesPerStream > 0,
         "bufferEntriesPerstream must be positive.  Received: %s",
         this.bufferEntriesPerStream);
-    if (this.bufferEntriesPerStream > 0 || requests.size() > 0) {
+    if (this.bufferEntriesPerStream > 0 || params.requests.size() > 0) {
       log.info(
           "new combining stream with {} streams and {} buffered entries",
-          requests.size(),
+          params.requests.size(),
           this.bufferEntriesPerStream);
     }
     // + 1 to leave space for terminal object.
-    responses = new ArrayBlockingQueue<>((requests.size() * this.bufferEntriesPerStream) + 1);
-    observersQueue = new ArrayBlockingQueue<>(requests.size() * this.bufferEntriesPerStream);
-    this.numRetries = numRetries;
-    observers = requests.stream().map(Observer::new).collect(Collectors.toList());
+    responses =
+        new ArrayBlockingQueue<>((params.requests.size() * this.bufferEntriesPerStream) + 1);
+    observersQueue = new ArrayBlockingQueue<>(params.requests.size() * this.bufferEntriesPerStream);
+    this.numRetries = params.numRetries;
+    observers = params.requests.stream().map(Observer::new).collect(Collectors.toList());
+    boolean initialized = false;
     try {
       for (Observer observer : observers) {
         newConnection(observer, observer.builder, NO_CHANNEL);
       }
-    } catch (Throwable t) {
-      cancel();
-      throw t;
+      initialized = true;
+    } finally {
+      if (!initialized) {
+        cancel();
+      }
+    }
+  }
+
+  private static final class InitParams {
+    final Supplier<ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>> readRowsCallable;
+    final String resolvedEndpoint;
+    final boolean singleChannelPool;
+    final Collection<ReadRowsRequest.Builder> requests;
+    final int bufferEntriesPerStream;
+    final int numRetries;
+    final Optional<ReadRowsChannelSelector> channelSelector;
+    final Optional<SlowStreamReconnectConfig> slowStreamReconnect;
+    final Function<String, Optional<String>> identityTokenSupplier;
+
+    private InitParams(Builder builder) {
+      this.readRowsCallable = builder.readRowsCallable;
+      this.resolvedEndpoint = builder.resolvedEndpoint;
+      this.singleChannelPool = builder.singleChannelPool;
+      this.requests = builder.requests;
+      this.bufferEntriesPerStream = builder.bufferEntriesPerStream;
+      this.numRetries = builder.numRetries;
+      this.channelSelector = builder.channelSelector;
+      this.slowStreamReconnect = builder.slowStreamReconnect;
+      this.identityTokenSupplier = builder.identityTokenSupplier;
+    }
+
+    static Builder builder(
+        Supplier<ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>> readRowsCallable,
+        Collection<ReadRowsRequest.Builder> requests,
+        int bufferEntriesPerStream,
+        int numRetries) {
+      return new Builder(readRowsCallable, requests, bufferEntriesPerStream, numRetries);
+    }
+
+    private static final class Builder {
+      private final Supplier<ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>>
+          readRowsCallable;
+      private final Collection<ReadRowsRequest.Builder> requests;
+      private final int bufferEntriesPerStream;
+      private final int numRetries;
+      private String resolvedEndpoint;
+      private boolean singleChannelPool;
+      private Optional<ReadRowsChannelSelector> channelSelector = Optional.empty();
+      private Optional<SlowStreamReconnectConfig> slowStreamReconnect = Optional.empty();
+      private Function<String, Optional<String>> identityTokenSupplier =
+          StreamCombiningIterator::getCachedIdentityToken;
+
+      private Builder(
+          Supplier<ServerStreamingCallable<ReadRowsRequest, ReadRowsResponse>> readRowsCallable,
+          Collection<ReadRowsRequest.Builder> requests,
+          int bufferEntriesPerStream,
+          int numRetries) {
+        this.readRowsCallable = readRowsCallable;
+        this.requests = requests;
+        this.bufferEntriesPerStream = bufferEntriesPerStream;
+        this.numRetries = numRetries;
+      }
+
+      Builder resolvedEndpoint(String resolvedEndpoint) {
+        this.resolvedEndpoint = resolvedEndpoint;
+        return this;
+      }
+
+      Builder singleChannelPool(boolean singleChannelPool) {
+        this.singleChannelPool = singleChannelPool;
+        return this;
+      }
+
+      Builder channelSelector(Optional<ReadRowsChannelSelector> channelSelector) {
+        this.channelSelector = channelSelector;
+        return this;
+      }
+
+      Builder slowStreamReconnect(Optional<SlowStreamReconnectConfig> slowStreamReconnect) {
+        this.slowStreamReconnect = slowStreamReconnect;
+        return this;
+      }
+
+      Builder identityTokenSupplier(Function<String, Optional<String>> identityTokenSupplier) {
+        this.identityTokenSupplier = identityTokenSupplier;
+        return this;
+      }
+
+      InitParams build() {
+        return new InitParams(this);
+      }
     }
   }
 
@@ -557,6 +633,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
                                       Collections.singletonList(token))))
                   .orElse(callContext);
         }
+        boolean started = false;
         try {
           int assignedChannel = NO_CHANNEL;
           if (channelSelector.isPresent()) {
@@ -575,14 +652,16 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           readRowsCallable
               .get()
               .call(request.build(), observer.newAttempt(assignedChannel), callContext);
+          started = true;
           return assignedChannel;
-        } catch (Throwable t) {
-          synchronized (observer.controllerLock) {
-            observer.currentAttempt = null;
+        } finally {
+          if (!started) {
+            synchronized (observer.controllerLock) {
+              observer.currentAttempt = null;
+            }
+            // No-op when no channel was acquired.
+            observer.releaseChannel();
           }
-          // No-op when no channel was acquired.
-          observer.releaseChannel();
-          throw t;
         }
       }
     }
@@ -625,16 +704,8 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     // the active call, so callbacks of cancelled or replaced calls are dropped.
     private volatile Attempt currentAttempt;
 
-    // Slow-stream detection state, guarded by controllerLock. A window starts at the first
-    // response of each call attempt so server startup latency is excluded. windowWaitNanos counts
-    // only the time when responses were requested but not yet received, excluding consumer time.
+    // Cross-attempt slow-stream tracking state, guarded by controllerLock.
     private int reconnects = 0;
-    private boolean windowStarted = false;
-    private long windowStartNanos;
-    private long windowWaitNanos;
-    private long windowBytes;
-    private int windowResponses;
-    private boolean windowThrottled;
     private long demandStartNanos;
 
     Observer(ReadRowsRequest.Builder builder) {
@@ -657,319 +728,6 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       if (acquired != NO_CHANNEL) {
         channelSelector.ifPresent(selector -> selector.release(acquired));
       }
-    }
-
-    private void onResponse(Attempt attempt, ReadRowsResponse value) {
-      long now = 0;
-      synchronized (controllerLock) {
-        if (currentAttempt != attempt) {
-          return;
-        }
-        outstandingRequests.decrementAndGet();
-        if (slowStreamReconnect.isPresent()) {
-          now = slowStreamReconnect.get().ticker.read();
-          recordResponse(now, value);
-        }
-      }
-      readRowsCount += value.getRowCount();
-      // Note we don't take a global lock here, so ordering of observers might be different then
-      // responses.  This should be OK because it should balance out in the end (there should
-      // never be more then bufferResponses enquered from any given observer at any time).
-      // Ordering is important to ensure there is always an observer present for the given response.
-      Preconditions.checkState(observersQueue.add(this));
-      Preconditions.checkState(responses.add(value), "Expected capacity in responses");
-      if (slowStreamReconnect.isPresent()) {
-        maybeReconnect(attempt, slowStreamReconnect.get(), now);
-      }
-    }
-
-    // Called with controllerLock held.
-    private void recordResponse(long now, ReadRowsResponse value) {
-      if (!windowStarted) {
-        // The time to the first response includes the server starting the stream, so the first
-        // window starts here.
-        windowStarted = true;
-        startWindow(now);
-      } else {
-        long waitDelta = now - demandStartNanos;
-        if (waitDelta > 0) {
-          windowWaitNanos += waitDelta;
-        }
-        windowBytes += value.getSerializedSize();
-        windowResponses++;
-        if (value.hasThrottleState() && value.getThrottleState().getThrottlePercent() > 0) {
-          windowThrottled = true;
-        }
-      }
-      // If more responses are still requested, the wait for the next one starts now.
-      demandStartNanos = now;
-    }
-
-    // Called with controllerLock held.
-    private void startWindow(long now) {
-      windowStartNanos = now;
-      windowWaitNanos = 0;
-      windowBytes = 0;
-      windowResponses = 0;
-      windowThrottled = false;
-    }
-
-    // Called with controllerLock held.
-    private void resetWindowState() {
-      windowStarted = false;
-      windowWaitNanos = 0;
-      windowBytes = 0;
-      windowResponses = 0;
-      windowThrottled = false;
-    }
-
-    /**
-     * Evaluates the window when it completes and reconnects the stream on another channel if the
-     * window was slow relative to same-session peers. Called from a callback of the current attempt
-     * after the response has been enqueued.
-     */
-    private void maybeReconnect(Attempt attempt, SlowStreamReconnectConfig config, long now) {
-      long elapsed;
-      long waitNanos;
-      long bytes;
-      int responsesInWindow;
-      boolean throttled;
-      double waitFraction = 0.0;
-      double bytesPerSecond = 0.0;
-      synchronized (controllerLock) {
-        if (currentAttempt != attempt || !windowStarted) {
-          return;
-        }
-        elapsed = now - windowStartNanos;
-        // Wait for both a full window and at least minWindowResponses before closing the window,
-        // so very slow streams with large responses are evaluated instead of discarded and reset.
-        // Completely stalled streams (0 responses) never re-enter onResponse and would need a
-        // separate timer.
-        if (elapsed < config.windowNanos || windowResponses < config.minWindowResponses) {
-          return;
-        }
-        waitNanos = windowWaitNanos;
-        bytes = windowBytes;
-        responsesInWindow = windowResponses;
-        throttled = windowThrottled;
-        startWindow(now);
-        if (!throttled && waitNanos > 0) {
-          waitFraction = (double) waitNanos / elapsed;
-          // Only publish server-bound windows; consumer-bound windows can deliver buffered frames
-          // with tiny wait times and inflate the session reference.
-          if (waitFraction >= config.minWaitFraction) {
-            bytesPerSecond = bytes * 1e9 / waitNanos;
-            double measuredRate = bytesPerSecond;
-            sessionId.ifPresent(id -> config.stats.recordActive(id, statsKey, measuredRate));
-          }
-        }
-      }
-      if (throttled) {
-        log.debug(
-            "Skipping slow-stream evaluation for ReadRows stream {} because server reported"
-                + " throttling during the window",
-            builder.getReadStream());
-        return;
-      }
-      if (waitNanos <= 0 || waitFraction < config.minWaitFraction) {
-        log.debug(
-            "Skipping slow-stream evaluation for ReadRows stream {}: consumer-bound window"
-                + " (responses={}, wait={}%)",
-            builder.getReadStream(), responsesInWindow, Math.round(waitFraction * 100));
-        return;
-      }
-      double reference =
-          sessionId.map(id -> config.stats.medianExcluding(id, statsKey)).orElse(Double.NaN);
-      boolean slow =
-          bytesPerSecond < config.slowBytesPerSecond
-              && !Double.isNaN(reference)
-              && bytesPerSecond * config.relativeFactor < reference;
-      if (log.isDebugEnabled()) {
-        log.debug(
-            "ReadRows stream {} window: responses={}, wait={}%, throughput={} MB/s, session"
-                + " reference={} MB/s, slow={}",
-            builder.getReadStream(),
-            responsesInWindow,
-            Math.round(waitFraction * 100),
-            formatMegabytesPerSecond(bytesPerSecond),
-            Double.isNaN(reference) ? "n/a" : formatMegabytesPerSecond(reference),
-            slow);
-      }
-      if (!slow || reconnects >= config.maxReconnectsPerStream) {
-        return;
-      }
-      reconnect(attempt, config, bytesPerSecond, waitFraction, reference);
-    }
-
-    /**
-     * Cancels the slow call, places its channel on cooldown (when using a selector), and resumes
-     * the stream from the last accepted row offset on another channel.
-     */
-    private void reconnect(
-        Attempt attempt,
-        SlowStreamReconnectConfig config,
-        double bytesPerSecond,
-        double waitFraction,
-        double reference) {
-      synchronized (StreamCombiningIterator.this.lock) {
-        if (cancelled || currentAttempt != attempt) {
-          return;
-        }
-        StreamController oldController;
-        synchronized (controllerLock) {
-          // From here on, late callbacks of the replaced call are dropped.
-          currentAttempt = null;
-          oldController = controller;
-          controller = null;
-          // Responses requested from the old call that have not arrived will be dropped, so stop
-          // counting them, matching the error-retry path.
-          enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
-          resetWindowState();
-          removeActiveStats();
-        }
-        reconnects++;
-        int slowChannel = attempt.channel;
-        if (slowChannel != NO_CHANNEL) {
-          channelSelector.ifPresent(
-              selector -> selector.putOnCooldown(slowChannel, config.channelCooldownNanos));
-        }
-        if (oldController != null) {
-          try {
-            oldController.cancel();
-          } catch (RuntimeException e) {
-            log.debug("Error cancelling slow ReadRows call", e);
-          }
-        }
-        builder.setOffset(readRowsCount);
-        try {
-          int newChannel = newConnection(this, builder, slowChannel);
-          log.info(
-              "Reconnecting slow ReadRows stream {} (reconnect {}/{}): channel {} -> {}, offset"
-                  + " {}, throughput {} MB/s ({}% waiting) vs session reference {} MB/s",
-              builder.getReadStream(),
-              reconnects,
-              config.maxReconnectsPerStream,
-              formatChannel(slowChannel),
-              formatChannel(newChannel),
-              readRowsCount,
-              formatMegabytesPerSecond(bytesPerSecond),
-              Math.round(waitFraction * 100),
-              formatMegabytesPerSecond(reference));
-        } catch (Throwable t) {
-          log.warn(
-              "Failed to reconnect slow ReadRows stream {} from channel {} at offset {}",
-              builder.getReadStream(),
-              formatChannel(slowChannel),
-              readRowsCount,
-              t);
-          stopWithError(t);
-        }
-      }
-    }
-
-    private void onStart(Attempt attempt, StreamController controller) {
-      synchronized (StreamCombiningIterator.this.lock) {
-        if (cancelled || currentAttempt != attempt) {
-          controller.cancel();
-          return;
-        }
-        synchronized (controllerLock) {
-          this.controller = controller;
-          controller.disableAutoInboundFlowControl();
-          // When this is a retried stream, the responses requested from the previous stream that
-          // were never received won't arrive, so stop counting them. Otherwise the count could
-          // stay above the refill threshold and nothing would be requested from the new stream.
-          enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
-          resetWindowState();
-          // Register one more because request always decrements.
-          enqueuedCount.incrementAndGet();
-        }
-        // Call request() outside controllerLock so lock order stays lock -> Observer.this ->
-        // controllerLock, matching the consumer thread's next() -> observer.request().
-        request();
-      }
-    }
-
-    private void onError(Attempt attempt, Throwable t) {
-      synchronized (StreamCombiningIterator.this.lock) {
-        if (cancelled || currentAttempt != attempt) {
-          return;
-        }
-        // if relevant, retry the read, from the last read position
-        if (BigQueryUtil.isRetryable(t) && retries < numRetries) {
-          synchronized (controllerLock) {
-            currentAttempt = null;
-            controller = null;
-            resetWindowState();
-            removeActiveStats();
-          }
-          builder.setOffset(readRowsCount);
-          retries++;
-          try {
-            newConnection(this, builder, NO_CHANNEL);
-          } catch (Throwable syncError) {
-            stopWithError(syncError);
-          }
-        } else {
-          synchronized (controllerLock) {
-            currentAttempt = null;
-            controller = null;
-            removeActiveStats();
-          }
-          releaseChannel();
-          if (BigQueryUtil.isReadSessionExpired(t)) {
-            RuntimeException runtimeException =
-                new RuntimeException(
-                    "Read session expired after 6 hours. Dataframes on BigQuery tables cannot be "
-                        + "operated on beyond this time-limit. Your options: "
-                        + "(1) try finishing within 6 hours, "
-                        + "(2) use Spark dataframe caching, "
-                        + "(3) read from a newly created BigQuery dataframe.",
-                    t);
-            stopWithError(runtimeException);
-          } else {
-            stopWithError(t);
-          }
-        }
-      }
-    }
-
-    private void onComplete(Attempt attempt) {
-      synchronized (StreamCombiningIterator.this.lock) {
-        if (cancelled || currentAttempt != attempt) {
-          return;
-        }
-        synchronized (controllerLock) {
-          currentAttempt = null;
-          controller = null;
-          recordCompletedStats();
-        }
-        releaseChannel();
-        observersLeft.decrementAndGet();
-        maybeFinished();
-      }
-    }
-
-    // Called with controllerLock held.
-    private void recordCompletedStats() {
-      if (!slowStreamReconnect.isPresent() || !sessionId.isPresent()) {
-        return;
-      }
-      SlowStreamReconnectConfig config = slowStreamReconnect.get();
-      OptionalDouble finalWindowRate = OptionalDouble.empty();
-      if (windowStarted
-          && !windowThrottled
-          && windowResponses >= config.minCompletedStreamResponses
-          && windowWaitNanos >= config.minCompletedStreamWaitNanos) {
-        long elapsed = config.ticker.read() - windowStartNanos;
-        if (elapsed > 0 && (double) windowWaitNanos / elapsed >= config.minWaitFraction) {
-          double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
-          if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
-            finalWindowRate = OptionalDouble.of(bytesPerSecond);
-          }
-        }
-      }
-      config.stats.markFinished(sessionId.get(), statsKey, finalWindowRate);
     }
 
     private void removeActiveStats() {
@@ -1050,32 +808,340 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
 
     /** Observer of one ReadRows call of this stream. Drops its callbacks once it is stale. */
     final class Attempt implements ResponseObserver<ReadRowsResponse> {
-      final int channel;
+      final int attemptChannel;
 
-      Attempt(int channel) {
-        this.channel = channel;
+      // Per-attempt slow-stream window state, guarded by controllerLock. A window starts at the
+      // first response of the call so server startup latency is excluded. windowWaitNanos counts
+      // only the time when responses were requested but not yet received, excluding consumer time.
+      private boolean windowStarted = false;
+      private long windowStartNanos;
+      private long windowWaitNanos;
+      private long windowBytes;
+      private int windowResponses;
+      private boolean windowThrottled;
+
+      Attempt(int attemptChannel) {
+        this.attemptChannel = attemptChannel;
       }
 
       @Override
       public void onStart(StreamController controller) {
-        Observer.this.onStart(this, controller);
+        synchronized (StreamCombiningIterator.this.lock) {
+          if (cancelled || currentAttempt != this) {
+            controller.cancel();
+            return;
+          }
+          synchronized (controllerLock) {
+            Observer.this.controller = controller;
+            controller.disableAutoInboundFlowControl();
+            // When this is a retried stream, the responses requested from the previous stream that
+            // were never received won't arrive, so stop counting them. Otherwise the count could
+            // stay above the refill threshold and nothing would be requested from the new stream.
+            enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
+            windowStarted = false;
+            // Register one more because request always decrements.
+            enqueuedCount.incrementAndGet();
+          }
+          // Call request() outside controllerLock so lock order stays lock -> Observer.this ->
+          // controllerLock, matching the consumer thread's next() -> observer.request().
+          Observer.this.request();
+        }
       }
 
       @Override
-      public void onResponse(ReadRowsResponse response) {
-        if (currentAttempt == this) {
-          Observer.this.onResponse(this, response);
+      public void onResponse(ReadRowsResponse value) {
+        long now = 0;
+        synchronized (controllerLock) {
+          if (currentAttempt != this) {
+            return;
+          }
+          outstandingRequests.decrementAndGet();
+          if (slowStreamReconnect.isPresent()) {
+            now = slowStreamReconnect.get().ticker.read();
+            recordResponse(now, value);
+          }
+        }
+        readRowsCount += value.getRowCount();
+        // Note we don't take a global lock here, so ordering of observers might be different then
+        // responses.  This should be OK because it should balance out in the end (there should
+        // never be more then bufferResponses enquered from any given observer at any time).
+        // Ordering is important to ensure there is always an observer present for the given
+        // response.
+        Preconditions.checkState(observersQueue.add(Observer.this));
+        Preconditions.checkState(responses.add(value), "Expected capacity in responses");
+        if (slowStreamReconnect.isPresent()) {
+          maybeReconnect(slowStreamReconnect.get(), now);
         }
       }
 
       @Override
       public void onError(Throwable t) {
-        Observer.this.onError(this, t);
+        synchronized (StreamCombiningIterator.this.lock) {
+          if (cancelled || currentAttempt != this) {
+            return;
+          }
+          // if relevant, retry the read, from the last read position
+          if (BigQueryUtil.isRetryable(t) && retries < numRetries) {
+            synchronized (controllerLock) {
+              currentAttempt = null;
+              controller = null;
+              removeActiveStats();
+            }
+            builder.setOffset(readRowsCount);
+            retries++;
+            boolean started = false;
+            try {
+              newConnection(Observer.this, builder, NO_CHANNEL);
+              started = true;
+            } catch (Exception syncError) {
+              stopWithError(syncError);
+              started = true;
+            } finally {
+              if (!started) {
+                StreamCombiningIterator.this.cancel();
+              }
+            }
+          } else {
+            synchronized (controllerLock) {
+              currentAttempt = null;
+              controller = null;
+              removeActiveStats();
+            }
+            releaseChannel();
+            if (BigQueryUtil.isReadSessionExpired(t)) {
+              RuntimeException runtimeException =
+                  new RuntimeException(
+                      "Read session expired after 6 hours. Dataframes on BigQuery tables cannot be "
+                          + "operated on beyond this time-limit. Your options: "
+                          + "(1) try finishing within 6 hours, "
+                          + "(2) use Spark dataframe caching, "
+                          + "(3) read from a newly created BigQuery dataframe.",
+                      t);
+              stopWithError(runtimeException);
+            } else {
+              stopWithError(t);
+            }
+          }
+        }
       }
 
       @Override
       public void onComplete() {
-        Observer.this.onComplete(this);
+        synchronized (StreamCombiningIterator.this.lock) {
+          if (cancelled || currentAttempt != this) {
+            return;
+          }
+          synchronized (controllerLock) {
+            currentAttempt = null;
+            controller = null;
+            recordCompletedStats();
+          }
+          releaseChannel();
+          observersLeft.decrementAndGet();
+          maybeFinished();
+        }
+      }
+
+      // Called with controllerLock held.
+      private void recordResponse(long now, ReadRowsResponse value) {
+        if (!windowStarted) {
+          // The time to the first response includes the server starting the stream, so the first
+          // window starts here.
+          windowStarted = true;
+          startWindow(now);
+        } else {
+          long waitDelta = now - demandStartNanos;
+          if (waitDelta > 0) {
+            windowWaitNanos += waitDelta;
+          }
+          windowBytes += value.getSerializedSize();
+          windowResponses++;
+          if (value.hasThrottleState() && value.getThrottleState().getThrottlePercent() > 0) {
+            windowThrottled = true;
+          }
+        }
+        // If more responses are still requested, the wait for the next one starts now.
+        demandStartNanos = now;
+      }
+
+      // Called with controllerLock held.
+      private void startWindow(long now) {
+        windowStartNanos = now;
+        windowWaitNanos = 0;
+        windowBytes = 0;
+        windowResponses = 0;
+        windowThrottled = false;
+      }
+
+      /**
+       * Evaluates the window when it completes and reconnects the stream on another channel if the
+       * window was slow relative to same-session peers. Called from a callback of this attempt
+       * after the response has been enqueued.
+       */
+      private void maybeReconnect(SlowStreamReconnectConfig config, long now) {
+        long elapsed;
+        long waitNanos;
+        long bytes;
+        int responsesInWindow;
+        boolean throttled;
+        double waitFraction = 0.0;
+        double bytesPerSecond = 0.0;
+        synchronized (controllerLock) {
+          if (currentAttempt != this || !windowStarted) {
+            return;
+          }
+          elapsed = now - windowStartNanos;
+          // Wait for both a full window and at least minWindowResponses before closing the window,
+          // so very slow streams with large responses are evaluated instead of discarded and reset.
+          // Completely stalled streams (0 responses) never re-enter onResponse and would need a
+          // separate timer.
+          if (elapsed < config.windowNanos || windowResponses < config.minWindowResponses) {
+            return;
+          }
+          waitNanos = windowWaitNanos;
+          bytes = windowBytes;
+          responsesInWindow = windowResponses;
+          throttled = windowThrottled;
+          startWindow(now);
+          if (!throttled && waitNanos > 0) {
+            waitFraction = (double) waitNanos / elapsed;
+            // Only publish server-bound windows; consumer-bound windows can deliver buffered frames
+            // with tiny wait times and inflate the session reference.
+            if (waitFraction >= config.minWaitFraction) {
+              bytesPerSecond = bytes * 1e9 / waitNanos;
+              double measuredRate = bytesPerSecond;
+              sessionId.ifPresent(id -> config.stats.recordActive(id, statsKey, measuredRate));
+            }
+          }
+        }
+        if (throttled) {
+          log.debug(
+              "Skipping slow-stream evaluation for ReadRows stream {} because server reported"
+                  + " throttling during the window",
+              builder.getReadStream());
+          return;
+        }
+        if (waitNanos <= 0 || waitFraction < config.minWaitFraction) {
+          log.debug(
+              "Skipping slow-stream evaluation for ReadRows stream {}: consumer-bound window"
+                  + " (responses={}, wait={}%)",
+              builder.getReadStream(), responsesInWindow, Math.round(waitFraction * 100));
+          return;
+        }
+        double reference =
+            sessionId.map(id -> config.stats.medianExcluding(id, statsKey)).orElse(Double.NaN);
+        boolean slow =
+            bytesPerSecond < config.slowBytesPerSecond
+                && !Double.isNaN(reference)
+                && bytesPerSecond * config.relativeFactor < reference;
+        if (log.isDebugEnabled()) {
+          log.debug(
+              "ReadRows stream {} window: responses={}, wait={}%, throughput={} MB/s, session"
+                  + " reference={} MB/s, slow={}",
+              builder.getReadStream(),
+              responsesInWindow,
+              Math.round(waitFraction * 100),
+              formatMegabytesPerSecond(bytesPerSecond),
+              Double.isNaN(reference) ? "n/a" : formatMegabytesPerSecond(reference),
+              slow);
+        }
+        if (!slow || reconnects >= config.maxReconnectsPerStream) {
+          return;
+        }
+        reconnect(config, bytesPerSecond, waitFraction, reference);
+      }
+
+      /**
+       * Cancels the slow call, places its channel on cooldown (when using a selector), and resumes
+       * the stream from the last accepted row offset on another channel.
+       */
+      private void reconnect(
+          SlowStreamReconnectConfig config,
+          double bytesPerSecond,
+          double waitFraction,
+          double reference) {
+        synchronized (StreamCombiningIterator.this.lock) {
+          if (cancelled || currentAttempt != this) {
+            return;
+          }
+          StreamController oldController;
+          synchronized (controllerLock) {
+            // From here on, late callbacks of the replaced call are dropped.
+            currentAttempt = null;
+            oldController = controller;
+            controller = null;
+            // Responses requested from the old call that have not arrived will be dropped, so stop
+            // counting them, matching the error-retry path.
+            enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
+            removeActiveStats();
+          }
+          reconnects++;
+          int slowChannel = attemptChannel;
+          if (slowChannel != NO_CHANNEL) {
+            channelSelector.ifPresent(
+                selector -> selector.putOnCooldown(slowChannel, config.channelCooldownNanos));
+          }
+          if (oldController != null) {
+            try {
+              oldController.cancel();
+            } catch (RuntimeException e) {
+              log.debug("Error cancelling slow ReadRows call", e);
+            }
+          }
+          builder.setOffset(readRowsCount);
+          boolean started = false;
+          try {
+            int newChannel = newConnection(Observer.this, builder, slowChannel);
+            started = true;
+            log.info(
+                "Reconnecting slow ReadRows stream {} (reconnect {}/{}): channel {} -> {}, offset"
+                    + " {}, throughput {} MB/s ({}% waiting) vs session reference {} MB/s",
+                builder.getReadStream(),
+                reconnects,
+                config.maxReconnectsPerStream,
+                formatChannel(slowChannel),
+                formatChannel(newChannel),
+                readRowsCount,
+                formatMegabytesPerSecond(bytesPerSecond),
+                Math.round(waitFraction * 100),
+                formatMegabytesPerSecond(reference));
+          } catch (Exception e) {
+            log.warn(
+                "Failed to reconnect slow ReadRows stream {} from channel {} at offset {}",
+                builder.getReadStream(),
+                formatChannel(slowChannel),
+                readRowsCount,
+                e);
+            stopWithError(e);
+            started = true;
+          } finally {
+            if (!started) {
+              StreamCombiningIterator.this.cancel();
+            }
+          }
+        }
+      }
+
+      // Called with controllerLock held.
+      private void recordCompletedStats() {
+        if (!slowStreamReconnect.isPresent() || !sessionId.isPresent()) {
+          return;
+        }
+        SlowStreamReconnectConfig config = slowStreamReconnect.get();
+        OptionalDouble finalWindowRate = OptionalDouble.empty();
+        if (windowStarted
+            && !windowThrottled
+            && windowResponses >= config.minCompletedStreamResponses
+            && windowWaitNanos >= config.minCompletedStreamWaitNanos) {
+          long elapsed = config.ticker.read() - windowStartNanos;
+          if (elapsed > 0 && (double) windowWaitNanos / elapsed >= config.minWaitFraction) {
+            double bytesPerSecond = windowBytes * 1e9 / windowWaitNanos;
+            if (Double.isFinite(bytesPerSecond) && bytesPerSecond > 0) {
+              finalWindowRate = OptionalDouble.of(bytesPerSecond);
+            }
+          }
+        }
+        config.stats.markFinished(sessionId.get(), statsKey, finalWindowRate);
       }
     }
   }

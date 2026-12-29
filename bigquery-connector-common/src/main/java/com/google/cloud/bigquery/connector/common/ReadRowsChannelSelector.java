@@ -51,6 +51,7 @@ import org.slf4j.LoggerFactory;
 public class ReadRowsChannelSelector {
   private static final Logger log = LoggerFactory.getLogger(ReadRowsChannelSelector.class);
   private static final int NO_EXCLUDED_CHANNEL = -1;
+  private static final String CHANNEL_PARAM = "channel";
 
   private final int[] activeStreams;
   private final boolean[] inCooldown;
@@ -102,16 +103,15 @@ public class ReadRowsChannelSelector {
       if (candidate == excluded && numChannels > 1) {
         continue;
       }
-      if (!isCoolingDown(candidate, now)) {
-        if (preferred == -1 || activeStreams[candidate] < activeStreams[preferred]) {
-          preferred = candidate;
-        }
+      if (!isCoolingDown(candidate, now)
+          && (preferred == -1 || activeStreams[candidate] < activeStreams[preferred])) {
+        preferred = candidate;
       }
       if (fallback == -1 || activeStreams[candidate] < activeStreams[fallback]) {
         fallback = candidate;
       }
     }
-    int selected = preferred != -1 ? preferred : fallback;
+    int selected = preferred == -1 ? fallback : preferred;
     activeStreams[selected]++;
     nextStart = (selected + 1) % numChannels;
     return selected;
@@ -123,7 +123,7 @@ public class ReadRowsChannelSelector {
    * is cooling down. Does not shorten an existing longer cooldown on the same channel.
    */
   public synchronized void putOnCooldown(int channel, long durationNanos) {
-    Preconditions.checkElementIndex(channel, activeStreams.length, "channel");
+    Preconditions.checkElementIndex(channel, activeStreams.length, CHANNEL_PARAM);
     Preconditions.checkArgument(
         durationNanos >= 0, "durationNanos must be non-negative. Received: %s", durationNanos);
     if (durationNanos == 0) {
@@ -143,7 +143,7 @@ public class ReadRowsChannelSelector {
 
   /** Counts one fewer active stream on the given channel, previously returned by acquire(). */
   public synchronized void release(int channel) {
-    Preconditions.checkElementIndex(channel, activeStreams.length, "channel");
+    Preconditions.checkElementIndex(channel, activeStreams.length, CHANNEL_PARAM);
     if (activeStreams[channel] > 0) {
       activeStreams[channel]--;
     } else {
@@ -168,7 +168,7 @@ public class ReadRowsChannelSelector {
 
   @VisibleForTesting
   synchronized boolean isCoolingDown(int channel) {
-    Preconditions.checkElementIndex(channel, activeStreams.length, "channel");
+    Preconditions.checkElementIndex(channel, activeStreams.length, CHANNEL_PARAM);
     return isCoolingDown(channel, ticker.read());
   }
 
