@@ -68,6 +68,13 @@
 * PR #1606: Add `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` to restrict
   endpoint and proxy options (`bigQuery*Endpoint`, `proxy*`, `fs.gs.proxy.*`) to static `SparkConf`
   and Hadoop configuration. When enabled, `bigQueryHttpEndpoint` must also use `https://`.
+* Issue #1352: Since 0.41.1, the optimized empty projection path (used by `count()`,
+  `isEmpty()` and similar) runs a `SELECT COUNT(*)` query job, which requires the
+  `bigquery.jobs.create` permission. When that permission is missing, the connector
+  now fails with an error explaining the requirement and the available alternatives.
+  Added the `useMetadataStaleRowCountIfPossible` option (default `false`) which, for
+  reads of native tables without filters or `snapshotTimeMillis`, uses the table
+  metadata row count instead of running a query job.
 
 ## 0.46.2 - 2026-11-20
 

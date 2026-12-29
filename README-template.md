@@ -592,7 +592,12 @@ word-break:break-word
        columns) logic, used for <code>count()</code> execution. This logic runs
        an efficient <code>SELECT COUNT(*)</code> query in BigQuery (with any
        Spark-pushed <code>WHERE</code> predicates) when no raw <code>filter</code>
-       option is set. When the <code>filter</code> option is specified, or when
+       option is set. This query requires the
+       <code>bigquery.jobs.create</code> permission in the parent project. If
+       this permission cannot be granted, either set
+       <code>useMetadataStaleRowCountIfPossible</code> to <code>true</code>, or
+       set this option to <code>false</code>. When the <code>filter</code>
+       option is specified, or when
        <code>optimizedEmptyProjection</code> is set to <code>false</code>, the
        connector counts rows via the BigQuery Storage Read API instead (selecting
        a single lightweight non-policy-tagged column) so raw <code>filter</code>
@@ -607,6 +612,25 @@ word-break:break-word
        <code>.where()</code> / <code>.filter()</code> predicates on regular
        columns to retain the BigQuery SQL <code>SELECT COUNT(*)</code> path.
        <br/>(Optional, defaults to <code>true</code>)
+   </td>
+   <td>Read</td>
+  </tr>
+  <tr valign="top">
+   <td><code>useMetadataStaleRowCountIfPossible</code>
+   </td>
+   <td>If set to <code>true</code>, the optimized empty projection logic uses the
+       row count from the table metadata instead of running a
+       `SELECT COUNT(*)` query job, so the <code>bigquery.jobs.create</code>
+       permission is not required. This only applies to native tables read
+       without filters or <code>snapshotTimeMillis</code>; for reads with
+       Spark-pushed filters, time travel reads, views, queries and external
+       tables the query job still runs. Reads with the <code>filter</code>
+       option are counted via the BigQuery Storage Read API (see
+       <code>optimizedEmptyProjection</code>). Notice the metadata row count is
+       eventually consistent and may not include rows recently written through
+       the Storage Write API (including this connector's <code>direct</code>
+       write method) or the legacy streaming API.
+       <br/>(Optional, defaults to <code>false</code>)
    </td>
    <td>Read</td>
   </tr>
