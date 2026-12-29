@@ -57,6 +57,16 @@ public interface DataSourceWriterContext {
       StructType schema,
       SaveMode mode,
       Map<String, String> options) {
+    return create(injector, writeUUID, schema, mode, options, false /* streaming */);
+  }
+
+  static Optional<DataSourceWriterContext> create(
+      Injector injector,
+      String writeUUID,
+      StructType schema,
+      SaveMode mode,
+      Map<String, String> options,
+      boolean streaming) {
     SparkBigQueryConfig tableConfig = injector.getInstance(SparkBigQueryConfig.class);
     if (tableConfig.getTableId() == null) {
       // the config was created for the catalog, we need to parse the tableId from the options
@@ -70,9 +80,15 @@ public interface DataSourceWriterContext {
               Optional.of(schema),
               true /* tableIsMandatory */);
     }
+    if (streaming
+        && tableConfig.getWriteMethod() == SparkBigQueryConfig.WriteMethod.DIRECT
+        && mode != SaveMode.Append) {
+      throw new IllegalArgumentException(
+          "Direct streaming requires append mode. Use writeMethod=indirect for complete mode.");
+    }
     Injector writerInjector =
         injector.createChildInjector(
-            new BigQueryDataSourceWriterModule(tableConfig, writeUUID, schema, mode));
+            new BigQueryDataSourceWriterModule(tableConfig, writeUUID, schema, mode, streaming));
     // first verify if we need to do anything at all, based on the table existence and the save
     // mode.
     BigQueryClient bigQueryClient = writerInjector.getInstance(BigQueryClient.class);

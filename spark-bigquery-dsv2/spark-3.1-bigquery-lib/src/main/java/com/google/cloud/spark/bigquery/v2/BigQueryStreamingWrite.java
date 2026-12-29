@@ -31,7 +31,8 @@ public class BigQueryStreamingWrite implements StreamingWrite {
   }
 
   private WriterCommitMessageContext toWriterCommitMessageContext(WriterCommitMessage message) {
-    return ((Spark31BigQueryWriterCommitMessage) message).getContext();
+    // Spark leaves the slots for uncommitted partitions empty during abort.
+    return message == null ? null : ((Spark31BigQueryWriterCommitMessage) message).getContext();
   }
 
   private WriterCommitMessageContext[] toWriterCommitMessageContextArray(

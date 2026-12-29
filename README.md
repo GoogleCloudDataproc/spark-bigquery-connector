@@ -354,6 +354,13 @@ df.write \
   .save("dataset.table")
 ```
 
+For Structured Streaming, set `writeMethod` to `direct` on `df.writeStream` and use append mode with a `checkpointLocation`.
+The connector applies any table labels before workers start, so they can persist even if the epoch fails.
+By default, the connector commits each epoch's pending streams before Spark marks the epoch complete.
+With `writeAtLeastOnce=true`, workers append directly to the destination's default stream, so rows can be visible even if the epoch fails.
+Replaying an epoch after a restart can duplicate rows with either setting.
+Use `writeMethod=indirect` for complete mode.
+
 Writing to existing partitioned tables (date partitioned, ingestion time partitioned and range
 partitioned) in APPEND save mode and OVERWRITE mode (only date and range partitioned) is fully supported by the connector and the BigQuery Storage Write
 API. The use of `datePartition`, `partitionField`, `partitionType`, `partitionRangeStart`, `partitionRangeEnd`, `partitionRangeInterval`

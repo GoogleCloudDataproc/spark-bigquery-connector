@@ -75,6 +75,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
   private final SchemaConvertersConfiguration schemaConvertersConfiguration;
   private final Optional<String> destinationTableKmsKeyName;
   private final boolean writeAtLeastOnce;
+  private final boolean streaming;
 
   private BigQueryWriteClient writeClient;
   private Optional<TableInfo> tableInfo = Optional.absent();
@@ -90,6 +91,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
 
   private WritingMode writingMode = WritingMode.ALL_ELSE;
   private final SparkContext sparkContext;
+  private long lastCommittedEpochId = -1;
 
   private static StructType normalizeCdcColumns(StructType schema) {
     boolean hasCdc = Arrays.stream(schema.fields()).anyMatch(SparkBigQueryUtil::isCdcPseudoColumn);
@@ -146,6 +148,44 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
       java.util.Optional<ImmutableList<String>> clusteredFields,
       SparkContext sparkContext)
       throws IllegalArgumentException {
+    this(
+        bigQueryClient,
+        bigQueryWriteClientFactory,
+        destinationTableId,
+        writeUUID,
+        saveMode,
+        sparkSchema,
+        bigqueryDataWriterHelperRetrySettings,
+        traceId,
+        enableModeCheckForSchemaFields,
+        tableLabels,
+        schemaConvertersConfiguration,
+        destinationTableKmsKeyName,
+        writeAtLeastOnce,
+        overwriteMode,
+        clusteredFields,
+        sparkContext,
+        false /* streaming */);
+  }
+
+  BigQueryDirectDataSourceWriterContext(
+      BigQueryClient bigQueryClient,
+      BigQueryClientFactory bigQueryWriteClientFactory,
+      TableId destinationTableId,
+      String writeUUID,
+      SaveMode saveMode,
+      StructType sparkSchema,
+      RetrySettings bigqueryDataWriterHelperRetrySettings,
+      Optional<String> traceId,
+      boolean enableModeCheckForSchemaFields,
+      ImmutableMap<String, String> tableLabels,
+      SchemaConvertersConfiguration schemaConvertersConfiguration,
+      java.util.Optional<String> destinationTableKmsKeyName,
+      boolean writeAtLeastOnce,
+      PartitionOverwriteMode overwriteMode,
+      java.util.Optional<ImmutableList<String>> clusteredFields,
+      SparkContext sparkContext,
+      boolean streaming) {
     this.bigQueryClient = bigQueryClient;
     this.writeClientFactory = bigQueryWriteClientFactory;
     this.destinationTableId = destinationTableId;
@@ -158,6 +198,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
     this.schemaConvertersConfiguration = schemaConvertersConfiguration;
     this.destinationTableKmsKeyName = Optional.fromJavaUtil(destinationTableKmsKeyName);
     this.writeAtLeastOnce = writeAtLeastOnce;
+    this.streaming = streaming;
     this.sparkContext = sparkContext;
     Schema bigQuerySchema =
         SchemaConverters.from(this.schemaConvertersConfiguration)
@@ -248,8 +289,17 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
       }
       switch (saveMode) {
         case Append:
+          // A label failure after publishing could cause Spark to replay an entire epoch.
+          // Newly created tables receive their labels in createTable below.
+          if (streaming
+              && !tableLabels.isEmpty()
+              && !tableLabels.equals(destinationTable.getLabels())) {
+            updateTableLabels(destinationTable);
+          }
           if (writeAtLeastOnce) {
-            if (hasCdcColumns(bigQuerySchema)) {
+            // A streaming factory can span several epochs. A shared temporary table would mix
+            // their rows and be deleted by the first commit. Use the destination default stream.
+            if (streaming || hasCdcColumns(bigQuerySchema)) {
               writingMode = WritingMode.ALL_ELSE;
               return new BigQueryTable(destinationTable.getTableId(), false);
             }
@@ -300,6 +350,27 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
 
   @Override
   public void onDataWriterCommit(WriterCommitMessageContext message) {}
+
+  @Override
+  public synchronized void onDataStreamingWriterCommit(
+      long epochId, WriterCommitMessageContext[] messages) {
+    // Spark may repeat a commit callback. Only acknowledge an epoch after BigQuery succeeds.
+    if (epochId <= lastCommittedEpochId) {
+      return;
+    }
+    // An empty append can have no partitions and hence no pending streams to publish.
+    if (messages.length > 0) {
+      commit(messages);
+    }
+    lastCommittedEpochId = epochId;
+  }
+
+  @Override
+  public void onDataStreamingWriterAbort(long epochId, WriterCommitMessageContext[] messages) {
+    // Pending streams expire uncommitted. Acknowledged default-stream rows cannot be rolled back.
+    // In either case the destination can contain data from earlier epochs.
+    logger.warn("Aborting epoch {} of direct write {}", epochId, writeUUID);
+  }
 
   /**
    * This function will determine, based on the WritingMode: if in IGNORE_INPUTS mode, no work is to
@@ -365,11 +436,8 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
               String.format("Could not delete temporary table %s from BigQuery", tableToWrite)));
     }
 
-    if (!tableLabels.isEmpty()) {
-      TableInfo originalTableInfo = bigQueryClient.getTable(destinationTableId);
-      TableInfo.Builder updatedTableInfo = originalTableInfo.toBuilder();
-      updatedTableInfo.setLabels(tableLabels);
-      bigQueryClient.update(updatedTableInfo.build());
+    if (!streaming && !tableLabels.isEmpty()) {
+      updateTableLabels(bigQueryClient.getTable(destinationTableId));
     }
     long currentTimeMillis = System.currentTimeMillis();
     SparkBigQueryConnectorMetricsUtils.postWriteSessionMetrics(
@@ -378,6 +446,10 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
         bytesWritten,
         java.util.Optional.empty(),
         sparkContext);
+  }
+
+  private void updateTableLabels(TableInfo table) {
+    bigQueryClient.update(table.toBuilder().setLabels(tableLabels).build());
   }
 
   /**
