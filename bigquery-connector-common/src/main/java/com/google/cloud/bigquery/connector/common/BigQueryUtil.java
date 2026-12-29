@@ -21,7 +21,6 @@ import static com.google.common.base.Throwables.getCausalChain;
 import static java.lang.String.format;
 
 import com.google.auth.Credentials;
-import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.cloud.bigquery.BigQueryError;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.Clustering;
@@ -60,9 +59,12 @@ import io.grpc.StatusRuntimeException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
-import java.lang.reflect.InvocationTargetException;
+import java.io.ObjectStreamClass;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,10 +74,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
-import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -348,16 +350,6 @@ public class BigQueryUtil {
     return new BigQueryException(UNKNOWN_CODE, error.getMessage(), error);
   }
 
-  static boolean areCredentialsEqual(Credentials credentials1, Credentials credentials2) {
-    if (!(credentials1 instanceof ExternalAccountCredentials)
-        && !(credentials2 instanceof ExternalAccountCredentials)) {
-      return Objects.equal(credentials1, credentials2);
-    }
-
-    return Arrays.equals(
-        getCredentialsByteArray(credentials1), getCredentialsByteArray(credentials2));
-  }
-
   static byte[] getCredentialsByteArray(Credentials credentials) {
     ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
 
@@ -373,9 +365,8 @@ public class BigQueryUtil {
   }
 
   static Credentials getCredentialsFromByteArray(byte[] byteArray) {
-    try {
-      ObjectInputStream objectInputStream =
-          new ObjectInputStream(new ByteArrayInputStream(byteArray));
+    try (ObjectInputStream objectInputStream =
+        new ContextClassLoaderObjectInputStream(new ByteArrayInputStream(byteArray))) {
       return (Credentials) objectInputStream.readObject();
     } catch (IOException | ClassNotFoundException e) {
       throw new RuntimeException(e);
@@ -769,38 +760,159 @@ public class BigQueryUtil {
     return (value == null || value.length() == 0) ? Optional.empty() : Optional.of(value);
   }
 
+  public static boolean isValidClassName(@Nullable String className) {
+    if (className == null || className.isEmpty()) {
+      return false;
+    }
+    boolean segmentStart = true;
+    for (int i = 0; i < className.length(); i++) {
+      char c = className.charAt(i);
+      if (c == '.') {
+        if (segmentStart) {
+          return false;
+        }
+        segmentStart = true;
+      } else if (segmentStart) {
+        if (!isAsciiIdentifierStart(c)) {
+          return false;
+        }
+        segmentStart = false;
+      } else if (!isAsciiIdentifierPart(c)) {
+        return false;
+      }
+    }
+    return !segmentStart;
+  }
+
+  private static boolean isAsciiIdentifierStart(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+  }
+
+  private static boolean isAsciiIdentifierPart(char c) {
+    return isAsciiIdentifierStart(c) || (c >= '0' && c <= '9');
+  }
+
   /**
-   * Create an instance of the given class name, and verify that it is an instance of the required
-   * class
+   * Create an instance of the given class name, verifying that it implements {@code requiredClass}
+   * before initializing or instantiating it.
    */
   public static <T> T createVerifiedInstance(
       String fullyQualifiedClassName, Class<T> requiredClass, Object... constructorArgs) {
+    return createVerifiedInstanceInternal(fullyQualifiedClassName, requiredClass, constructorArgs);
+  }
+
+  /**
+   * Create an instance of the given class name, verifying exact membership in {@code
+   * allowedClassNames} before loading the class and verifying that it implements {@code
+   * requiredClass} before initializing or instantiating it.
+   */
+  public static <T> T createVerifiedInstance(
+      String fullyQualifiedClassName,
+      Class<T> requiredClass,
+      Set<String> allowedClassNames,
+      Object... constructorArgs) {
+    Preconditions.checkNotNull(requiredClass, "requiredClass must not be null");
+    Preconditions.checkArgument(
+        isValidClassName(fullyQualifiedClassName),
+        "Invalid class name [%s] for %s",
+        fullyQualifiedClassName,
+        requiredClass.getCanonicalName());
+    if (allowedClassNames == null || !allowedClassNames.contains(fullyQualifiedClassName)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "Class [%s] is not permitted by the configured allowlist for %s",
+              fullyQualifiedClassName, requiredClass.getCanonicalName()));
+    }
+    return createVerifiedInstanceInternal(fullyQualifiedClassName, requiredClass, constructorArgs);
+  }
+
+  private static <T> T createVerifiedInstanceInternal(
+      String fullyQualifiedClassName, Class<T> requiredClass, Object... constructorArgs) {
+    Preconditions.checkNotNull(requiredClass, "requiredClass must not be null");
+    Object[] args = constructorArgs == null ? new Object[0] : constructorArgs;
+    Class<?>[] argTypes = new Class<?>[args.length];
+    for (int i = 0; i < args.length; i++) {
+      Preconditions.checkArgument(
+          args[i] != null, "Constructor argument at index %s must not be null", i);
+      argTypes[i] = args[i].getClass();
+    }
     try {
-      Class<?> clazz = Class.forName(fullyQualifiedClassName);
-      Object result =
-          clazz
-              .getDeclaredConstructor(
-                  Arrays.stream(constructorArgs)
-                      .map(Object::getClass)
-                      .toArray((IntFunction<Class<?>[]>) Class[]::new))
-              .newInstance(constructorArgs);
-      if (!requiredClass.isInstance(result)) {
+      Class<?> clazz = loadClass(fullyQualifiedClassName);
+      if (!requiredClass.isAssignableFrom(clazz)) {
+        String actualName =
+            clazz.getCanonicalName() != null ? clazz.getCanonicalName() : clazz.getName();
         throw new IllegalArgumentException(
             String.format(
-                "% does not implement %s",
-                clazz.getCanonicalName(), requiredClass.getCanonicalName()));
+                "%s does not implement %s", actualName, requiredClass.getCanonicalName()));
       }
-      return (T) result;
-    } catch (ClassNotFoundException
-        | InstantiationException
-        | IllegalAccessException
-        | InvocationTargetException
-        | NoSuchMethodException e) {
+      int modifiers = clazz.getModifiers();
+      if (!Modifier.isPublic(modifiers) || clazz.isInterface() || Modifier.isAbstract(modifiers)) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Class [%s] cannot be instantiated because it is not a public concrete class",
+                fullyQualifiedClassName));
+      }
+      Constructor<?> constructor = clazz.getConstructor(argTypes);
+      return requiredClass.cast(constructor.newInstance(args));
+    } catch (ReflectiveOperationException e) {
       throw new IllegalArgumentException(
           String.format(
               "Could not instantiate class [%s], implementing %s",
               fullyQualifiedClassName, requiredClass.getCanonicalName()),
           e);
+    }
+  }
+
+  /**
+   * Loads a class by name without initializing it ({@code initialize = false}), trying the
+   * connector's own class loader first and then the thread context class loader. Trying the
+   * connector's class loader first prevents a child-first context class loader (such as SQL ADD
+   * JAR) from shadowing connector or cluster-installed classes, while the context class loader
+   * fallback allows user-supplied classes from application jars (such as spark-submit's --jars).
+   */
+  @VisibleForTesting
+  static Class<?> loadClass(String fullyQualifiedClassName) throws ClassNotFoundException {
+    Preconditions.checkArgument(
+        isValidClassName(fullyQualifiedClassName),
+        "Invalid class name: [%s]",
+        fullyQualifiedClassName);
+    try {
+      return Class.forName(fullyQualifiedClassName, false, BigQueryUtil.class.getClassLoader());
+    } catch (ClassNotFoundException e) {
+      // Fall back to the thread context class loader below.
+    }
+    ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+    if (contextClassLoader != null) {
+      return Class.forName(fullyQualifiedClassName, false, contextClassLoader);
+    }
+    throw new ClassNotFoundException(fullyQualifiedClassName);
+  }
+
+  /**
+   * An ObjectInputStream that resolves classes like {@link #loadClass(String)}. The default
+   * ObjectInputStream resolves classes with the class loader of the closest caller on the stack,
+   * which is the connector's, so it can't deserialize instances of user-supplied classes such as a
+   * custom AccessTokenProvider. Trying {@code super.resolveClass} first prevents a child-first
+   * context class loader from shadowing connector or cluster-installed classes.
+   */
+  private static class ContextClassLoaderObjectInputStream extends ObjectInputStream {
+
+    ContextClassLoaderObjectInputStream(InputStream in) throws IOException {
+      super(in);
+    }
+
+    @Override
+    protected Class<?> resolveClass(ObjectStreamClass desc)
+        throws IOException, ClassNotFoundException {
+      try {
+        return super.resolveClass(desc);
+      } catch (ClassNotFoundException e) {
+        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+        if (contextClassLoader != null) {
+          return Class.forName(desc.getName(), false, contextClassLoader);
+        }
+        throw e;
+      }
     }
   }
 
@@ -815,10 +927,10 @@ public class BigQueryUtil {
       out.writeObject(obj);
       out.flush();
       out.close();
-      ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(buffer.toByteArray()));
-      T result = (T) in.readObject();
-      in.close();
-      return result;
+      try (ObjectInputStream in =
+          new ContextClassLoaderObjectInputStream(new ByteArrayInputStream(buffer.toByteArray()))) {
+        return (T) in.readObject();
+      }
     } catch (IOException | ClassNotFoundException e) {
       throw new IllegalArgumentException(
           "Serialization test of " + obj.getClass().getCanonicalName() + " failed", e);
@@ -1346,5 +1458,92 @@ public class BigQueryUtil {
 
   public static boolean isCdcPseudoColumn(Field field) {
     return BigQueryUtil.CDC_PSEUDO_COLUMNS.contains(field.getName().toUpperCase(Locale.ENGLISH));
+  }
+
+  private static final ImmutableSet<LegacySQLTypeName> SMALL_FIXED_SIZE_TYPES =
+      ImmutableSet.of(
+          LegacySQLTypeName.BOOLEAN,
+          LegacySQLTypeName.INTEGER,
+          LegacySQLTypeName.FLOAT,
+          LegacySQLTypeName.DATE,
+          LegacySQLTypeName.TIME,
+          LegacySQLTypeName.DATETIME,
+          LegacySQLTypeName.TIMESTAMP);
+
+  /**
+   * Selects a single lightweight top-level column for empty-projection Storage Read API scans so
+   * the server does not transfer all columns of a wide table just to count rows.
+   *
+   * <p>Columns with policy tags are skipped so column-level access control on unrelated columns
+   * does not fail an empty-projection count, and names containing '.' are skipped because {@link
+   * ReadSessionCreator} treats dotted names as nested struct paths. Returns an empty list if no
+   * suitable column can be chosen, letting the Storage Read API fall back to its default behavior.
+   */
+  public static ImmutableList<String> selectMinimalColumnForEmptyProjection(
+      @Nullable TableInfo tableInfo) {
+    FieldList fields = getSchemaFields(tableInfo);
+    if (fields == null) {
+      return ImmutableList.of();
+    }
+    String fallbackScalar = null;
+    String fallbackAny = null;
+    for (Field field : fields) {
+      if (!isEligibleEmptyProjectionField(field)) {
+        continue;
+      }
+      String name = field.getName();
+      if (isSmallFixedSizeScalar(field)) {
+        return ImmutableList.of(name);
+      }
+      if (isNonRepeatedScalar(field)) {
+        if (fallbackScalar == null) {
+          fallbackScalar = name;
+        }
+      } else if (fallbackAny == null) {
+        fallbackAny = name;
+      }
+    }
+    return Optional.ofNullable(fallbackScalar != null ? fallbackScalar : fallbackAny)
+        .map(ImmutableList::of)
+        .orElseGet(ImmutableList::of);
+  }
+
+  private static boolean isNonRepeatedScalar(Field field) {
+    return field.getMode() != Mode.REPEATED && !LegacySQLTypeName.RECORD.equals(field.getType());
+  }
+
+  private static boolean isSmallFixedSizeScalar(Field field) {
+    return isNonRepeatedScalar(field) && SMALL_FIXED_SIZE_TYPES.contains(field.getType());
+  }
+
+  @Nullable
+  private static FieldList getSchemaFields(@Nullable TableInfo tableInfo) {
+    if (tableInfo == null
+        || tableInfo.getDefinition() == null
+        || tableInfo.getDefinition().getSchema() == null) {
+      return null;
+    }
+    return tableInfo.getDefinition().getSchema().getFields();
+  }
+
+  private static boolean isEligibleEmptyProjectionField(Field field) {
+    String name = field.getName();
+    return name != null && !name.isEmpty() && !name.contains(".") && !hasPolicyTags(field);
+  }
+
+  private static boolean hasPolicyTags(Field field) {
+    if (field.getPolicyTags() != null
+        && field.getPolicyTags().getNames() != null
+        && !field.getPolicyTags().getNames().isEmpty()) {
+      return true;
+    }
+    if (field.getSubFields() != null) {
+      for (Field subField : field.getSubFields()) {
+        if (hasPolicyTags(subField)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 }

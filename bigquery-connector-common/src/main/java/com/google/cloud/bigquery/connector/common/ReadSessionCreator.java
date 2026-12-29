@@ -27,6 +27,7 @@ import com.google.cloud.bigquery.storage.v1.CreateReadSessionRequest;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableModifiers;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions;
+import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
@@ -49,32 +50,52 @@ public class ReadSessionCreator {
   public static final int DEFAULT_MIN_PARALLELISM_FACTOR = 3;
 
   private static final Logger log = LoggerFactory.getLogger(ReadSessionCreator.class);
-  private static boolean initialized = false;
-  private static Cache<CreateReadSessionRequest, ReadSession> READ_SESSION_CACHE;
+
+  // The maximum value of the readSessionCacheDurationMins option, below the lifetime of a session.
+  private static final long READ_SESSION_CACHE_MAX_DURATION_MINUTES = 300;
+
+  /*
+   * Read sessions, shared by the creators of the JVM. The key includes the caller identity, so a
+   * creator never reuses a session created with other credentials (and therefore other row-level
+   * and column-level access policies), and every creator applies its own
+   * readSessionCacheDurationMins to the entries it reads.
+   */
+  private static final Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> READ_SESSION_CACHE =
+      CacheBuilder.newBuilder()
+          .expireAfterWrite(READ_SESSION_CACHE_MAX_DURATION_MINUTES, TimeUnit.MINUTES)
+          .maximumSize(1000)
+          .build();
 
   private final ReadSessionCreatorConfig config;
   private final BigQueryClient bigQueryClient;
   private final BigQueryClientFactory bigQueryReadClientFactory;
-
-  private static synchronized void initializeCache(long readSessionCacheDurationMins) {
-    if (!initialized) {
-      READ_SESSION_CACHE =
-          CacheBuilder.newBuilder()
-              .expireAfterWrite(readSessionCacheDurationMins, TimeUnit.MINUTES)
-              .maximumSize(1000)
-              .build();
-      initialized = true;
-    }
-  }
+  private final Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> readSessionCache;
+  private final Ticker ticker;
 
   public ReadSessionCreator(
       ReadSessionCreatorConfig config,
       BigQueryClient bigQueryClient,
       BigQueryClientFactory bigQueryReadClientFactory) {
+    this(
+        config,
+        bigQueryClient,
+        bigQueryReadClientFactory,
+        READ_SESSION_CACHE,
+        Ticker.systemTicker());
+  }
+
+  // visible for testing
+  ReadSessionCreator(
+      ReadSessionCreatorConfig config,
+      BigQueryClient bigQueryClient,
+      BigQueryClientFactory bigQueryReadClientFactory,
+      Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> readSessionCache,
+      Ticker ticker) {
     this.config = config;
     this.bigQueryClient = bigQueryClient;
     this.bigQueryReadClientFactory = bigQueryReadClientFactory;
-    initializeCache(config.getReadSessionCacheDurationMins());
+    this.readSessionCache = readSessionCache;
+    this.ticker = ticker;
   }
 
   /**
@@ -212,19 +233,25 @@ public class ReadSessionCreator {
             .setMaxStreamCount(maxStreamCount)
             .setPreferredMinStreamCount(minStreamCount)
             .build();
-    if (config.isReadSessionCachingEnabled()
-        && getReadSessionCache().asMap().containsKey(createReadSessionRequest)) {
-      ReadSession readSession = getReadSessionCache().asMap().get(createReadSessionRequest);
-      log.info("Reusing read session: {}, for table: {}", readSession.getName(), table);
-      return new ReadSessionResponse(readSession, actualTable);
+    Optional<ReadSessionCacheKey> cacheKey = createReadSessionCacheKey(createReadSessionRequest);
+    if (cacheKey.isPresent()) {
+      CachedEntry<ReadSession> cachedEntry = readSessionCache.getIfPresent(cacheKey.get());
+      if (cachedEntry != null) {
+        if (cachedEntry.isFresh(ticker.read(), config.getReadSessionCacheDurationMins())) {
+          ReadSession readSession = cachedEntry.getValue();
+          log.info("Reusing read session: {}, for table: {}", readSession.getName(), table);
+          return new ReadSessionResponse(readSession, actualTable);
+        }
+        // Older than this creator accepts, even if it may still be fresh for its writer.
+        readSessionCache.asMap().remove(cacheKey.get(), cachedEntry);
+      }
     }
     ReadSession readSession = bigQueryReadClient.createReadSession(createReadSessionRequest);
 
     if (readSession != null) {
       Instant sessionCreationEndTime = Instant.now();
-      if (config.isReadSessionCachingEnabled()) {
-        getReadSessionCache().put(createReadSessionRequest, readSession);
-      }
+      cacheKey.ifPresent(
+          key -> readSessionCache.put(key, new CachedEntry<>(readSession, ticker.read())));
       JsonObject jsonObject = new JsonObject();
       jsonObject.addProperty("readSessionName", readSession.getName());
       jsonObject.addProperty("readSessionCreationStartTime", sessionPrepStartTime.toString());
@@ -303,8 +330,25 @@ public class ReadSessionCreator {
     return false;
   }
 
+  /**
+   * Returns the key of the read session in the read session cache, or empty if the session must not
+   * be cached.
+   */
+  private Optional<ReadSessionCacheKey> createReadSessionCacheKey(
+      CreateReadSessionRequest request) {
+    if (!config.isReadSessionCachingEnabled() || config.getReadSessionCacheDurationMins() <= 0) {
+      return Optional.empty();
+    }
+    return bigQueryClient
+        .getCallerIdentity()
+        .map(
+            callerIdentity ->
+                new ReadSessionCacheKey(
+                    callerIdentity, config.getBigQueryStorageGrpcEndpoint(), request));
+  }
+
   // visible for testing
-  Cache<CreateReadSessionRequest, ReadSession> getReadSessionCache() {
-    return READ_SESSION_CACHE;
+  Cache<ReadSessionCacheKey, CachedEntry<ReadSession>> getReadSessionCache() {
+    return readSessionCache;
   }
 }

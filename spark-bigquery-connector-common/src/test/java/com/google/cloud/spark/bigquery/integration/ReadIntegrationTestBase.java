@@ -17,6 +17,7 @@ package com.google.cloud.spark.bigquery.integration;
 
 import static com.google.cloud.spark.bigquery.integration.TestConstants.ALL_TYPES_TABLE_SCHEMA;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
@@ -25,9 +26,11 @@ import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.Table;
+import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.connector.common.integration.DefaultCredentialsDelegateAccessTokenProvider;
 import com.google.cloud.spark.bigquery.acceptance.AcceptanceTestUtils;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.gson.JsonArray;
@@ -50,6 +53,10 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanExecBase;
+import org.apache.spark.sql.execution.metric.SQLMetric;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
@@ -62,6 +69,7 @@ import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
+import scala.Option;
 
 public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 {
 
@@ -187,7 +195,6 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
       String testDataset, String testTable, Map<String, String> parameters) throws Exception {
     String scenario = parameters.getOrDefault("scenario", "OPTION");
     String table = parameters.getOrDefault("table", TestConstants.SHAKESPEARE_TABLE);
-    String bqEncodedRequest = parameters.get("bqEncodedCreateReadSessionRequest");
     String backgroundThreads = parameters.get("bqBackgroundThreadsPerStream");
 
     // @SuppressWarnings("resource") is required because this helper uses newSession().
@@ -200,9 +207,6 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
             .newSession();
     org.apache.spark.sql.DataFrameReader reader = spark.read().format("bigquery");
 
-    if (bqEncodedRequest != null) {
-      reader = reader.option("bqEncodedCreateReadSessionRequest", bqEncodedRequest);
-    }
     if (backgroundThreads != null) {
       reader = reader.option("bqBackgroundThreadsPerStream", backgroundThreads);
     }
@@ -214,7 +218,9 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
       df = reader.option("table", table).load();
     }
 
-    if (bqEncodedRequest != null) {
+    if (backgroundThreads != null) {
+      // Stops a read early, which closes the background parsing threads before they finish the
+      // stream.
       df.head();
     }
 
@@ -651,6 +657,99 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
   }
 
   @SuppressWarnings("resource")
+  protected static JsonObject readSqlCountStarApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    // @SuppressWarnings("resource") is required because this helper uses newSession().
+    // In-process Spark tests are designed to be isolated; closing a newSession()
+    // will break session context for subsequent tests. Do not close this session.
+    @SuppressWarnings("resource")
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readSqlCountStarApp")
+            .getOrCreate()
+            .newSession();
+    Dataset<Row> shakespeare =
+        spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE);
+    shakespeare.createOrReplaceTempView("shakespeare");
+    spark
+        .read()
+        .format("bigquery")
+        .load(parameters.get("emptyTable"))
+        .createOrReplaceTempView("empty_table");
+    spark
+        .read()
+        .format("bigquery")
+        .load(parameters.get("unalignedTable"))
+        .createOrReplaceTempView("unaligned_table");
+    spark
+        .read()
+        .format("bigquery")
+        .load(parameters.get("largeTable"))
+        .createOrReplaceTempView("large_table");
+
+    Map<String, String> queries =
+        ImmutableMap.<String, String>builder()
+            .put("countStar", "SELECT COUNT(*) FROM shakespeare")
+            .put("countOne", "SELECT COUNT(1) FROM shakespeare")
+            .put("emptyTable", "SELECT COUNT(*) FROM empty_table")
+            .put("unalignedTable", "SELECT COUNT(*) FROM unaligned_table")
+            .put(
+                "coalesceOne",
+                "SELECT COUNT(*) FROM (SELECT /*+ COALESCE(1) */ 1 FROM unaligned_table)")
+            .put(
+                "unionAll",
+                "SELECT COUNT(*) FROM (SELECT 1 FROM shakespeare UNION ALL SELECT 1 FROM"
+                    + " unaligned_table)")
+            .put(
+                "coalesceLimit",
+                "SELECT COUNT(*) FROM (SELECT /*+ COALESCE(1) */ 1 FROM shakespeare LIMIT 1000)")
+            .put("filtered", "SELECT COUNT(*) FROM shakespeare WHERE corpus = 'hamlet'")
+            .put("filteredToZero", "SELECT COUNT(*) FROM shakespeare WHERE word_count < 0")
+            .put("largeTable", "SELECT COUNT(*) FROM large_table")
+            .build();
+    JsonObject result = new JsonObject();
+    result.addProperty("status", "success");
+    for (Map.Entry<String, String> query : queries.entrySet()) {
+      result.addProperty(query.getKey(), spark.sql(query.getValue()).head().getLong(0));
+    }
+    result.addProperty("dataFrameCount", shakespeare.count());
+    return result;
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readWithSnapshotTimeMillisApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    // @SuppressWarnings("resource") is required because this helper uses newSession().
+    // In-process Spark tests are designed to be isolated; closing a newSession()
+    // will break session context for subsequent tests. Do not close this session.
+    @SuppressWarnings("resource")
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readWithSnapshotTimeMillisApp")
+            .getOrCreate()
+            .newSession();
+    org.apache.spark.sql.DataFrameReader reader =
+        spark.read().format("bigquery").option("dataset", testDataset).option("table", testTable);
+    String snapshotTimeMillis = parameters.get("snapshotTimeMillis");
+    if (snapshotTimeMillis != null) {
+      reader = reader.option("snapshotTimeMillis", snapshotTimeMillis);
+    }
+    Dataset<Row> df = reader.load();
+    String filter = parameters.get("filter");
+    if (filter != null) {
+      df = df.where(filter);
+    }
+
+    JsonArray rows = new JsonArray();
+    for (Row row : df.sort("id").collectAsList()) {
+      rows.add(row.getLong(0) + ":" + row.getString(1));
+    }
+    JsonObject result = new JsonObject();
+    result.addProperty("status", "success");
+    result.add("rows", rows);
+    result.addProperty("count", df.count());
+    return result;
+  }
+
+  @SuppressWarnings("resource")
   protected static JsonObject readTableWithSpacesApp(
       String testDataset, String testTable, Map<String, String> parameters) throws Exception {
     String tableId = parameters.get("tableId");
@@ -679,6 +778,37 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     result.addProperty("filteredCount", filteredDf.count());
     result.addProperty("sortedFirstId", rows.get(0).getLong(0));
     result.addProperty("sortedFirstData", rows.get(0).getString(1));
+    return result;
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readEmptyTableApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    // @SuppressWarnings("resource") is required because this helper uses newSession().
+    // In-process Spark tests are designed to be isolated; closing a newSession()
+    // will break session context for subsequent tests. Do not close this session.
+    @SuppressWarnings("resource")
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readEmptyTableApp")
+            .getOrCreate()
+            .newSession();
+
+    JsonObject result = new JsonObject();
+    result.addProperty("status", "success");
+    for (String format : ImmutableList.of("ARROW", "AVRO")) {
+      Dataset<Row> df =
+          spark
+              .read()
+              .format("bigquery")
+              .option("dataset", testDataset)
+              .option("table", testTable)
+              .option("readDataFormat", format)
+              .load();
+      JsonObject formatResult = new JsonObject();
+      formatResult.addProperty("schema", df.schema().simpleString());
+      formatResult.addProperty("collectedRows", df.collectAsList().size());
+      result.add(format, formatResult);
+    }
     return result;
   }
 
@@ -1011,6 +1141,332 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     return result;
   }
 
+  @SuppressWarnings("resource")
+  protected static JsonObject readRejectsNonAccessTokenProviderAndPolicyOverridesApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder(
+                "readRejectsNonAccessTokenProviderAndPolicyOverridesApp")
+            .getOrCreate()
+            .newSession();
+    java.nio.file.Path tempDir = java.nio.file.Files.createTempDirectory("sbc-it-cwe470");
+    java.io.File targetFile = tempDir.resolve("should-not-be-created.txt").toFile();
+    try {
+      RuntimeException cwe470Error =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option("gcpAccessTokenProvider", "java.io.FileOutputStream")
+                      .option("gcpAccessTokenProviderConfig", targetFile.getAbsolutePath())
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      String cwe470Message = assertCauseChainContains(cwe470Error, "does not implement");
+      assertThat(targetFile.exists()).isFalse();
+
+      RuntimeException allowlistOptionError =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option(
+                          "gcpAccessTokenProviderAllowlist",
+                          DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      assertCauseChainContains(allowlistOptionError, "cannot be set via per-query options");
+
+      Option<SparkSession> previousActive = SparkSession.getActiveSession();
+      SparkSession.setActiveSession(spark);
+      spark.conf().set("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf", "false");
+      try {
+        RuntimeException runtimeSessionError =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    spark.read().format("bigquery").load(TestConstants.SHAKESPEARE_TABLE).count());
+        assertCauseChainContains(runtimeSessionError, "cannot be set or modified at runtime");
+      } finally {
+        spark.conf().unset("spark.datasource.bigquery.restrictCredentialOptionsToStaticConf");
+        if (previousActive.isDefined()) {
+          SparkSession.setActiveSession(previousActive.get());
+        } else {
+          SparkSession.clearActiveSession();
+        }
+      }
+
+      JsonObject result = new JsonObject();
+      result.addProperty("status", "success");
+      result.addProperty("errorMessage", cwe470Message);
+      return result;
+    } finally {
+      targetFile.delete();
+      java.nio.file.Files.deleteIfExists(tempDir);
+    }
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readEmptyProjectionFilterApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readEmptyProjectionFilterApp")
+            .getOrCreate()
+            .newSession();
+    JsonObject result = new JsonObject();
+    for (String format : Arrays.asList("ARROW", "AVRO")) {
+      long nonOptimizedFullCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("optimizedEmptyProjection", "false")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      long expectedFilteredCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("optimizedEmptyProjection", "false")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .where("corpus_date > 0")
+              .count();
+      long filterOptionCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("filter", "corpus_date > 0")
+              .option("readDataFormat", format)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      result.addProperty("nonOptimizedFullCount_" + format, nonOptimizedFullCount);
+      result.addProperty("expectedFilteredCount_" + format, expectedFilteredCount);
+      result.addProperty("filterOptionCount_" + format, filterOptionCount);
+    }
+
+    // Construct the sentinel via CONCAT so the evaluated string never appears literally in the
+    // filter text (avoiding false positives if Storage Read API echoes row_restriction).
+    String sentinel = "cwe89_sql_injection_sentinel";
+    String injectedFilter =
+        "IF(TRUE, ERROR((SELECT CONCAT('cwe89_', 'sql_injection_sentinel'))), TRUE)";
+    Exception injectionFailure =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .read()
+                    .format("bigquery")
+                    .option("filter", injectedFilter)
+                    .load(TestConstants.SHAKESPEARE_TABLE)
+                    .count());
+    String allMessages =
+        Throwables.getCausalChain(injectionFailure).stream()
+            .map(Throwable::getMessage)
+            .filter(msg -> msg != null)
+            .collect(Collectors.joining(" | "));
+    assertWithMessage(
+            "SQL injection payload must not be evaluated by BigQuery SQL; error chain: %s",
+            allMessages)
+        .that(allMessages)
+        .doesNotContain(sentinel);
+    assertWithMessage(
+            "Expected Storage Read API INVALID_ARGUMENT rejection for subquery in row_restriction;"
+                + " error chain: %s",
+            allMessages)
+        .that(allMessages)
+        .contains("INVALID_ARGUMENT");
+    result.addProperty("status", "success");
+    result.addProperty("injectionError", allMessages);
+    return result;
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readExplicitCredentialsOnlyIsolatesGlobalAuthApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder(
+                "readExplicitCredentialsOnlyIsolatesGlobalAuthApp")
+            .getOrCreate()
+            .newSession();
+    Option<SparkSession> previousActive = SparkSession.getActiveSession();
+    try {
+      SparkSession.setActiveSession(spark);
+      spark.conf().set("spark.datasource.bigquery.gcpAccessToken", "invalid-global-access-token");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccount",
+              "nonexistent@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser",
+              "nonexistent-user@invalid.iam.gserviceaccount.com");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.credentialsScopes",
+              "https://www.googleapis.com/auth/bigquery.readonly");
+      // Isolated AccessTokenProvider succeeds despite invalid global token and impersonation.
+      long isolatedCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option(
+                  "gcpAccessTokenProvider",
+                  DefaultCredentialsDelegateAccessTokenProvider.class.getCanonicalName())
+              .option("useExplicitCredentialsOnly", "true")
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+
+      // useExplicitCredentialsOnly without explicit credentials fails closed (no ADC fallback).
+      RuntimeException missingCredError =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  spark
+                      .read()
+                      .format("bigquery")
+                      .option("useExplicitCredentialsOnly", "true")
+                      .load(TestConstants.SHAKESPEARE_TABLE)
+                      .count());
+      assertCauseChainContains(missingCredError, "requires at least one explicit credential");
+
+      JsonObject result = new JsonObject();
+      result.addProperty("status", "success");
+      result.addProperty("isolatedCount", isolatedCount);
+
+      // Verify lower-precedence per-query gcpAccessToken supersedes higher-precedence invalid
+      // global gcpAccessTokenProvider/gcpAccessTokenProviderConfig without
+      // useExplicitCredentialsOnly.
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccount");
+      spark
+          .conf()
+          .unset("spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser");
+      spark.conf().unset("spark.datasource.bigquery.credentialsScopes");
+      spark
+          .conf()
+          .set(
+              "spark.datasource.bigquery.gcpAccessTokenProvider",
+              "com.example.NonExistentGlobalProvider");
+      spark
+          .conf()
+          .set("spark.datasource.bigquery.gcpAccessTokenProviderConfig", "/nonexistent/global");
+      String validAccessToken =
+          new DefaultCredentialsDelegateAccessTokenProvider().getAccessToken().getTokenValue();
+      long accessTokenCount =
+          spark
+              .read()
+              .format("bigquery")
+              .option("gcpAccessToken", validAccessToken)
+              .load(TestConstants.SHAKESPEARE_TABLE)
+              .count();
+      result.addProperty("accessTokenCount", accessTokenCount);
+
+      // When GOOGLE_APPLICATION_CREDENTIALS is available, also verify lower-precedence per-query
+      // credentialsFile supersedes higher-precedence global gcpAccessTokenProvider/gcpAccessToken.
+      String credentialsPath = System.getenv("GOOGLE_APPLICATION_CREDENTIALS");
+      if (credentialsPath != null && !credentialsPath.isEmpty()) {
+        long credentialsFileCount =
+            spark
+                .read()
+                .format("bigquery")
+                .option("credentialsFile", credentialsPath)
+                .load(TestConstants.SHAKESPEARE_TABLE)
+                .count();
+        result.addProperty("credentialsFileCount", credentialsFileCount);
+      }
+      return result;
+    } finally {
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessToken");
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessTokenProvider");
+      spark.conf().unset("spark.datasource.bigquery.gcpAccessTokenProviderConfig");
+      spark.conf().unset("spark.datasource.bigquery.gcpImpersonationServiceAccount");
+      spark
+          .conf()
+          .unset("spark.datasource.bigquery.gcpImpersonationServiceAccountForUser.MixedCaseUser");
+      spark.conf().unset("spark.datasource.bigquery.credentialsScopes");
+      if (previousActive.isDefined()) {
+        SparkSession.setActiveSession(previousActive.get());
+      } else {
+        SparkSession.clearActiveSession();
+      }
+    }
+  }
+
+  private static String assertCauseChainContains(Throwable thrown, String expectedSubstring) {
+    List<String> messages =
+        Throwables.getCausalChain(thrown).stream()
+            .map(Throwable::getMessage)
+            .filter(msg -> msg != null)
+            .collect(Collectors.toList());
+    Optional<String> matched =
+        messages.stream().filter(msg -> msg.contains(expectedSubstring)).findFirst();
+    assertWithMessage(
+            "Expected causal chain to contain '%s', actual messages: %s",
+            expectedSubstring, messages)
+        .that(matched.isPresent())
+        .isTrue();
+    return matched.get();
+  }
+
+  @SuppressWarnings("resource")
+  protected static JsonObject readNumRowsBeforePruningMetricApp(
+      String testDataset, String testTable, Map<String, String> parameters) throws Exception {
+    SparkSession spark =
+        IntegrationTestUtils.createSparkSessionBuilder("readNumRowsBeforePruningMetricApp")
+            .getOrCreate()
+            .newSession();
+    Dataset<Row> tableDf =
+        spark
+            .read()
+            .format("bigquery")
+            .load(TestConstants.SHAKESPEARE_TABLE)
+            .where("corpus = 'hamlet'");
+    tableDf.collectAsList();
+
+    Dataset<Row> viewDf =
+        spark
+            .read()
+            .format("bigquery")
+            .option("dataset", testDataset)
+            .option("table", TestConstants.SHAKESPEARE_VIEW)
+            .option("viewsEnabled", "true")
+            .load()
+            .where("corpus = 'hamlet'");
+    viewDf.collectAsList();
+
+    JsonObject result = new JsonObject();
+    result.addProperty("status", "success");
+    result.add(
+        "table", scanMetrics(tableDf, "numRowsBeforePruning", "rawInputRows", "numOutputRows"));
+    result.add("view", scanMetrics(viewDf, "numRowsBeforePruning", "rawInputRows"));
+    return result;
+  }
+
+  private static JsonObject scanMetrics(Dataset<Row> df, String... names) {
+    SparkPlan plan = df.queryExecution().executedPlan();
+    if (plan instanceof AdaptiveSparkPlanExec) {
+      plan = ((AdaptiveSparkPlanExec) plan).executedPlan();
+    }
+    // Single-stage non-empty projection avoids AQE QueryStageExec and empty-projection nodes.
+    Option<SparkPlan> scan = plan.find(node -> node instanceof DataSourceV2ScanExecBase);
+    Preconditions.checkState(
+        scan.isDefined(), "No DataSource V2 scan in the executed plan:\n%s", plan);
+    JsonObject metrics = new JsonObject();
+    for (String name : names) {
+      Option<SQLMetric> metric = scan.get().metrics().get(name);
+      if (metric.isDefined()) {
+        metrics.addProperty(name, metric.get().value());
+      }
+    }
+    return metrics;
+  }
+
   // =========================================================================
   // JUNIT TEST CASES DELEGATION MAPPINGS
   // =========================================================================
@@ -1050,50 +1506,42 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     testShakespeareLocal(result);
   }
 
-  @Test
-  @Ignore("DSv2 only")
-  public void testReadCompressed() throws Exception {
-    JsonObject result =
-        testRunner.run(
-            ReadIntegrationTestBase::readShakespeareApp,
-            "",
-            "",
-            ImmutableMap.of(
-                "scenario", "OPTION",
-                "table", TestConstants.SHAKESPEARE_TABLE,
-                "bqEncodedCreateReadSessionRequest", "EgZCBBoCEAI="));
-    testShakespeareLocal(result);
+  /**
+   * Whether the connector parses Arrow responses on background threads when {@code
+   * bqBackgroundThreadsPerStream} is set. The DataSource V1 connector ignores the option.
+   */
+  protected boolean supportsBackgroundParsingThreads() {
+    return true;
   }
 
   @Test
-  @Ignore("DSv2 only")
-  public void testReadCompressedWith1BackgroundThreads() throws Exception {
-    JsonObject result =
-        testRunner.run(
-            ReadIntegrationTestBase::readShakespeareApp,
-            "",
-            "",
-            ImmutableMap.of(
-                "scenario", "OPTION",
-                "table", TestConstants.SHAKESPEARE_TABLE,
-                "bqEncodedCreateReadSessionRequest", "EgZCBBoCEAI=",
-                "bqBackgroundThreadsPerStream", "1"));
-    testShakespeareLocal(result);
+  public void testReadWith1BackgroundParsingThread() throws Exception {
+    testReadWithBackgroundParsingThreads("1");
   }
 
   @Test
-  @Ignore("DSv2 only")
-  public void testReadCompressedWith4BackgroundThreads() throws Exception {
+  public void testReadWith4BackgroundParsingThreads() throws Exception {
+    testReadWithBackgroundParsingThreads("4");
+  }
+
+  // One thread and several threads take different code paths in
+  // ArrowColumnBatchPartitionReaderContext.
+  private void testReadWithBackgroundParsingThreads(String threads) throws Exception {
+    assumeTrue(
+        "background parsing threads are not supported by this connector",
+        supportsBackgroundParsingThreads());
     JsonObject result =
         testRunner.run(
             ReadIntegrationTestBase::readShakespeareApp,
             "",
             "",
             ImmutableMap.of(
-                "scenario", "OPTION",
-                "table", TestConstants.SHAKESPEARE_TABLE,
-                "bqEncodedCreateReadSessionRequest", "EgZCBBoCEAI=",
-                "bqBackgroundThreadsPerStream", "4"));
+                "scenario",
+                "OPTION",
+                "table",
+                TestConstants.SHAKESPEARE_TABLE,
+                "bqBackgroundThreadsPerStream",
+                threads));
     testShakespeareLocal(result);
   }
 
@@ -1398,6 +1846,111 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     assertThat(result.get("matches").getAsBoolean()).isTrue();
   }
 
+  // COUNT(*) without selected columns takes the empty projection path, which gets the row count
+  // from BigQuery and splits it across empty partitions instead of reading rows.
+  @Test
+  public void testSqlCountStar() throws Exception {
+    String emptyTable = testDataset + "." + testTable + "_empty";
+    String unalignedTable = testDataset + "." + testTable + "_unaligned";
+    IntegrationTestUtils.runQuery(String.format("CREATE TABLE %s (id INT64)", emptyTable));
+    // 257 rows, a prime, so the rows don't divide evenly across the partitions.
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE %s AS SELECT id FROM UNNEST(GENERATE_ARRAY(1, 257)) AS id",
+            unalignedTable));
+    // A public table with more rows than Integer.MAX_VALUE. COUNT(*) on it is answered from the
+    // table metadata, so it doesn't scan the table.
+    String largeTable = "bigquery-public-data.github_repos.files";
+    Table largeTableInfo =
+        bigQuery.getTable(TableId.of("bigquery-public-data", "github_repos", "files"));
+    assertThat(largeTableInfo).isNotNull();
+    assertThat(largeTableInfo.getNumRows()).isNotNull();
+    long largeTableRows = largeTableInfo.getNumRows().longValue();
+    assertThat(largeTableRows).isGreaterThan((long) Integer.MAX_VALUE);
+
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readSqlCountStarApp,
+            testDataset.toString(),
+            testTable,
+            ImmutableMap.of(
+                "emptyTable", emptyTable,
+                "unalignedTable", unalignedTable,
+                "largeTable", largeTable));
+
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    long shakespeareRows = TestConstants.SHAKESPEARE_TABLE_NUM_ROWS;
+    assertThat(result.get("countStar").getAsLong()).isEqualTo(shakespeareRows);
+    assertThat(result.get("countOne").getAsLong()).isEqualTo(shakespeareRows);
+    assertThat(result.get("dataFrameCount").getAsLong()).isEqualTo(shakespeareRows);
+    assertThat(result.get("emptyTable").getAsLong()).isEqualTo(0);
+    assertThat(result.get("unalignedTable").getAsLong()).isEqualTo(257);
+    assertThat(result.get("coalesceOne").getAsLong()).isEqualTo(257);
+    assertThat(result.get("unionAll").getAsLong()).isEqualTo(shakespeareRows + 257);
+    assertThat(result.get("coalesceLimit").getAsLong()).isEqualTo(1000);
+    assertThat(result.get("filtered").getAsLong()).isEqualTo(5318);
+    assertThat(result.get("filteredToZero").getAsLong()).isEqualTo(0);
+    assertThat(result.get("largeTable").getAsLong()).isEqualTo(largeTableRows);
+  }
+
+  @Test
+  public void testReadWithSnapshotTimeMillis() throws Exception {
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE %s.%s (id INT64, name STRING) AS SELECT * FROM UNNEST([(1, 'a'), (2, 'b')])",
+            testDataset, testTable));
+    Table createdTable = bigQuery.getTable(testDataset.toString(), testTable);
+    // BigQuery server times, so the test doesn't depend on the local clock.
+    long creationTime = createdTable.getCreationTime();
+    long beforeChanges = createdTable.getLastModifiedTime();
+    // Time travel has millisecond precision, so make sure the changes below commit after
+    // beforeChanges.
+    Thread.sleep(1000);
+    IntegrationTestUtils.runQuery(
+        String.format("INSERT INTO %s.%s VALUES (3, 'c')", testDataset, testTable));
+    IntegrationTestUtils.runQuery(
+        String.format("UPDATE %s.%s SET name = 'z' WHERE id = 1", testDataset, testTable));
+
+    JsonObject current = readWithSnapshotTimeMillis(ImmutableMap.of());
+    assertThat(rowsOf(current)).containsExactly("1:z", "2:b", "3:c").inOrder();
+    assertThat(current.get("count").getAsLong()).isEqualTo(3);
+
+    JsonObject snapshot =
+        readWithSnapshotTimeMillis(
+            ImmutableMap.of("snapshotTimeMillis", String.valueOf(beforeChanges)));
+    assertThat(rowsOf(snapshot)).containsExactly("1:a", "2:b").inOrder();
+    assertThat(snapshot.get("count").getAsLong()).isEqualTo(2);
+
+    JsonObject filteredSnapshot =
+        readWithSnapshotTimeMillis(
+            ImmutableMap.of(
+                "snapshotTimeMillis", String.valueOf(beforeChanges), "filter", "name != 'b'"));
+    assertThat(rowsOf(filteredSnapshot)).containsExactly("1:a");
+    assertThat(filteredSnapshot.get("count").getAsLong()).isEqualTo(1);
+
+    Exception beforeCreation =
+        assertThrows(
+            Exception.class,
+            () ->
+                readWithSnapshotTimeMillis(
+                    ImmutableMap.of("snapshotTimeMillis", String.valueOf(creationTime - 60_000))));
+    assertThat(beforeCreation).hasMessageThat().contains("Invalid time travel timestamp");
+  }
+
+  private JsonObject readWithSnapshotTimeMillis(Map<String, String> parameters) throws Exception {
+    return testRunner.run(
+        ReadIntegrationTestBase::readWithSnapshotTimeMillisApp,
+        testDataset.toString(),
+        testTable,
+        parameters);
+  }
+
+  private static List<String> rowsOf(JsonObject result) {
+    return StreamSupport.stream(result.getAsJsonArray("rows").spliterator(), false)
+        .map(JsonElement::getAsString)
+        .collect(Collectors.toList());
+  }
+
   @Test
   public void testReadFromTableWithSpacesInName() throws Exception {
     String tableNameWithSpaces = testTable + " with spaces";
@@ -1422,6 +1975,31 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
     assertThat(result.get("filteredCount").getAsLong()).isEqualTo(2L);
     assertThat(result.get("sortedFirstId").getAsLong()).isEqualTo(2L);
     assertThat(result.get("sortedFirstData").getAsString()).isEqualTo("bar");
+  }
+
+  @Test
+  public void testReadEmptyTable() throws Exception {
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE %s.%s (id INT64, name STRING, tags ARRAY<STRING>,"
+                + " nested STRUCT<a INT64, b STRING>)",
+            testDataset, testTable));
+
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readEmptyTableApp,
+            testDataset.toString(),
+            testTable,
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    for (String format : ImmutableList.of("ARROW", "AVRO")) {
+      JsonObject formatResult = result.getAsJsonObject(format);
+      assertWithMessage(format)
+          .that(formatResult.get("schema").getAsString())
+          .isEqualTo(
+              "struct<id:bigint,name:string,tags:array<string>,nested:struct<a:bigint,b:string>>");
+      assertWithMessage(format).that(formatResult.get("collectedRows").getAsInt()).isEqualTo(0);
+    }
   }
 
   @Test
@@ -1665,5 +2243,81 @@ public class ReadIntegrationTestBase extends SparkBigQueryIntegrationTestBaseV2 
       assertThat(result.get("count").getAsLong())
           .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
     }
+  }
+
+  @Test
+  public void testRejectsNonAccessTokenProviderAndPolicyOverrides() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readRejectsNonAccessTokenProviderAndPolicyOverridesApp,
+            "",
+            "",
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    assertThat(result.get("errorMessage").getAsString()).contains("does not implement");
+  }
+
+  @Test
+  public void testEmptyProjectionFilterUsesStorageReadApiAndBlocksSqlInjection() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readEmptyProjectionFilterApp, "", "", ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    for (String format : Arrays.asList("ARROW", "AVRO")) {
+      assertThat(result.get("nonOptimizedFullCount_" + format).getAsLong())
+          .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+      assertThat(result.get("filterOptionCount_" + format).getAsLong())
+          .isEqualTo(result.get("expectedFilteredCount_" + format).getAsLong());
+      assertThat(result.get("filterOptionCount_" + format).getAsLong()).isGreaterThan(0L);
+    }
+  }
+
+  @Test
+  public void testExplicitCredentialsOnlyIsolatesGlobalAuth() throws Exception {
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readExplicitCredentialsOnlyIsolatesGlobalAuthApp,
+            "",
+            "",
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    assertThat(result.get("isolatedCount").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    assertThat(result.get("accessTokenCount").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    if (result.has("credentialsFileCount")) {
+      assertThat(result.get("credentialsFileCount").getAsLong())
+          .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    }
+  }
+
+  @Test
+  public void testNumRowsBeforePruningMetric() throws Exception {
+    String sparkVersion = org.apache.spark.package$.MODULE$.SPARK_VERSION();
+    assumeTrue(
+        !userProvidedSchemaAllowed
+            && (sparkVersion.startsWith("3.4")
+                || sparkVersion.startsWith("3.5")
+                || sparkVersion.startsWith("4.")));
+    JsonObject result =
+        testRunner.run(
+            ReadIntegrationTestBase::readNumRowsBeforePruningMetricApp,
+            testDataset.toString(),
+            "",
+            ImmutableMap.of());
+    assertThat(result.get("status").getAsString()).isEqualTo("success");
+    JsonObject tableMetrics = result.getAsJsonObject("table");
+    assertThat(tableMetrics.keySet())
+        .containsAtLeast("numRowsBeforePruning", "rawInputRows", "numOutputRows");
+    assertThat(tableMetrics.get("numRowsBeforePruning").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    assertThat(tableMetrics.get("rawInputRows").getAsLong())
+        .isEqualTo(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    long numOutputRows = tableMetrics.get("numOutputRows").getAsLong();
+    assertThat(numOutputRows).isGreaterThan(0L);
+    assertThat(numOutputRows).isLessThan(TestConstants.SHAKESPEARE_TABLE_NUM_ROWS);
+    JsonObject viewMetrics = result.getAsJsonObject("view");
+    assertThat(viewMetrics.has("numRowsBeforePruning")).isFalse();
+    assertThat(viewMetrics.has("rawInputRows")).isFalse();
   }
 }

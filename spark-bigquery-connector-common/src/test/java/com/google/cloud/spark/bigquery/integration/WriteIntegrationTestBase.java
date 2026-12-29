@@ -15,6 +15,7 @@
  */
 package com.google.cloud.spark.bigquery.integration;
 
+import static com.google.cloud.spark.bigquery.integration.DataTypeTestValues.SCALAR_TYPES;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static org.hamcrest.CoreMatchers.equalTo;
@@ -51,6 +52,7 @@ import com.google.cloud.spark.bigquery.SchemaConvertersConfiguration;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig.WriteMethod;
 import com.google.cloud.spark.bigquery.acceptance.AcceptanceTestUtils;
+import com.google.cloud.spark.bigquery.integration.DataTypeTestValues.ScalarType;
 import com.google.cloud.spark.bigquery.integration.model.Data;
 import com.google.cloud.spark.bigquery.integration.model.Friend;
 import com.google.cloud.spark.bigquery.integration.model.Link;
@@ -62,10 +64,10 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Streams;
 import com.google.inject.ProvisionException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
@@ -79,9 +81,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.TimeZone;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.StreamSupport;
 import org.apache.spark.ml.PipelineModel;
 import org.apache.spark.ml.Transformer;
 import org.apache.spark.ml.feature.MinMaxScaler;
@@ -90,13 +92,12 @@ import org.apache.spark.ml.feature.VectorAssembler;
 import org.apache.spark.ml.linalg.SQLDataTypes;
 import org.apache.spark.ml.linalg.Vector;
 import org.apache.spark.package$;
+import org.apache.spark.sql.DataFrameWriter;
 import org.apache.spark.sql.Dataset;
-import org.apache.spark.sql.Encoder;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SaveMode;
-import org.apache.spark.sql.execution.streaming.MemoryStream;
 import org.apache.spark.sql.streaming.OutputMode;
 import org.apache.spark.sql.streaming.StreamingQuery;
 import org.apache.spark.sql.types.DataType;
@@ -112,14 +113,11 @@ import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
-import scala.Option;
 import scala.Some;
-import scala.collection.JavaConverters;
 
 abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase {
 
   private static final TimeZone DEFAULT_TZ = TimeZone.getDefault();
-  protected static AtomicInteger id = new AtomicInteger(0);
   protected final SparkBigQueryConfig.WriteMethod writeMethod;
   protected Class<? extends Exception> expectedExceptionOnExistingTable;
   protected BigQuery bq;
@@ -636,35 +634,46 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
     String sparkVersion = package$.MODULE$.SPARK_VERSION();
     Assume.assumeThat(sparkVersion, CoreMatchers.startsWith("3."));
 
-    Path inputDir = Files.createTempDirectory("bq_integration_test_input");
-    Path jsonFile = inputDir.resolve("test_data_for_streaming.json");
-    Files.write(jsonFile, "{\"name\": \"spark\", \"age\": 100}".getBytes(StandardCharsets.UTF_8));
+    // Write the input to Spark's default file system (the local disk in local mode), where the
+    // executors can read it when the tests run on a cluster.
+    org.apache.hadoop.fs.Path inputDir =
+        new org.apache.hadoop.fs.Path("/tmp/bq_integration_test_input_" + System.nanoTime());
+    org.apache.hadoop.fs.FileSystem fs =
+        inputDir.getFileSystem(spark.sparkContext().hadoopConfiguration());
+    try {
+      try (OutputStream out =
+          fs.create(new org.apache.hadoop.fs.Path(inputDir, "test_data_for_streaming.json"))) {
+        out.write("{\"name\": \"spark\", \"age\": 100}".getBytes(StandardCharsets.UTF_8));
+      }
 
-    StructType schema =
-        new StructType().add("name", DataTypes.StringType).add("age", DataTypes.LongType);
-    Dataset<Row> df =
-        spark.readStream().option("multiline", "true").schema(schema).json(inputDir.toString());
+      StructType schema =
+          new StructType().add("name", DataTypes.StringType).add("age", DataTypes.LongType);
+      Dataset<Row> df =
+          spark.readStream().option("multiline", "true").schema(schema).json(inputDir.toString());
 
-    String destTableName = testDataset + "." + "test_stream_json_" + System.nanoTime();
-    String checkPointLocation =
-        Files.createTempDirectory("bq_integration_test_checkpoint").toString();
+      String destTableName = testDataset + "." + "test_stream_json_" + System.nanoTime();
+      String checkPointLocation =
+          Files.createTempDirectory("bq_integration_test_checkpoint").toString();
 
-    StreamingQuery writeStream =
-        df.writeStream()
-            .format("bigquery")
-            .outputMode(OutputMode.Append())
-            .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
-            .option("checkpointLocation", checkPointLocation)
-            .option("table", destTableName)
-            .start();
-    writeStream.processAllAvailable();
-    writeStream.stop();
+      StreamingQuery writeStream =
+          df.writeStream()
+              .format("bigquery")
+              .outputMode(OutputMode.Append())
+              .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+              .option("checkpointLocation", checkPointLocation)
+              .option("table", destTableName)
+              .start();
+      writeStream.processAllAvailable();
+      writeStream.stop();
 
-    List<Row> rows = spark.read().format("bigquery").load(destTableName).collectAsList();
-    assertThat(rows).hasSize(1);
-    Row row = rows.get(0);
-    assertThat(row.getString(0)).isEqualTo("spark");
-    assertThat(row.getLong(1)).isEqualTo(100L);
+      List<Row> rows = spark.read().format("bigquery").load(destTableName).collectAsList();
+      assertThat(rows).hasSize(1);
+      Row row = rows.get(0);
+      assertThat(row.getString(0)).isEqualTo("spark");
+      assertThat(row.getLong(1)).isEqualTo(100L);
+    } finally {
+      fs.delete(inputDir, true);
+    }
   }
 
   @Test
@@ -680,37 +689,41 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
 
     Dataset<Row> normalizedDF = spark.createDataFrame(rawRows, schema);
     List<Row> rows = normalizedDF.collectAsList();
-    Encoder<Row> encoder = normalizedDF.encoder();
 
-    MemoryStream<Row> memoryStream =
-        new MemoryStream<>(
-            1, // id
-            spark.sqlContext(), // sqlContext
-            Option.apply(null),
-            encoder // Implicit encoder passed as final arg
-            );
-    memoryStream.addData(JavaConverters.asScalaBuffer(rows).toSeq());
+    // Stream the rows from files on Spark's default file system (the local disk in local mode),
+    // where the executors can read them when the tests run on a cluster. Unlike MemoryStream, this
+    // doesn't call Scala collection APIs, which differ between Scala 2.12 and 2.13.
+    org.apache.hadoop.fs.Path inputDir =
+        new org.apache.hadoop.fs.Path(
+            "/tmp/bq_integration_test_streaming_input_" + System.nanoTime());
+    org.apache.hadoop.fs.FileSystem fs =
+        inputDir.getFileSystem(spark.sparkContext().hadoopConfiguration());
+    try {
+      normalizedDF.write().parquet(inputDir.toString());
+      Dataset<Row> streamingDF = spark.readStream().schema(schema).parquet(inputDir.toString());
 
-    String destTableName = testDataset + "." + "test_streaming_allTypes" + System.nanoTime();
-    String checkPointLocation =
-        Files.createTempDirectory("bq_integration_test_streaming_checkpoint").toString();
+      String destTableName = testDataset + "." + "test_streaming_allTypes" + System.nanoTime();
+      String checkPointLocation =
+          Files.createTempDirectory("bq_integration_test_streaming_checkpoint").toString();
 
-    StreamingQuery writeStream =
-        memoryStream
-            .toDF()
-            .writeStream()
-            .format("bigquery")
-            .outputMode(OutputMode.Append())
-            .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
-            .option("checkpointLocation", checkPointLocation)
-            .option("table", destTableName)
-            .start();
-    writeStream.processAllAvailable();
-    writeStream.stop();
+      StreamingQuery writeStream =
+          streamingDF
+              .writeStream()
+              .format("bigquery")
+              .outputMode(OutputMode.Append())
+              .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+              .option("checkpointLocation", checkPointLocation)
+              .option("table", destTableName)
+              .start();
+      writeStream.processAllAvailable();
+      writeStream.stop();
 
-    List<Row> readRows = spark.read().format("bigquery").load(destTableName).collectAsList();
-    assertThat(readRows).hasSize(20);
-    assertThat(readRows.get(0)).isEqualTo(rows.get(0));
+      List<Row> readRows = spark.read().format("bigquery").load(destTableName).collectAsList();
+      assertThat(readRows).hasSize(20);
+      assertThat(readRows.get(0)).isEqualTo(rows.get(0));
+    } finally {
+      fs.delete(inputDir, true);
+    }
   }
 
   private void writeDFNullableToBigQueryNullable_Internal(String writeAtLeastOnce)
@@ -1024,9 +1037,11 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
   }
 
   protected Dataset<Row> overwriteSinglePartition(StructField dateField) {
+    // The direct write method creates its temporary table from the destination table ID, which
+    // datePartition turns into a partition decorator that table IDs can't contain.
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
     // create partitioned table
-    String tableName = fullTableNamePartitioned() + "_" + id.getAndIncrement();
-    TableId tableId = TableId.of(testDataset.toString(), tableName);
+    TableId tableId = TableId.of(testDataset.toString(), testTable);
     Schema schema =
         Schema.of(
             Field.of("the_date", LegacySQLTypeName.DATE),
@@ -1065,29 +1080,30 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
         .write()
         .format("bigquery")
         .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+        .option("writeMethod", writeMethod.toString())
         .option("datePartition", "20200701")
         .mode("overwrite")
         .save(fullTableName());
 
     Dataset<Row> resultDF = spark.read().format("bigquery").load(fullTableName());
-    List<Row> result = resultDF.collectAsList();
+    List<Row> result = resultDF.sort("the_date").collectAsList();
 
-    assertThat(result).hasSize(2);
-    assertThat(result.stream().filter(row -> row.getString(1).equals("bar")).count()).isEqualTo(1);
-    assertThat(result.stream().filter(row -> row.getString(1).equals("baz")).count()).isEqualTo(1);
+    assertThat(result)
+        .containsExactly(
+            RowFactory.create(Date.valueOf("2020-07-01"), "baz"),
+            RowFactory.create(Date.valueOf("2020-07-02"), "bar"))
+        .inOrder();
 
     return resultDF;
   }
 
-  // TODO: figure out why the table creation fails
-  // @Test
+  @Test
   public void testOverwriteSinglePartition() {
     overwriteSinglePartition(
         new StructField("the_date", DataTypes.DateType, true, Metadata.empty()));
   }
 
-  // TODO: figure out why the table creation fails
-  // @Test
+  @Test
   public void testOverwriteSinglePartitionWithComment() {
     String comment = "the partition field";
     Dataset<Row> resultDF =
@@ -1793,6 +1809,9 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
   public void testWriteToTimestampField() {
     // not supported for indirect writes
     assumeThat(writeMethod, equalTo(WriteMethod.DIRECT));
+    // The test changes the JVM's default time zone, which only applies to the executors when they
+    // run in the same JVM as the driver.
+    Assume.assumeTrue(spark.sparkContext().isLocal());
     IntegrationTestUtils.runQuery(
         String.format(
             "CREATE TABLE `%s.%s` (name STRING, timestamp1 TIMESTAMP)", testDataset, testTable));
@@ -3019,6 +3038,152 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
     } catch (InterruptedException e) {
       throw new RuntimeException(e);
     }
+  }
+
+  // =========================================================================
+  // SCENARIO: Write every scalar type, nested in structs, arrays and maps
+  // =========================================================================
+
+  private static final int DATA_TYPES_NUM_ROWS = 10;
+
+  @Test
+  public void testWriteDataTypes() throws Exception {
+    writeDataTypes(writeMethod == WriteMethod.INDIRECT ? Optional.of("avro") : Optional.empty());
+  }
+
+  @Test
+  public void testWriteDataTypesWithParquet() throws Exception {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    writeDataTypes(Optional.of("parquet"));
+  }
+
+  // Writes values of every scalar type, nested in a struct, in arrays and in maps, to a table
+  // created with DDL, then compares TO_JSON_STRING of each written row with the same row computed
+  // in BigQuery SQL, so the check doesn't depend on the connector's read path.
+  private void writeDataTypes(Optional<String> intermediateFormat) throws Exception {
+    // Parquet can't hold JSON columns or maps.
+    boolean writesJsonAndMaps = !intermediateFormat.equals(Optional.of("parquet"));
+    // TIME columns are written from strings, which the direct write method supports for top-level
+    // columns only (see testWriteStringToTimeField_*), so they're left out. DATETIME columns use
+    // TIMESTAMP_NTZ, which Spark supports from 3.4.
+    List<ScalarType> types =
+        SCALAR_TYPES.stream()
+            .filter(type -> !type.name.equals("time"))
+            .filter(type -> timeStampNTZType.isPresent() || !type.name.equals("datetime"))
+            .collect(Collectors.toList());
+    // JSON values need the column metadata that marks a string as JSON, which nested values can't
+    // carry.
+    List<ScalarType> nestedTypes =
+        types.stream().filter(type -> !type.name.equals("json")).collect(Collectors.toList());
+
+    List<String> columns = new ArrayList<>();
+    List<String> bigQueryValues = new ArrayList<>();
+    List<String> sparkValues = new ArrayList<>();
+    columns.add("id INT64");
+    bigQueryValues.add("i AS id");
+    sparkValues.add("id");
+    // Every third row has NULL scalars, a NULL struct (on a different row) and empty arrays and
+    // maps.
+    for (ScalarType type : types) {
+      if (type.name.equals("json") && !writesJsonAndMaps) {
+        continue;
+      }
+      columns.add(String.format("scalar_%s %s", type.name, type.bigQueryType));
+      bigQueryValues.add(
+          String.format(
+              "IF(MOD(i, 3) = 0, NULL, %s) AS scalar_%s", type.bigQueryValue("i"), type.name));
+      sparkValues.add(
+          String.format(
+              "IF(id %% 3 = 0, NULL, %s) AS scalar_%s", type.sparkValue("id"), type.name));
+    }
+    columns.add(
+        nestedTypes.stream()
+            .map(type -> String.format("f_%s %s", type.name, type.bigQueryType))
+            .collect(Collectors.joining(", ", "struct_all STRUCT<", ">")));
+    bigQueryValues.add(
+        nestedTypes.stream()
+            .map(type -> String.format("%s AS f_%s", type.bigQueryValue("i"), type.name))
+            .collect(
+                Collectors.joining(", ", "IF(MOD(i, 3) = 1, NULL, STRUCT(", ")) AS struct_all")));
+    sparkValues.add(
+        nestedTypes.stream()
+            .map(type -> String.format("'f_%s', %s", type.name, type.sparkValue("id")))
+            .collect(
+                Collectors.joining(
+                    ", ", "IF(id % 3 = 1, NULL, named_struct(", ")) AS struct_all")));
+    for (ScalarType type : nestedTypes) {
+      // ARRAY<INT64> and maps with INT64 values are written by other tests.
+      if (type.name.equals("int64")) {
+        continue;
+      }
+      columns.add(String.format("array_%s ARRAY<%s>", type.name, type.bigQueryType));
+      bigQueryValues.add(
+          String.format(
+              "IF(MOD(i, 3) = 0, [], [%s, %s]) AS array_%s",
+              type.bigQueryValue("i"), type.bigQueryValue("i + 1"), type.name));
+      sparkValues.add(
+          String.format(
+              "filter(array(%s, %s), e -> id %% 3 != 0) AS array_%s",
+              type.sparkValue("id"), type.sparkValue("id + 1"), type.name));
+      // Maps with decimal values can't be converted to a BigQuery schema.
+      if (!writesJsonAndMaps || type.name.equals("numeric") || type.name.equals("bignumeric")) {
+        continue;
+      }
+      columns.add(
+          String.format(
+              "map_%s ARRAY<STRUCT<key STRING NOT NULL, value %s>>", type.name, type.bigQueryType));
+      bigQueryValues.add(
+          String.format(
+              "IF(MOD(i, 3) = 0, [], [STRUCT('a' AS key, %s AS value), STRUCT('b', %s)]) AS map_%s",
+              type.bigQueryValue("i"), type.bigQueryValue("i + 1"), type.name));
+      sparkValues.add(
+          String.format(
+              "map_filter(map('a', %s, 'b', %s), (k, v) -> id %% 3 != 0) AS map_%s",
+              type.sparkValue("id"), type.sparkValue("id + 1"), type.name));
+    }
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (%s)", testDataset, testTable, String.join(", ", columns)));
+
+    Dataset<Row> df =
+        spark.range(DATA_TYPES_NUM_ROWS).selectExpr(sparkValues.toArray(new String[0]));
+    if (writesJsonAndMaps) {
+      df =
+          df.withColumn(
+              "scalar_json",
+              df.col("scalar_json").as("scalar_json", Metadata.fromJson("{\"sqlType\":\"JSON\"}")));
+    }
+    DataFrameWriter<Row> writer =
+        df.write()
+            .format("bigquery")
+            .mode(SaveMode.Append)
+            .option("dataset", testDataset.toString())
+            .option("table", testTable)
+            .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+            .option("writeMethod", writeMethod.toString());
+    if (intermediateFormat.isPresent()) {
+      writer = writer.option("intermediateFormat", intermediateFormat.get());
+    }
+    writer.save();
+
+    List<String> written =
+        jsonRows(
+            String.format(
+                "SELECT TO_JSON_STRING(t) FROM `%s.%s` t ORDER BY id", testDataset, testTable));
+    List<String> expected =
+        jsonRows(
+            String.format(
+                "SELECT TO_JSON_STRING(t) FROM (SELECT %s FROM UNNEST(GENERATE_ARRAY(0, %d)) AS i)"
+                    + " t ORDER BY id",
+                String.join(", ", bigQueryValues), DATA_TYPES_NUM_ROWS - 1));
+    assertThat(written).containsExactlyElementsIn(expected).inOrder();
+  }
+
+  private static List<String> jsonRows(String query) {
+    return StreamSupport.stream(
+            IntegrationTestUtils.runQuery(query).iterateAll().spliterator(), false)
+        .map(row -> row.get(0).getStringValue())
+        .collect(Collectors.toList());
   }
 
   protected String fullTableName() {

@@ -16,7 +16,6 @@
 package com.google.cloud.bigquery.connector.common;
 
 import com.google.api.gax.grpc.GrpcCallContext;
-import com.google.api.gax.rpc.ApiCallContext;
 import com.google.api.gax.rpc.ResponseObserver;
 import com.google.api.gax.rpc.StreamController;
 import com.google.cloud.bigquery.storage.v1.BigQueryReadClient;
@@ -30,12 +29,15 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,6 +55,7 @@ import org.slf4j.LoggerFactory;
 public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private static final Logger log = LoggerFactory.getLogger(StreamCombiningIterator.class);
   private static final Object EOS = new Object();
+  private static final int NO_CHANNEL = -1;
   // Contains either a ReadRowsResponse, or a terminal object of throwable OR EOS
   // This class is engineered keep responses below capacity unless a terminal state has
   // been reached.
@@ -63,12 +66,24 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
   private final int numRetries;
   private final Object lock = new Object();
   private final BigQueryReadClient client;
+  private final Optional<ReadRowsChannelSelector> channelSelector;
+  private final boolean trustedIdentityTokenEndpoint;
+  private final Function<String, Optional<String>> identityTokenSupplier;
   Object last;
   volatile boolean cancelled = false;
   private final Collection<Observer> observers;
   private static final long IDENTITY_TOKEN_TTL_IN_MINUTES = 50;
+  private static final long IDENTITY_TOKEN_CACHE_MAX_SIZE = 10_000;
+  private static final String STREAMS_SEGMENT = "/streams/";
+  private static final Pattern READ_STREAM_ID_PATTERN = Pattern.compile("^[^/\\s]+$");
+  // Allowed host suffix for VM identity tokens (covers default, regional, mTLS, and Private Service
+  // Connect *.p.googleapis.com endpoints while excluding third-party hosts).
+  private static final String TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX = ".googleapis.com";
+  private static final int MAX_DNS_HOST_LENGTH = 253;
+  private static final int MAX_DNS_LABEL_LENGTH = 63;
   private static final LoadingCache<String, Optional<String>> READ_SESSION_TO_IDENTITY_TOKEN_CACHE =
       CacheBuilder.newBuilder()
+          .maximumSize(IDENTITY_TOKEN_CACHE_MAX_SIZE)
           .expireAfterWrite(IDENTITY_TOKEN_TTL_IN_MINUTES, TimeUnit.MINUTES)
           .build(CacheLoader.from(IdentityTokenSupplier::fetchIdentityToken));
 
@@ -77,7 +92,52 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       Collection<ReadRowsRequest.Builder> requests,
       int bufferEntriesPerStream,
       int numRetries) {
+    this(client, requests, bufferEntriesPerStream, numRetries, Optional.empty());
+  }
+
+  /**
+   * Creates an iterator combining the given ReadRows requests.
+   *
+   * @param client the read client used to execute each ReadRows call
+   * @param requests the ReadRows requests to combine
+   * @param bufferEntriesPerStream the maximum number of responses buffered per stream
+   * @param numRetries the maximum number of connector-level retries per stream
+   * @param channelSelector when present, each ReadRows call is sent on the channel it selects (see
+   *     {@link ReadRowsChannelSelector}); otherwise, the client's channel pool assigns calls to
+   *     channels round-robin
+   */
+  StreamCombiningIterator(
+      BigQueryReadClient client,
+      Collection<ReadRowsRequest.Builder> requests,
+      int bufferEntriesPerStream,
+      int numRetries,
+      Optional<ReadRowsChannelSelector> channelSelector) {
+    this(
+        client,
+        requests,
+        bufferEntriesPerStream,
+        numRetries,
+        channelSelector,
+        StreamCombiningIterator::getCachedIdentityToken);
+  }
+
+  StreamCombiningIterator(
+      BigQueryReadClient client,
+      Collection<ReadRowsRequest.Builder> requests,
+      int bufferEntriesPerStream,
+      int numRetries,
+      Optional<ReadRowsChannelSelector> channelSelector,
+      Function<String, Optional<String>> identityTokenSupplier) {
     this.client = client;
+    this.channelSelector = channelSelector;
+    this.identityTokenSupplier = identityTokenSupplier;
+    String resolvedEndpoint = resolveClientEndpoint(client);
+    this.trustedIdentityTokenEndpoint = isTrustedIdentityTokenEndpoint(resolvedEndpoint);
+    if (!this.trustedIdentityTokenEndpoint) {
+      log.debug(
+          "Omitting identity token for non-Google or unresolved Storage Read endpoint: {}",
+          resolvedEndpoint);
+    }
     observersLeft = new AtomicInteger(requests.size());
     this.bufferEntriesPerStream = bufferEntriesPerStream;
     Preconditions.checkArgument(
@@ -95,6 +155,14 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     observersQueue = new ArrayBlockingQueue<>(requests.size() * this.bufferEntriesPerStream);
     this.numRetries = numRetries;
     observers = requests.stream().map(Observer::new).collect(Collectors.toList());
+    try {
+      for (Observer observer : observers) {
+        newConnection(observer, observer.builder);
+      }
+    } catch (Throwable t) {
+      cancel();
+      throw t;
+    }
   }
 
   synchronized void stopWithError(Throwable error) {
@@ -215,24 +283,118 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
     }
   }
 
-  private String parseReadSessionId(String stream) {
-    int streamsIndex = stream.indexOf("/streams");
-    if (streamsIndex != -1) {
-      return stream.substring(0, streamsIndex);
-    } else {
-      log.warn("Stream name {} in invalid format", stream);
-      return stream;
+  static Optional<String> parseReadSessionId(String stream) {
+    if (stream == null) {
+      return Optional.empty();
+    }
+    int streamsIndex = stream.indexOf(STREAMS_SEGMENT);
+    if (streamsIndex > 0) {
+      String sessionId = stream.substring(0, streamsIndex);
+      String streamId = stream.substring(streamsIndex + STREAMS_SEGMENT.length());
+      if (IdentityTokenSupplier.isValidReadSessionId(sessionId)
+          && READ_STREAM_ID_PATTERN.matcher(streamId).matches()) {
+        return Optional.of(sessionId);
+      }
+    }
+    log.warn("Stream name is not in canonical Read API format; omitting identity token");
+    return Optional.empty();
+  }
+
+  static String resolveClientEndpoint(BigQueryReadClient client) {
+    if (client == null || client.getSettings() == null) {
+      return null;
+    }
+    return client.getSettings().getEndpoint();
+  }
+
+  static boolean isTrustedIdentityTokenEndpoint(String endpoint) {
+    if (endpoint == null) {
+      return false;
+    }
+    String normalized = endpoint.toLowerCase(Locale.ROOT);
+    int colonIndex = normalized.lastIndexOf(':');
+    if (colonIndex <= 0 || colonIndex == normalized.length() - 1) {
+      return false;
+    }
+    String host = normalized.substring(0, colonIndex);
+    String portPart = normalized.substring(colonIndex + 1);
+    if (!isValidPort(portPart)
+        || host.length() > MAX_DNS_HOST_LENGTH
+        || !host.endsWith(TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX)) {
+      return false;
+    }
+    String prefix = host.substring(0, host.length() - TRUSTED_IDENTITY_TOKEN_HOST_SUFFIX.length());
+    return !prefix.isEmpty() && isValidDnsLabels(prefix);
+  }
+
+  private static boolean isValidPort(String portPart) {
+    if (portPart.isEmpty() || portPart.length() > 5) {
+      return false;
+    }
+    for (int i = 0; i < portPart.length(); i++) {
+      char c = portPart.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    int port = Integer.parseInt(portPart);
+    return port >= 1 && port <= 65535;
+  }
+
+  // Validates dot-separated RFC 1035/1123 DNS labels (1-63 lowercase ASCII letters, digits, or
+  // interior hyphens per label; e.g. valid: "us-bigquerystorage", "bigquerystorage-psc.p";
+  // invalid: "-bad", "bad-", "a..b", "user@host"). Implemented as a linear scan rather than a
+  // repeated-group regex to avoid recursive regex stack-overflow risk on large inputs.
+  private static boolean isValidDnsLabels(String labels) {
+    int labelLen = 0;
+    char lastChar = '\0';
+    for (int i = 0; i < labels.length(); i++) {
+      char c = labels.charAt(i);
+      if (c == '.') {
+        if (labelLen == 0 || lastChar == '-') {
+          return false;
+        }
+        labelLen = 0;
+      } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+        labelLen++;
+        if (labelLen > MAX_DNS_LABEL_LENGTH) {
+          return false;
+        }
+      } else if (c == '-') {
+        if (labelLen == 0) {
+          return false;
+        }
+        labelLen++;
+        if (labelLen > MAX_DNS_LABEL_LENGTH) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+      lastChar = c;
+    }
+    return labelLen > 0 && lastChar != '-';
+  }
+
+  private static Optional<String> getCachedIdentityToken(String readSessionId) {
+    try {
+      return READ_SESSION_TO_IDENTITY_TOKEN_CACHE.get(readSessionId);
+    } catch (ExecutionException e) {
+      log.error("Unable to obtain identity token", e);
+      return Optional.empty();
     }
   }
 
   private void newConnection(Observer observer, ReadRowsRequest.Builder request) {
     synchronized (lock) {
+      // A retried stream is assigned a channel again, as it may no longer be the least loaded one.
+      observer.releaseChannel();
       if (!cancelled) {
-        ApiCallContext callContext = GrpcCallContext.createDefault();
-        try {
+        GrpcCallContext callContext = GrpcCallContext.createDefault();
+        if (trustedIdentityTokenEndpoint) {
           callContext =
-              READ_SESSION_TO_IDENTITY_TOKEN_CACHE
-                  .get(parseReadSessionId(request.getReadStream()))
+              parseReadSessionId(request.getReadStream())
+                  .flatMap(identityTokenSupplier)
                   .map(
                       token ->
                           GrpcCallContext.createDefault()
@@ -240,11 +402,22 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
                                   Collections.singletonMap(
                                       "x-bigquerystorage-api-token",
                                       Collections.singletonList(token))))
-                  .orElse(GrpcCallContext.createDefault());
-        } catch (ExecutionException e) {
-          log.error("Unable to obtain identity token", e);
+                  .orElse(callContext);
         }
-        client.readRowsCallable().call(request.build(), observer, callContext);
+        try {
+          if (channelSelector.isPresent()) {
+            int channel = channelSelector.get().acquire();
+            observer.channel.set(channel);
+            callContext = callContext.withChannelAffinity(channel);
+            log.debug(
+                "ReadRows call for stream {} sent on channel {}", request.getReadStream(), channel);
+          }
+          client.readRowsCallable().call(request.build(), observer, callContext);
+        } catch (Throwable t) {
+          // No-op when no channel was acquired.
+          observer.releaseChannel();
+          throw t;
+        }
       }
     }
   }
@@ -260,20 +433,34 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
      * Retrying stream: null - Stream Finished: null
      */
     StreamController controller;
-    // Number of responses enqueued in the main iterator.
+    // Number of responses enqueued in the main iterator, plus the responses requested from the
+    // current controller that haven't been received yet.
     AtomicInteger enqueuedCount = new AtomicInteger(0);
+    // Number of responses requested from the current controller that haven't been received yet.
+    private final AtomicInteger outstandingRequests = new AtomicInteger(0);
     private final Object controllerLock = new Object();
 
     // The ReadRows request.  Uses a builder so offset can easily be set for retry.
     ReadRowsRequest.Builder builder;
 
+    // The channel acquired from channelSelector for the current call, or NO_CHANNEL.
+    final AtomicInteger channel = new AtomicInteger(NO_CHANNEL);
+
     Observer(ReadRowsRequest.Builder builder) {
       this.builder = builder;
-      newConnection(this, builder);
+    }
+
+    /** Releases the channel acquired for the current call, if any. Safe to call repeatedly. */
+    void releaseChannel() {
+      int acquired = channel.getAndSet(NO_CHANNEL);
+      if (acquired != NO_CHANNEL) {
+        channelSelector.ifPresent(selector -> selector.release(acquired));
+      }
     }
 
     @Override
     public void onResponse(ReadRowsResponse value) {
+      outstandingRequests.decrementAndGet();
       readRowsCount += value.getRowCount();
       // Note we don't take a global lock here, so ordering of observers might be different then
       // responses.  This should be OK because it should balance out in the end (there should
@@ -293,6 +480,10 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         synchronized (controllerLock) {
           this.controller = controller;
           controller.disableAutoInboundFlowControl();
+          // When this is a retried stream, the responses requested from the previous stream that
+          // were never received won't arrive, so stop counting them. Otherwise the count could
+          // stay above the refill threshold and nothing would be requested from the new stream.
+          enqueuedCount.addAndGet(-outstandingRequests.getAndSet(0));
           // Regiest one more because request always decrements.
           enqueuedCount.incrementAndGet();
           request();
@@ -311,6 +502,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
         newConnection(this, builder);
         retries++;
       } else {
+        releaseChannel();
         if (BigQueryUtil.isReadSessionExpired(t)) {
           RuntimeException runtimeException =
               new RuntimeException(
@@ -329,6 +521,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
 
     @Override
     public void onComplete() {
+      releaseChannel();
       synchronized (controllerLock) {
         controller = null;
       }
@@ -355,7 +548,6 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
       }
       int addBack = bufferEntriesPerStream - count;
       Preconditions.checkState(addBack > 0);
-      enqueuedCount.addAndGet(addBack);
 
       while (!canExit) {
 
@@ -373,6 +565,10 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           // 4.  Stream is inactive (still initializing).
           try {
             controller.request(addBack);
+            // Counted only once requested, so that no demand is counted while there is no
+            // controller, e.g. between a retryable error and the start of the retried stream.
+            enqueuedCount.addAndGet(addBack);
+            outstandingRequests.addAndGet(addBack);
             canExit = true;
           } catch (RuntimeException e) {
             // controller might not be started and javadoc isn't clear if it is on its path
@@ -394,6 +590,7 @@ public class StreamCombiningIterator implements Iterator<ReadRowsResponse> {
           }
         }
       }
+      releaseChannel();
     }
   }
 }

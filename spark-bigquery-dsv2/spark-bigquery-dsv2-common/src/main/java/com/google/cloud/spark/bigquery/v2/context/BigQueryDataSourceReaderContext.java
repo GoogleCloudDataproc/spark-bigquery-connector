@@ -17,6 +17,7 @@ package com.google.cloud.spark.bigquery.v2.context;
 
 import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.Schema;
+import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.TableDefinition;
 import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
@@ -38,13 +39,13 @@ import com.google.cloud.spark.bigquery.SchemaConvertersConfiguration;
 import com.google.cloud.spark.bigquery.SparkBigQueryConfig;
 import com.google.cloud.spark.bigquery.SparkBigQueryUtil;
 import com.google.cloud.spark.bigquery.SparkFilterUtils;
-import com.google.cloud.spark.bigquery.direct.BigQueryRDDFactory;
 import com.google.cloud.spark.bigquery.metrics.DataOrigin;
 import com.google.cloud.spark.bigquery.metrics.SparkBigQueryReadSessionMetrics;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Streams;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -99,7 +100,6 @@ public class BigQueryDataSourceReaderContext {
   private final SparkBigQueryConfig options;
   private final SQLContext sqlContext;
   private final SparkSession sparkSession;
-  private final BigQueryRDDFactory bigQueryRDDFactory;
   private final Optional<String> globalFilter;
   private final String applicationId;
   private final StructType fullSchema;
@@ -164,9 +164,6 @@ public class BigQueryDataSourceReaderContext {
     this.applicationId = applicationId;
     this.options = options;
     this.sqlContext = sqlContext;
-    this.bigQueryRDDFactory =
-        new BigQueryRDDFactory(
-            bigQueryClient, bigQueryReadClientFactory, bigQueryTracerFactory, options, sqlContext);
     resetReadSessionResponse();
   }
 
@@ -189,8 +186,11 @@ public class BigQueryDataSourceReaderContext {
 
   public Stream<InputPartitionContext<InternalRow>> planInputPartitionContexts() {
     if (isEmptySchema()) {
-      // create empty projection
-      return createEmptyProjectionPartitions();
+      if (useOptimizedEmptyProjection()) {
+        // create empty projection using BigQuery SQL COUNT(*)
+        return createEmptyProjectionPartitions();
+      }
+      return createStorageEmptyProjectionPartitions();
     }
 
     ReadSession readSession = readSessionResponse.get().getReadSession();
@@ -206,12 +206,45 @@ public class BigQueryDataSourceReaderContext {
                         selectedFields, readSessionResponse.get(), userProvidedSchema)));
   }
 
+  private boolean useOptimizedEmptyProjection() {
+    // Only use BigQuery SQL COUNT(*) when no raw user-supplied 'filter' option is present,
+    // so raw filter expressions stay strictly on the Storage Read API row_restriction boundary.
+    return isEmptySchema()
+        && readSessionCreatorConfig.isOptimizedEmptyProjection()
+        && !globalFilter.isPresent();
+  }
+
+  private Stream<InputPartitionContext<InternalRow>> createStorageEmptyProjectionPartitions() {
+    logger.debug(
+        "Not using optimized empty projection (optimizedEmptyProjection={}, hasGlobalFilter={})",
+        readSessionCreatorConfig.isOptimizedEmptyProjection(),
+        globalFilter.isPresent());
+    ReadSession readSession = readSessionResponse.get().getReadSession();
+    return readSession.getStreamsList().stream()
+        .map(
+            stream ->
+                new BigQueryInputPartitionContext(
+                    bigQueryReadClientFactory,
+                    stream.getName(),
+                    readSessionCreatorConfig.toReadRowsHelperOptions(),
+                    ReadRowsResponseToInternalRowIteratorConverter.emptyProjection()));
+  }
+
   public Optional<String> getCombinedFilter() {
     return BigQueryUtil.emptyIfNeeded(
         SparkFilterUtils.getCompiledFilter(
             readSessionCreatorConfig.getPushAllFilters(),
             readSessionCreatorConfig.getReadDataFormat(),
             globalFilter,
+            pushedFilters.toArray(new Filter[0])));
+  }
+
+  private Optional<String> getCompiledPushedFilters() {
+    return BigQueryUtil.emptyIfNeeded(
+        SparkFilterUtils.getCompiledFilter(
+            readSessionCreatorConfig.getPushAllFilters(),
+            readSessionCreatorConfig.getReadDataFormat(),
+            Optional.empty(),
             pushedFilters.toArray(new Filter[0])));
   }
 
@@ -341,13 +374,18 @@ public class BigQueryDataSourceReaderContext {
     // structs as top-level selections and uses dotted paths (e.g. "repository.url") only for
     // structs Spark actually pruned. This makes BigQuery return the schema reported by
     // readSchema().
+    // For empty projections (e.g. COUNT(*) with optimizedEmptyProjection=false or a raw filter
+    // option), select a single minimal non-policy-tagged column so Storage Read API does not scan
+    // every column of a wide table just to count rows.
     // See NestedSchemaPruning and b/534631726.
     ImmutableList<String> readSessionSelectedFields =
-        schema
-            .map(
-                effectiveSchema ->
-                    NestedSchemaPruning.toSelectedFieldPaths(fullSchema, effectiveSchema))
-            .orElse(selectedFields);
+        isEmptySchema()
+            ? BigQueryUtil.selectMinimalColumnForEmptyProjection(table)
+            : schema
+                .map(
+                    effectiveSchema ->
+                        NestedSchemaPruning.toSelectedFieldPaths(fullSchema, effectiveSchema))
+                .orElse(selectedFields);
     Optional<String> filter = getCombinedFilter();
     ReadSessionResponse response =
         readSessionCreator.create(tableId, readSessionSelectedFields, filter);
@@ -360,8 +398,15 @@ public class BigQueryDataSourceReaderContext {
   }
 
   Stream<InputPartitionContext<InternalRow>> createEmptyProjectionPartitions() {
-    Optional<String> filter = getCombinedFilter();
-    long rowCount = bigQueryClient.calculateTableSize(tableId, filter);
+    if (globalFilter.isPresent()) {
+      throw new IllegalStateException(
+          "Optimized empty projection SQL path must not be used with a raw filter option");
+    }
+    readSessionCreator.isInputTableAView(table);
+    Optional<String> filter = getCompiledPushedFilters();
+    long rowCount =
+        bigQueryClient.calculateTableSize(
+            table, filter, readSessionCreatorConfig.getSnapshotTimeMillis());
     logger.info("Used optimized BQ count(*) path. Count: " + rowCount);
     int partitionsCount = readSessionCreatorConfig.getDefaultParallelism();
     long partitionSize = rowCount / partitionsCount;
@@ -552,12 +597,43 @@ public class BigQueryDataSourceReaderContext {
     return tableId;
   }
 
-  public BigQueryRDDFactory getBigQueryRddFactory() {
-    return this.bigQueryRDDFactory;
-  }
-
   public TableInfo getTableInfo() {
     return this.table;
+  }
+
+  /**
+   * Returns the pre-pruning table row count from BigQuery table metadata ({@link
+   * TableInfo#getNumRows()} plus any {@link StandardTableDefinition.StreamingBuffer} row estimate),
+   * including materialized {@code query} option temp tables. Returns empty for views, materialized
+   * views, external tables, {@code snapshotTimeMillis} time-travel reads, and zero or unknown
+   * counts.
+   */
+  public OptionalLong getNumRowsBeforePruning() {
+    if (readSessionCreatorConfig.getSnapshotTimeMillis().isPresent()) {
+      return OptionalLong.empty();
+    }
+    TableDefinition definition = table.getDefinition();
+    TableDefinition.Type type = definition.getType();
+    if (type != TableDefinition.Type.TABLE && type != TableDefinition.Type.SNAPSHOT) {
+      return OptionalLong.empty();
+    }
+    BigInteger numRows = table.getNumRows();
+    BigInteger total = numRows != null ? numRows : BigInteger.ZERO;
+    if (definition instanceof StandardTableDefinition) {
+      StandardTableDefinition.StreamingBuffer buffer =
+          ((StandardTableDefinition) definition).getStreamingBuffer();
+      if (buffer != null && buffer.getEstimatedRows() != null && buffer.getEstimatedRows() > 0) {
+        total = total.add(BigInteger.valueOf(buffer.getEstimatedRows()));
+      } else if (numRows == null) {
+        return OptionalLong.empty();
+      }
+    } else if (numRows == null) {
+      return OptionalLong.empty();
+    }
+    if (total.signum() <= 0 || total.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+      return OptionalLong.empty();
+    }
+    return OptionalLong.of(total.longValue());
   }
 
   public void build() {

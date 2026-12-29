@@ -149,7 +149,24 @@ Using the standard `--jars` or `--packages` (or alternatively, the `spark.jars`/
 To use another version than the built-in one, please do one of the following:
 
 * For Dataproc clusters, using image 2.1 and above, add the following flag on cluster creation to upgrade the version `--metadata SPARK_BQ_CONNECTOR_VERSION=${next-release-tag}`, or `--metadata SPARK_BQ_CONNECTOR_URL=gs://spark-lib/bigquery/spark-3.3-bigquery-${next-release-tag}.jar` to create the cluster with a different jar. The URL can point to any valid connector JAR for the cluster's Spark version.
-* For Dataproc serverless batches, add the following property on batch creation to upgrade the version: `--properties dataproc.sparkBqConnector.version=${next-release-tag}`, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.3-bigquery-${next-release-tag}.jar` to create the batch with a different jar. The URL can point to any valid connector JAR for the runtime's Spark version.
+* For Dataproc serverless batches:
+  * **Runtime 2.3 and earlier:** Pass `--properties dataproc.sparkBqConnector.version=${next-release-tag}` on batch creation to upgrade the version, or `--properties dataproc.sparkBqConnector.uri=gs://spark-lib/bigquery/spark-3.5-bigquery-${next-release-tag}.jar` to use a specific JAR for the runtime's Spark version.
+  * **Runtime 3.0 and later:** Remove the bundled connector with `--properties dataproc.artifacts.remove=spark-bigquery-connector` and pass your connector JAR with `--jars` (or `--properties spark.jars=...`), for example `--jars gs://spark-lib/bigquery/spark-4.0-bigquery-${next-release-tag}.jar`. Use a JAR that matches the runtime's Spark version. On runtime 4.0, replacing the connector works with the default engine, but currently fails with `NoClassDefFoundError` on the native engine (Lightning Engine native runtime).
+
+    Until replacing the connector with `--jars` is supported on the native engine, you can include the connector JAR in a [custom container image](https://docs.cloud.google.com/managed-spark/docs/guides/custom-containers):
+
+    1. Build the image on a Debian 13 base image (such as `debian:13-slim` to match runtime 4.0) with the required `spark` user (UID and GID `1099`). Copy the connector JAR into `/opt/spark/jars/` and set `SPARK_EXTRA_CLASSPATH` in your Dockerfile:
+
+       ```dockerfile
+       ENV SPARK_EXTRA_CLASSPATH='/opt/spark/jars/*'
+       COPY <CONNECTOR_JAR> /opt/spark/jars/
+       ```
+
+       Replace `<CONNECTOR_JAR>` with the filename of the connector JAR for the runtime's Spark version, and make sure the `spark` user can read it.
+
+    2. Submit the batch with `--container-image` (`runtimeConfig.containerImage`) set to your image and pass `--properties spark.dataproc.lightningEngine.runtime=native,dataproc.artifacts.remove=spark-bigquery-connector`. Batches with a custom container image use the `default` runtime unless you set `spark.dataproc.lightningEngine.runtime=native`. Don't also pass the connector JAR in `--jars` (`spark.jars` or `jarFileUris`).
+
+    If your workload doesn't require the native engine, use `spark.dataproc.lightningEngine.runtime=default` with `dataproc.artifacts.remove=spark-bigquery-connector` and `--jars` instead.
 
 ## Hello World Example
 
@@ -572,10 +589,23 @@ word-break:break-word
    <td><code>optimizedEmptyProjection</code>
    </td>
    <td>The connector uses an optimized empty projection (select without any
-       columns) logic, used for <code>count()</code> execution. This logic takes
-       the data directly from the table metadata or performs a much efficient
-       `SELECT COUNT(*) WHERE...` in case there is a filter. You can cancel the
-       use of this logic by setting this option to <code>false</code>.
+       columns) logic, used for <code>count()</code> execution. This logic runs
+       an efficient <code>SELECT COUNT(*)</code> query in BigQuery (with any
+       Spark-pushed <code>WHERE</code> predicates) when no raw <code>filter</code>
+       option is set. When the <code>filter</code> option is specified, or when
+       <code>optimizedEmptyProjection</code> is set to <code>false</code>, the
+       connector counts rows via the BigQuery Storage Read API instead (selecting
+       a single lightweight non-policy-tagged column) so raw <code>filter</code>
+       expressions are not interpolated into a BigQuery SQL query for tables
+       (views with <code>viewsEnabled=true</code> still materialize via BigQuery
+       SQL). Note that counting via the Storage Read API changes latency, bytes
+       read, and IAM requirements (<code>bigquery.readsessions.create</code> /
+       <code>bigquery.tables.getData</code> instead of
+       <code>bigquery.jobs.create</code>), and on tables where every column has a
+       policy tag callers without Fine-Grained Reader on any column will receive
+       <code>PERMISSION_DENIED</code>. Prefer Spark DataFrame
+       <code>.where()</code> / <code>.filter()</code> predicates on regular
+       columns to retain the BigQuery SQL <code>SELECT COUNT(*)</code> path.
        <br/>(Optional, defaults to <code>true</code>)
    </td>
    <td>Read</td>
@@ -676,7 +706,7 @@ word-break:break-word
    <td>The GCS bucket that temporarily holds the data before it is loaded to
        BigQuery. Required unless set in the Spark configuration
        (<code>spark.conf.set(...)</code>).
-       <br/>Defaults to the `fs.gs.system.bucket` if exists, for example on Google Cloud Dataproc clusters, starting version 0.42.0.
+       <br/>Defaults to the `fs.gs.system.bucket` if exists (when <code>persistentGcsBucket</code> is not set), for example on Google Cloud Dataproc clusters, starting version 0.42.0.
        <br/><i>Supported only by the `INDIRECT` write method.</i>
    </td>
    <td>Write</td>
@@ -685,8 +715,8 @@ word-break:break-word
    <td><code>persistentGcsBucket</code>
    </td>
    <td>The GCS bucket that holds the data before it is loaded to
-       BigQuery. If informed, the data won't be deleted after write data
-       into BigQuery.
+       BigQuery. If informed, it takes precedence over <code>temporaryGcsBucket</code>
+       and the data won't be deleted after write data into BigQuery.
        <br/><i>Supported only by the `INDIRECT` write method.</i>
    </td>
    <td>Write</td>
@@ -1056,6 +1086,25 @@ word-break:break-word
      </td>
      <td>Read/Write</td>
    </tr>
+  <tr>
+     <td><code>useExplicitCredentialsOnly</code>
+     </td>
+     <td>When set to <code>true</code> via per-query options or table/catalog properties, requires
+         at least one explicit credential option (<code>gcpAccessTokenProvider</code>,
+         <code>gcpAccessTokenProviderConfig</code>, <code>gcpAccessToken</code>,
+         <code>credentials</code>, or <code>credentialsFile</code>) to be provided in the same
+         options and ignores global <code>spark.datasource.bigquery.*</code> credentials,
+         <code>credentialsScopes</code>, <code>gcpImpersonationServiceAccount*</code>, and Hadoop
+         <code>google.cloud.auth.service.account.json.keyfile</code> settings. Cannot be set in
+         Spark configuration and is rejected when
+         <code>spark.datasource.bigquery.restrictCredentialOptionsToStaticConf</code> or
+         <code>spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf</code> is enabled.
+         Applies to BigQuery client authentication; for indirect writes, GCS staging still
+         authenticates through Hadoop <code>FileSystem</code> configuration.
+         <br/> (Optional. Defaults to <code>false</code>)
+     </td>
+     <td>Read/Write</td>
+   </tr>
 </table>
 
 Options can also be set outside of the code, using the `--conf` parameter of `spark-submit` or `--properties` parameter
@@ -1417,6 +1466,10 @@ word-break:break-word
    <td><code>spark time</code></td>
    <td>the amount of time spent in spark to process the queries (i.e., apart from scanning and parsing), across all the executors, in milliseconds.</td>
   </tr>
+  <tr valign="top">
+   <td><code>numRowsBeforePruning</code> / <code>rawInputRows</code></td>
+   <td>pre-pruning row count from BigQuery table metadata (plus any streaming buffer estimate), reported once per scan on the driver (DataSource V2 on Spark 3.4+ for tables, snapshots, and materialized <code>query</code> reads; omitted for views, materialized views, external tables, <code>snapshotTimeMillis</code> reads, and empty tables). The same value is reported as <code>rawInputRows</code> for Spark builds that read only that name. Table metadata can lag recent writes: for example, a BigLake Iceberg table can report 0 rows for a short time after a write, and the metrics are omitted until the count is updated.</td>
+  </tr>
 </table>
 
 
@@ -1503,11 +1556,11 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
 * Service account impersonation can be configured for a specific username and a group name, or
   for all users by default using below properties:
 
-  - `gcpImpersonationServiceAccountForUser_<USER_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForUser.<USER_NAME>` (not set by default)
 
     The service account impersonation for a specific user.
 
-  - `gcpImpersonationServiceAccountForGroup_<GROUP_NAME>` (not set by default)
+  - `gcpImpersonationServiceAccountForGroup.<GROUP_NAME>` (not set by default)
 
     The service account impersonation for a specific group.
 
@@ -1522,6 +1575,17 @@ spark.read.format("bigquery").option("gcpAccessTokenProvider", "com.example.Exam
   precedence over the service account associated with the group name for a matching user and group,
   which in turn will take precedence over default service account impersonation.
 
+  Empty or blank user/group names and service account values are rejected with
+  `IllegalArgumentException` rather than falling back to default credentials.
+
+  **Note:** Connector-level service account impersonation is intended for cooperative multi-tenant
+  environments where workloads are trusted. Because Spark jobs run in the same JVM as the connector
+  and can override connector options, do not rely on these properties as a security boundary
+  against untrusted code. On shared SQL servers, administrators can restrict impersonation options
+  to static `SparkConf` via `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf`.
+  For untrusted multi-tenant clusters on Dataproc, use
+  [Dataproc Secure Multi-tenancy](https://docs.cloud.google.com/managed-spark/docs/concepts/iam/sa-multi-tenancy).
+
 * For a simpler application, where access token refresh is not required, another alternative is to pass the access token
   as the `gcpAccessToken` configuration option. You can get the access token by running
   `gcloud auth application-default print-access-token`.
@@ -1535,7 +1599,66 @@ spark.read.format("bigquery").option("gcpAccessToken", "<acccess-token>")
 **Important:** The `CredentialsProvider` and  `AccessTokenProvider` need to be implemented in Java or
 other JVM language such as Scala or Kotlin. The jar containing the implementation should be on the cluster's classpath.
 
-**Notice:** Only one of the above options should be provided.
+**Notice:** Only one of the above options should be provided. When any credential source option
+(`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`, or
+`credentialsFile`) is specified in per-query options or table/catalog properties, it takes
+precedence over global `spark.datasource.bigquery.*` and Hadoop
+`google.cloud.auth.service.account.json.keyfile` credential source settings. For backwards
+compatibility, setting `gcpAccessTokenProviderConfig` alone without `useExplicitCredentialsOnly`
+still inherits a globally configured `gcpAccessTokenProvider`; set `useExplicitCredentialsOnly` to
+`true` (or specify `gcpAccessTokenProvider` explicitly) to isolate it to
+`FileCredentialsAccessTokenProvider`.
+
+To also isolate per-query or catalog credentials from global `credentialsScopes` and global
+`gcpImpersonationServiceAccount*` (including `ForUser.*` and `ForGroup.*`) settings and fail closed
+if no explicit credential option is supplied, set `.option("useExplicitCredentialsOnly", "true")`
+alongside the credential option. This applies to BigQuery client authentication; for indirect
+writes, GCS staging still authenticates through Hadoop `FileSystem` configuration.
+
+#### Multi-Tenant Security Hardening
+
+On shared multi-tenant SQL servers (such as Spark Thrift Server, Apache Kyuubi, or Spark Connect),
+administrators can lock down credential, service account impersonation, endpoint, proxy, and custom
+`AccessTokenProvider` options using static Spark configuration (`spark-defaults.conf` or
+`spark-submit --conf`). These policy properties are read exclusively from static `SparkConf` and
+cannot be set or modified via per-query `OPTIONS`, table properties, or runtime `SET` /
+`spark.conf.set`:
+
+* `spark.datasource.bigquery.restrictCredentialOptionsToStaticConf` (default: `false`): When set
+  to `true`, rejects `credentialsFile`, `credentials`, `gcpAccessToken`, `gcpAccessTokenProvider`,
+  `gcpAccessTokenProviderConfig`, and `useExplicitCredentialsOnly` in per-query options, table
+  properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving credential options
+  strictly from static `SparkConf` (and static Hadoop configuration for
+  `google.cloud.auth.service.account.json.keyfile`). When enabled, `BigQueryCatalog` credential
+  properties configured under `spark.sql.catalog.<name>.*` are also rejected and should be
+  configured under `spark.datasource.bigquery.*` in static `SparkConf` instead. Non-boolean values
+  fail fast with `IllegalArgumentException`.
+* `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` (default: `false`): When
+  set to `true`, rejects `bigQueryHttpEndpoint`, `bigQueryStorageGrpcEndpoint`, `proxyAddress`,
+  `proxyUsername`, `proxyPassword`, `fs.gs.proxy.address`, `fs.gs.proxy.username`, and
+  `fs.gs.proxy.password` in per-query options, table properties, and runtime `SQLConf` (`SET` /
+  `spark.conf.set`), resolving them strictly from static `SparkConf` (and static Hadoop
+  configuration for `fs.gs.proxy.*`). Also requires any configured `bigQueryHttpEndpoint` to use an
+  `https://` URL with a valid host and port, and no user info, query, or fragment. When enabled,
+  `BigQueryCatalog` endpoint and proxy properties configured under `spark.sql.catalog.<name>.*` are
+  also rejected and should be configured under `spark.datasource.bigquery.*` in static `SparkConf`
+  instead. Non-boolean values fail fast with `IllegalArgumentException`.
+* `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf` (default: `false`): When set
+  to `true`, rejects `gcpImpersonationServiceAccount`,
+  `gcpImpersonationServiceAccountForUser.<user>`,
+  `gcpImpersonationServiceAccountForGroup.<group>`, and `useExplicitCredentialsOnly` in per-query
+  options, table properties, and runtime `SQLConf` (`SET` / `spark.conf.set`), resolving
+  impersonation options strictly from static `SparkConf`. When enabled, `BigQueryCatalog`
+  impersonation properties configured under `spark.sql.catalog.<name>.*` are also rejected and
+  should be configured under `spark.datasource.bigquery.*` in static `SparkConf` instead.
+  Non-boolean values fail fast with `IllegalArgumentException`.
+* `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist` (unset by default): Optional
+  comma-separated list of exact fully qualified `AccessTokenProvider` class names (no wildcards)
+  permitted for reflective instantiation. When unset, any concrete `AccessTokenProvider`
+  implementation is allowed. When explicitly set to an empty string (`""`), all
+  `AccessTokenProvider` implementations (including `FileCredentialsAccessTokenProvider`) are
+  disallowed. On multi-tenant servers with SQL `ADD JAR` enabled, install allowlisted provider
+  classes on the cluster classpath or restrict `ADD JAR`.
 
 ### How do I connect to GCP/BigQuery via Proxy?
 

@@ -20,13 +20,16 @@ import static com.google.cloud.bigquery.connector.common.BigQueryUtil.getQueryFo
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.getQueryForTimePartitionedTable;
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.isBigQueryNativeTable;
 
-import com.google.api.client.googleapis.javanet.GoogleNetHttpTransport;
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.api.client.json.gson.GsonFactory;
 import com.google.api.services.bigquery.Bigquery;
 import com.google.auth.http.HttpCredentialsAdapter;
 import com.google.cloud.RetryOption;
+import com.google.cloud.TransportOptions;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryException;
+import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.Clustering;
 import com.google.cloud.bigquery.Dataset;
 import com.google.cloud.bigquery.DatasetId;
@@ -51,14 +54,17 @@ import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TableResult;
 import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.http.BaseHttpServiceException;
+import com.google.cloud.http.HttpTransportOptions;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -70,6 +76,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -86,18 +93,38 @@ public class BigQueryClient {
 
   private static final List<Runnable> CLEANUP_JOBS = new ArrayList<>();
 
+  private static final int DESTINATION_TABLE_CACHE_MAX_SIZE = 1000;
+
+  /*
+   * Materialized query results, shared by the clients of the JVM. The key includes the caller
+   * identity, so a client never reuses a table materialized with other credentials, and every
+   * client applies its own cacheExpirationTimeInMinutes to the entries it reads.
+   */
+  private static final Cache<DestinationTableCacheKey, CachedEntry<TableInfo>>
+      DESTINATION_TABLE_CACHE =
+          CacheBuilder.newBuilder().maximumSize(DESTINATION_TABLE_CACHE_MAX_SIZE).build();
+
   private final BigQuery bigQuery;
   // The rest client is generated directly from the API, and therefore returns more metadata than
   // the
   // google-cloud-bigquery client above,
   private final Bigquery bigqueryRestClient;
-  private final Cache<String, TableInfo> destinationTableCache;
+  private final Cache<DestinationTableCacheKey, CachedEntry<TableInfo>> destinationTableCache;
+  private final Ticker ticker;
+  private final Optional<BigQueryCallerIdentity> callerIdentity;
+  private final int cacheExpirationTimeInMinutes;
   private final Optional<String> materializationProject;
   private final Optional<String> materializationDataset;
   private final JobConfigurationFactory jobConfigurationFactory;
   private final Optional<BigQueryJobCompletionListener> jobCompletionListener;
   private final long bigQueryJobTimeoutInMinutes;
 
+  /**
+   * @deprecated Use {@link #BigQueryClient(BigQuery, Optional, Optional, Map, Priority, Optional,
+   *     long, Optional, int)}. The given cache is ignored, and materialized query results are not
+   *     cached, as this constructor does not know which principal the client authenticates as.
+   */
+  @Deprecated
   public BigQueryClient(
       BigQuery bigQuery,
       Optional<String> materializationProject,
@@ -107,38 +134,102 @@ public class BigQueryClient {
       Priority queryJobPriority,
       Optional<BigQueryJobCompletionListener> jobCompletionListener,
       long bigQueryJobTimeoutInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        labels,
+        queryJobPriority,
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes,
+        Optional.empty(),
+        0);
+  }
+
+  /**
+   * @param callerIdentity the identity of the principal the client authenticates as, see {@link
+   *     BigQueryCredentialsSupplier#getCallerIdentity()}. Materialized query results are only
+   *     cached and reused when it is present.
+   * @param cacheExpirationTimeInMinutes how long a materialized query result can be reused, 0
+   *     disables the cache
+   */
+  public BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes,
+      Optional<BigQueryCallerIdentity> callerIdentity,
+      int cacheExpirationTimeInMinutes) {
+    this(
+        bigQuery,
+        materializationProject,
+        materializationDataset,
+        labels,
+        queryJobPriority,
+        jobCompletionListener,
+        bigQueryJobTimeoutInMinutes,
+        callerIdentity,
+        cacheExpirationTimeInMinutes,
+        DESTINATION_TABLE_CACHE,
+        Ticker.systemTicker());
+  }
+
+  // VisibleForTesting
+  BigQueryClient(
+      BigQuery bigQuery,
+      Optional<String> materializationProject,
+      Optional<String> materializationDataset,
+      Map<String, String> labels,
+      Priority queryJobPriority,
+      Optional<BigQueryJobCompletionListener> jobCompletionListener,
+      long bigQueryJobTimeoutInMinutes,
+      Optional<BigQueryCallerIdentity> callerIdentity,
+      int cacheExpirationTimeInMinutes,
+      Cache<DestinationTableCacheKey, CachedEntry<TableInfo>> destinationTableCache,
+      Ticker ticker) {
     this.bigQuery = bigQuery;
     this.bigqueryRestClient = createRestClient(bigQuery);
     this.materializationProject = materializationProject;
     this.materializationDataset = materializationDataset;
     this.destinationTableCache = destinationTableCache;
+    this.ticker = ticker;
+    this.callerIdentity = Preconditions.checkNotNull(callerIdentity, "callerIdentity");
+    this.cacheExpirationTimeInMinutes = cacheExpirationTimeInMinutes;
     this.jobConfigurationFactory = new JobConfigurationFactory(labels, queryJobPriority);
     this.jobCompletionListener = jobCompletionListener;
     this.bigQueryJobTimeoutInMinutes = bigQueryJobTimeoutInMinutes;
   }
 
   static Bigquery createRestClient(BigQuery bigQuery) {
-    try {
-      // Initialize client that will be used to send requests. This client only needs to be created
-      // once, and can be reused for multiple requests
-      HttpCredentialsAdapter httpCredentialsAdapter =
-          new HttpCredentialsAdapter(bigQuery.getOptions().getCredentials());
-      Bigquery.Builder client =
-          new Bigquery.Builder(
-                  GoogleNetHttpTransport.newTrustedTransport(),
-                  GsonFactory.getDefaultInstance(),
-                  httpRequest -> {
-                    httpCredentialsAdapter.initialize(httpRequest);
-                    httpRequest.setThrowExceptionOnExecuteError(false);
-                  })
-              .setApplicationName(bigQuery.getOptions().getUserAgent());
-      return client.build();
-    } catch (GeneralSecurityException gse) {
-      throw new BigQueryConnectorException(
-          "Failed to create new trusted transport for BigQuery REST client", gse);
-    } catch (IOException ioe) {
-      throw new UncheckedIOException(ioe);
+    // Initialize client that will be used to send requests. This client only needs to be created
+    // once, and can be reused for multiple requests
+    HttpCredentialsAdapter httpCredentialsAdapter =
+        new HttpCredentialsAdapter(bigQuery.getOptions().getCredentials());
+    Bigquery.Builder client =
+        new Bigquery.Builder(
+                createRestTransport(bigQuery.getOptions()),
+                GsonFactory.getDefaultInstance(),
+                httpRequest -> {
+                  httpCredentialsAdapter.initialize(httpRequest);
+                  httpRequest.setThrowExceptionOnExecuteError(false);
+                })
+            .setApplicationName(bigQuery.getOptions().getUserAgent());
+    return client.build();
+  }
+
+  /**
+   * Returns the HTTP transport of the BigQuery client, so that the REST client shares its proxy
+   * settings and validates TLS against the JVM default truststore.
+   */
+  static HttpTransport createRestTransport(BigQueryOptions options) {
+    TransportOptions transportOptions = options.getTransportOptions();
+    if (transportOptions instanceof HttpTransportOptions) {
+      return ((HttpTransportOptions) transportOptions).getHttpTransportFactory().create();
     }
+    return new NetHttpTransport();
   }
 
   public static synchronized void runCleanupJobs() {
@@ -533,6 +624,11 @@ public class BigQueryClient {
     return bigQuery.getOptions().getProjectId();
   }
 
+  /** Returns the identity of the principal the client authenticates as, if known. */
+  Optional<BigQueryCallerIdentity> getCallerIdentity() {
+    return callerIdentity;
+  }
+
   public Iterable<Dataset> listDatasets() {
     return listDatasetsForProject(getProjectId());
   }
@@ -645,14 +741,16 @@ public class BigQueryClient {
 
     String whereClause = createWhereClause(filters).map(clause -> "WHERE " + clause).orElse("");
 
+    // FOR SYSTEM_TIME AS OF belongs to the table reference, so it goes before the WHERE clause.
     String snapshotTimeClause =
         snapshotTimeMillis.isPresent()
             ? String.format(
-                "FOR SYSTEM_TIME AS OF TIMESTAMP_MILLIS(%d)", snapshotTimeMillis.getAsLong())
+                " FOR SYSTEM_TIME AS OF TIMESTAMP_MILLIS(%d)", snapshotTimeMillis.getAsLong())
             : "";
 
-    return String.format(
-        "SELECT %s FROM `%s` %s %s", formattedQuery, tableName, whereClause, snapshotTimeClause);
+    String sql =
+        String.format("SELECT %s FROM `%s`%s", formattedQuery, tableName, snapshotTimeClause);
+    return whereClause.isEmpty() ? sql : sql + " " + whereClause;
   }
 
   public static String fullTableName(TableId tableId) {
@@ -664,45 +762,82 @@ public class BigQueryClient {
     }
   }
 
-  public long calculateTableSize(TableId tableId, Optional<String> filter) {
-    return calculateTableSize(getTable(tableId), filter);
+  /**
+   * Returns the number of rows in a table, view or materialized view by running a BigQuery SQL
+   * {@code SELECT COUNT(*)} query.
+   *
+   * <p>Callers must only pass connector-generated SQL predicates in {@code filter} (never raw
+   * user-supplied {@code filter} options), because {@code filter} is interpolated directly into the
+   * query's {@code WHERE} clause.
+   *
+   * @param tableId the table to count the rows of
+   * @param filter an optional connector-generated SQL predicate that the counted rows match
+   * @param snapshotTimeMillis if present, counts the rows of a table as they were at this time
+   *     (time travel). It's ignored for views and materialized views.
+   * @return the number of rows
+   */
+  public long calculateTableSize(
+      TableId tableId, Optional<String> filter, OptionalLong snapshotTimeMillis) {
+    return calculateTableSize(getTable(tableId), filter, snapshotTimeMillis);
   }
 
-  public long calculateTableSize(TableInfo tableInfo, Optional<String> filter) {
+  /**
+   * Returns the number of rows in a table, view or materialized view by running a BigQuery SQL
+   * {@code SELECT COUNT(*)} query.
+   *
+   * <p>Callers must only pass connector-generated SQL predicates in {@code filter} (never raw
+   * user-supplied {@code filter} options), because {@code filter} is interpolated directly into the
+   * query's {@code WHERE} clause.
+   *
+   * @param tableInfo the table to count the rows of
+   * @param filter an optional connector-generated SQL predicate that the counted rows match
+   * @param snapshotTimeMillis if present, counts the rows of a table as they were at this time
+   *     (time travel). It's ignored for views and materialized views.
+   * @return the number of rows
+   */
+  public long calculateTableSize(
+      TableInfo tableInfo, Optional<String> filter, OptionalLong snapshotTimeMillis) {
+    return getNumberOfRows(createTableSizeSql(tableInfo, filter, snapshotTimeMillis));
+  }
+
+  // VisibleForTesting
+  static String createTableSizeSql(
+      TableInfo tableInfo, Optional<String> filter, OptionalLong snapshotTimeMillis) {
     TableDefinition.Type type = tableInfo.getDefinition().getType();
-    if ((type == TableDefinition.Type.EXTERNAL || type == TableDefinition.Type.TABLE)
-        && !filter.isPresent()) {
-      if (isBigQueryNativeTable(tableInfo)
-          && tableInfo.getRequirePartitionFilter() != null
-          && tableInfo.getRequirePartitionFilter()) {
-        List<String> partitioningFields = getPartitionFields(tableInfo);
-        if (partitioningFields.isEmpty()) {
-          throw new IllegalStateException(
-              "Could not find partitioning columns for table requiring partition filter: "
-                  + tableInfo.getTableId());
-        }
-        String table = fullTableName(tableInfo.getTableId());
-        return getNumberOfRows(
-            String.format(
-                "SELECT COUNT(*) from `%s` WHERE %s IS NOT NULL",
-                table, partitioningFields.get(0)));
-      }
-      String table = fullTableName(tableInfo.getTableId());
-      return getNumberOfRows(String.format("SELECT COUNT(*) from `%s`", table));
-    } else if (type == TableDefinition.Type.VIEW
-        || type == TableDefinition.Type.MATERIALIZED_VIEW
-        || ((type == TableDefinition.Type.TABLE || type == TableDefinition.Type.EXTERNAL)
-            && filter.isPresent())) {
-      // run a query
-      String table = fullTableName(tableInfo.getTableId());
+    String table = fullTableName(tableInfo.getTableId());
+    if (type == TableDefinition.Type.VIEW || type == TableDefinition.Type.MATERIALIZED_VIEW) {
+      // Like the read session, which doesn't apply the snapshot time to views.
       String whereClause = filter.map(f -> "WHERE " + f).orElse("");
-      return getNumberOfRows(String.format("SELECT COUNT(*) from `%s` %s", table, whereClause));
-    } else {
-      throw new IllegalArgumentException(
-          String.format(
-              "Unsupported table type %s for table %s",
-              type, fullTableName(tableInfo.getTableId())));
+      return String.format("SELECT COUNT(*) from `%s` %s", table, whereClause);
     }
+    if (type != TableDefinition.Type.EXTERNAL && type != TableDefinition.Type.TABLE) {
+      throw new IllegalArgumentException(
+          String.format("Unsupported table type %s for table %s", type, table));
+    }
+    // FOR SYSTEM_TIME AS OF belongs to the table reference, so it goes before the WHERE clause.
+    String tableReference =
+        snapshotTimeMillis.isPresent()
+            ? String.format(
+                "`%s` FOR SYSTEM_TIME AS OF TIMESTAMP_MILLIS(%d)",
+                table, snapshotTimeMillis.getAsLong())
+            : String.format("`%s`", table);
+    if (filter.isPresent()) {
+      return String.format("SELECT COUNT(*) from %s WHERE %s", tableReference, filter.get());
+    }
+    if (isBigQueryNativeTable(tableInfo)
+        && tableInfo.getRequirePartitionFilter() != null
+        && tableInfo.getRequirePartitionFilter()) {
+      List<String> partitioningFields = getPartitionFields(tableInfo);
+      if (partitioningFields.isEmpty()) {
+        throw new IllegalStateException(
+            "Could not find partitioning columns for table requiring partition filter: "
+                + tableInfo.getTableId());
+      }
+      return String.format(
+          "SELECT COUNT(*) from %s WHERE %s IS NOT NULL",
+          tableReference, partitioningFields.get(0));
+    }
+    return String.format("SELECT COUNT(*) from %s", tableReference);
   }
 
   private long getNumberOfRows(String sql) {
@@ -791,7 +926,7 @@ public class BigQueryClient {
             queryParameterHelper,
             kmsKeyName);
 
-    return materializeTable(querySql, tableBuilder);
+    return materializeTable(tableBuilder);
   }
 
   /**
@@ -869,37 +1004,73 @@ public class BigQueryClient {
       int expirationTimeInMinutes,
       QueryParameterHelper queryParameterHelper,
       Optional<String> kmsKeyName) {
+    return materializeTable(
+        new TempTableBuilder(
+            this,
+            querySql,
+            destinationTableId,
+            expirationTimeInMinutes,
+            jobConfigurationFactory,
+            Collections.emptyMap(),
+            queryParameterHelper,
+            kmsKeyName));
+  }
+
+  private TableInfo materializeTable(TempTableBuilder tmpTableBuilder) {
     try {
-      return destinationTableCache.get(
-          querySql,
-          new TempTableBuilder(
-              this,
-              querySql,
-              destinationTableId,
-              expirationTimeInMinutes,
-              jobConfigurationFactory,
-              Collections.emptyMap(),
-              queryParameterHelper,
-              kmsKeyName));
+      Optional<DestinationTableCacheKey> cacheKey = createDestinationTableCacheKey(tmpTableBuilder);
+      if (!cacheKey.isPresent()) {
+        return tmpTableBuilder.call();
+      }
+      CachedEntry<TableInfo> cachedEntry = destinationTableCache.getIfPresent(cacheKey.get());
+      if (cachedEntry != null) {
+        if (cachedEntry.isFresh(ticker.read(), cacheExpirationTimeInMinutes)) {
+          return cachedEntry.getValue();
+        }
+        // Older than this client accepts, even if it may still be fresh for its writer.
+        destinationTableCache.asMap().remove(cacheKey.get(), cachedEntry);
+      }
+      // Concurrent clients with the same key wait for a single materialization.
+      return destinationTableCache
+          .get(cacheKey.get(), () -> new CachedEntry<>(tmpTableBuilder.call(), ticker.read()))
+          .getValue();
+    } catch (ExecutionException | UncheckedExecutionException e) {
+      throw destinationTableCreationFailed(tmpTableBuilder.querySql, e.getCause());
     } catch (Exception e) {
-      throw new BigQueryConnectorException(
-          BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
-          String.format(
-              "Error creating destination table using the following query: [%s]", querySql),
-          e);
+      throw destinationTableCreationFailed(tmpTableBuilder.querySql, e);
     }
   }
 
-  private TableInfo materializeTable(String querySql, TempTableBuilder tmpTableBuilder) {
-    try {
-      return destinationTableCache.get(querySql, tmpTableBuilder);
-    } catch (Exception e) {
-      throw new BigQueryConnectorException(
-          BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
-          String.format(
-              "Error creating destination table using the following query: [%s]", querySql),
-          e);
+  private static BigQueryConnectorException destinationTableCreationFailed(
+      String querySql, Throwable cause) {
+    return new BigQueryConnectorException(
+        BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED,
+        String.format("Error creating destination table using the following query: [%s]", querySql),
+        cause);
+  }
+
+  /**
+   * Returns the key of the materialized query result in the destination table cache, or empty if
+   * the result must not be cached.
+   */
+  private Optional<DestinationTableCacheKey> createDestinationTableCacheKey(
+      TempTableBuilder tmpTableBuilder) {
+    if (cacheExpirationTimeInMinutes <= 0 || !callerIdentity.isPresent()) {
+      return Optional.empty();
     }
+    BigQueryOptions options = bigQuery.getOptions();
+    return Optional.of(
+        new DestinationTableCacheKey(
+            callerIdentity.get(),
+            Optional.ofNullable(options.getProjectId()),
+            Optional.ofNullable(options.getLocation()),
+            Optional.ofNullable(options.getHost()),
+            tmpTableBuilder.tempTable.map(TableId::getProject),
+            tmpTableBuilder.tempTable.map(TableId::getDataset),
+            tmpTableBuilder.kmsKeyName,
+            tmpTableBuilder.expirationTimeInMinutes,
+            tmpTableBuilder.querySql,
+            tmpTableBuilder.queryParameterHelper));
   }
 
   public JobStatistics.LoadStatistics loadDataIntoTable(
