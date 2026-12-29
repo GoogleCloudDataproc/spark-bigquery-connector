@@ -57,7 +57,6 @@ import com.google.cloud.bigquery.connector.common.ReadSessionCreatorConfigBuilde
 import com.google.cloud.bigquery.storage.v1.ArrowSerializationOptions.CompressionCodec;
 import com.google.cloud.bigquery.storage.v1.DataFormat;
 import com.google.cloud.bigquery.storage.v1.ReadSession.TableReadOptions.ResponseCompressionCodec;
-import com.google.cloud.bigquery.storage.v1.StreamWriter;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
@@ -333,7 +332,7 @@ public class SparkBigQueryConfig
   private WriteMethod writeMethod = DEFAULT_WRITE_METHOD;
   boolean writeAtLeastOnce = false;
   private long maxAppendRowsRequestBytes =
-      BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES;
+      BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes();
   private int cacheExpirationTimeInMinutes = DEFAULT_CACHE_EXPIRATION_IN_MINUTES;
   // used to create BigQuery ReadSessions
   private com.google.common.base.Optional<String> traceId;
@@ -708,19 +707,10 @@ public class SparkBigQueryConfig
     config.writeAtLeastOnce =
         getAnyBooleanOption(globalOptions, options, WRITE_AT_LEAST_ONCE_OPTION, false);
     config.maxAppendRowsRequestBytes =
-        getAnyOption(globalOptions, options, MAX_APPEND_ROWS_REQUEST_BYTES_OPTION)
-            .transform(Long::parseLong)
-            .or(BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
-    long apiMaxAppendRowsRequestBytes = StreamWriter.getApiMaxRequestBytes();
-    if (config.maxAppendRowsRequestBytes <= 0
-        || config.maxAppendRowsRequestBytes > apiMaxAppendRowsRequestBytes) {
-      throw new IllegalArgumentException(
-          format(
-              "%s must be > 0 and <= %d, the configured value is %d",
-              MAX_APPEND_ROWS_REQUEST_BYTES_OPTION,
-              apiMaxAppendRowsRequestBytes,
-              config.maxAppendRowsRequestBytes));
-    }
+        BigQueryDirectDataWriterHelper.validateMaxAppendRowsRequestBytes(
+            getAnyOption(globalOptions, options, MAX_APPEND_ROWS_REQUEST_BYTES_OPTION)
+                .transform(Long::parseLong)
+                .or(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes()));
 
     boolean validateSparkAvro =
         config.writeMethod == WriteMethod.INDIRECT

@@ -165,7 +165,7 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
         overwriteMode,
         clusteredFields,
         sparkContext,
-        BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+        BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes());
   }
 
   public BigQueryDirectDataSourceWriterContext(
@@ -199,7 +199,8 @@ public class BigQueryDirectDataSourceWriterContext implements DataSourceWriterCo
     this.schemaConvertersConfiguration = schemaConvertersConfiguration;
     this.destinationTableKmsKeyName = Optional.fromJavaUtil(destinationTableKmsKeyName);
     this.writeAtLeastOnce = writeAtLeastOnce;
-    this.maxAppendRowsRequestBytes = maxAppendRowsRequestBytes;
+    this.maxAppendRowsRequestBytes =
+        BigQueryDirectDataWriterHelper.validateMaxAppendRowsRequestBytes(maxAppendRowsRequestBytes);
     this.sparkContext = sparkContext;
     Schema bigQuerySchema =
         SchemaConverters.from(this.schemaConvertersConfiguration)

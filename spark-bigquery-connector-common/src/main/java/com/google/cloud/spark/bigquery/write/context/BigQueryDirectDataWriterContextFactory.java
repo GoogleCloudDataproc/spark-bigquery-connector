@@ -54,7 +54,7 @@ public class BigQueryDirectDataWriterContextFactory
         bigqueryDataWriterHelperRetrySettings,
         traceId,
         writeAtLeastOnce,
-        BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+        BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes());
   }
 
   public BigQueryDirectDataWriterContextFactory(

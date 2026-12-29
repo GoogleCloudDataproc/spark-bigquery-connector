@@ -63,6 +63,41 @@ public class BigQueryDirectDataWriterHelper {
   // across all row widths, including very narrow or all-null rows.
   static final int PER_ROW_OVERHEAD_BYTES = 32;
 
+  /**
+   * Returns the default per-request byte budget for {@code AppendRows} batches, capped at {@link
+   * #DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES} and clamped to 95% of {@link
+   * StreamWriter#getApiMaxRequestBytes()} for compatibility with older Storage Write API clients
+   * that report a smaller limit.
+   */
+  public static long defaultMaxAppendRowsRequestBytes() {
+    return defaultMaxAppendRowsRequestBytes(StreamWriter.getApiMaxRequestBytes());
+  }
+
+  static long defaultMaxAppendRowsRequestBytes(long apiMaxRequestBytes) {
+    return Math.min(
+        DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES, Math.max(1L, (long) (apiMaxRequestBytes * 0.95)));
+  }
+
+  /**
+   * Validates that {@code maxAppendRowsRequestBytes} is positive and does not exceed {@link
+   * StreamWriter#getApiMaxRequestBytes()}.
+   */
+  public static long validateMaxAppendRowsRequestBytes(long maxAppendRowsRequestBytes) {
+    return validateMaxAppendRowsRequestBytes(
+        maxAppendRowsRequestBytes, StreamWriter.getApiMaxRequestBytes());
+  }
+
+  static long validateMaxAppendRowsRequestBytes(
+      long maxAppendRowsRequestBytes, long apiMaxRequestBytes) {
+    if (maxAppendRowsRequestBytes <= 0 || maxAppendRowsRequestBytes > apiMaxRequestBytes) {
+      throw new IllegalArgumentException(
+          String.format(
+              "maxAppendRowsRequestBytes must be > 0 and <= %d, got %d",
+              apiMaxRequestBytes, maxAppendRowsRequestBytes));
+    }
+    return maxAppendRowsRequestBytes;
+  }
+
   private final BigQueryWriteClient writeClient;
   private final String tablePath;
   private final ProtoSchema protoSchema;
@@ -81,6 +116,8 @@ public class BigQueryDirectDataWriterHelper {
   private long appendRequestRowCount = 0; // number of rows waiting for the next append request
   // estimated bytes (including per-row overhead) waiting for the next append request
   private long appendRequestEstimatedSizeBytes = 0;
+  // exact serialized ProtoRows bytes waiting for the next append request
+  private long appendRequestProtoRowsSizeBytes = 0;
   private long writeStreamRowCount = 0; // total offset / rows of the current write-stream
   private long writeStreamTotalBytes = 0; // total bytes written by the current write-stream
 
@@ -103,7 +140,7 @@ public class BigQueryDirectDataWriterHelper {
         traceId,
         partitionId,
         writeAtLeastOnce,
-        DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES);
+        defaultMaxAppendRowsRequestBytes());
   }
 
   public BigQueryDirectDataWriterHelper(
@@ -115,15 +152,9 @@ public class BigQueryDirectDataWriterHelper {
       int partitionId,
       boolean writeAtLeastOnce,
       long maxAppendRowsRequestBytes) {
-    long apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
-    if (maxAppendRowsRequestBytes <= 0 || maxAppendRowsRequestBytes > apiMaxRequestBytes) {
-      throw new IllegalArgumentException(
-          String.format(
-              "maxAppendRowsRequestBytes must be > 0 and <= %d, got %d",
-              apiMaxRequestBytes, maxAppendRowsRequestBytes));
-    }
-    this.apiMaxRequestBytes = apiMaxRequestBytes;
-    this.maxAppendRowsRequestBytes = maxAppendRowsRequestBytes;
+    this.apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    this.maxAppendRowsRequestBytes =
+        validateMaxAppendRowsRequestBytes(maxAppendRowsRequestBytes, this.apiMaxRequestBytes);
     this.writerSchemaFieldSizeBytes =
         protoSchema == null
             ? 0L
@@ -226,53 +257,60 @@ public class BigQueryDirectDataWriterHelper {
    */
   public void addRow(ByteString message) throws IOException {
     long estimatedRowSizeBytes = (long) message.size() + PER_ROW_OVERHEAD_BYTES;
+    long rowProtoBytes = computeSerializedRowFieldSizeBytes(message);
+    long singleRowRequestSizeBytes = computeProtoDataSizeBytes(rowProtoBytes);
+    if (singleRowRequestSizeBytes > apiMaxRequestBytes) {
+      throw new IOException(
+          String.format(
+              "A single row of size %d bytes exceeded the maximum of %d bytes for an"
+                  + " append-rows-request size",
+              singleRowRequestSizeBytes, apiMaxRequestBytes));
+    }
 
     if (estimatedRowSizeBytes > maxAppendRowsRequestBytes) {
       // A single row whose budgeted size exceeds maxAppendRowsRequestBytes can still be sent alone
-      // in its own AppendRows request as long as the serialized ProtoData request fits within
-      // StreamWriter.getApiMaxRequestBytes(). Reject only rows that exceed the API max.
-      long singleRowRequestSizeBytes = computeSingleRowRequestSizeBytes(message);
-      if (singleRowRequestSizeBytes > apiMaxRequestBytes) {
-        throw new IOException(
-            String.format(
-                "A single row of size %d bytes exceeded the maximum of %d bytes for an"
-                    + " append-rows-request size",
-                singleRowRequestSizeBytes, apiMaxRequestBytes));
-      }
+      // in its own AppendRows request because singleRowRequestSizeBytes fits within the API max.
       if (appendRequestRowCount > 0) {
         sendAppendRowsRequest();
       }
       protoRows.addSerializedRows(message);
       appendRequestEstimatedSizeBytes += estimatedRowSizeBytes;
+      appendRequestProtoRowsSizeBytes += rowProtoBytes;
       appendRequestRowCount++;
       sendAppendRowsRequest();
       return;
     }
 
-    if (appendRequestEstimatedSizeBytes + estimatedRowSizeBytes > maxAppendRowsRequestBytes) {
+    if (appendRequestRowCount > 0
+        && (appendRequestEstimatedSizeBytes + estimatedRowSizeBytes > maxAppendRowsRequestBytes
+            || computeProtoDataSizeBytes(appendRequestProtoRowsSizeBytes + rowProtoBytes)
+                > apiMaxRequestBytes)) {
       sendAppendRowsRequest();
     }
 
     protoRows.addSerializedRows(message);
     appendRequestEstimatedSizeBytes += estimatedRowSizeBytes;
+    appendRequestProtoRowsSizeBytes += rowProtoBytes;
     appendRequestRowCount++;
   }
 
-  /**
-   * Computes the serialized {@link AppendRowsRequest.ProtoData} byte size for a single-row append
-   * request (including protobuf framing and the writer schema), matching the size check performed
-   * by {@link StreamWriter}.
-   */
-  private long computeSingleRowRequestSizeBytes(ByteString message) {
+  private static long computeSerializedRowFieldSizeBytes(ByteString message) {
     long messageSize = message.size();
-    long protoRowsSize =
-        CodedOutputStream.computeTagSize(ProtoRows.SERIALIZED_ROWS_FIELD_NUMBER)
-            + CodedOutputStream.computeUInt32SizeNoTag(message.size())
-            + messageSize;
+    return CodedOutputStream.computeTagSize(ProtoRows.SERIALIZED_ROWS_FIELD_NUMBER)
+        + CodedOutputStream.computeUInt32SizeNoTag(message.size())
+        + messageSize;
+  }
+
+  /**
+   * Computes the serialized {@link AppendRowsRequest.ProtoData} byte size for a batch whose {@link
+   * ProtoRows} payload is {@code protoRowsSizeBytes} (including protobuf framing and the writer
+   * schema), matching the size check performed by {@link StreamWriter}.
+   */
+  private long computeProtoDataSizeBytes(long protoRowsSizeBytes) {
     long rowsFieldSize =
         CodedOutputStream.computeTagSize(AppendRowsRequest.ProtoData.ROWS_FIELD_NUMBER)
-            + CodedOutputStream.computeUInt64SizeNoTag(protoRowsSize)
-            + protoRowsSize;
+            + CodedOutputStream.computeUInt64SizeNoTag(protoRowsSizeBytes)
+            + protoRowsSizeBytes;
     return writerSchemaFieldSizeBytes + rowsFieldSize;
   }
 
@@ -350,6 +388,7 @@ public class BigQueryDirectDataWriterHelper {
     this.writeStreamTotalBytes += rowsToSend.getSerializedSize();
     this.appendRequestRowCount = 0;
     this.appendRequestEstimatedSizeBytes = 0;
+    this.appendRequestProtoRowsSizeBytes = 0;
   }
 
   /**

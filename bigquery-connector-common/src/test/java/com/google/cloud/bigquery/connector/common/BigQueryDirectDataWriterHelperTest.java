@@ -25,37 +25,22 @@ import com.google.api.gax.grpc.GrpcTransportChannel;
 import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.gax.rpc.FixedTransportChannelProvider;
 import com.google.cloud.bigquery.storage.v1.AppendRowsRequest;
-import com.google.cloud.bigquery.storage.v1.AppendRowsResponse;
 import com.google.cloud.bigquery.storage.v1.BigQueryWriteClient;
-import com.google.cloud.bigquery.storage.v1.BigQueryWriteGrpc;
 import com.google.cloud.bigquery.storage.v1.BigQueryWriteSettings;
-import com.google.cloud.bigquery.storage.v1.CreateWriteStreamRequest;
-import com.google.cloud.bigquery.storage.v1.FinalizeWriteStreamRequest;
-import com.google.cloud.bigquery.storage.v1.FinalizeWriteStreamResponse;
-import com.google.cloud.bigquery.storage.v1.GetWriteStreamRequest;
 import com.google.cloud.bigquery.storage.v1.ProtoRows;
 import com.google.cloud.bigquery.storage.v1.ProtoSchema;
 import com.google.cloud.bigquery.storage.v1.StreamWriter;
-import com.google.cloud.bigquery.storage.v1.WriteStream;
 import com.google.common.base.Optional;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
-import com.google.protobuf.Int64Value;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
-import io.grpc.stub.StreamObserver;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Collectors;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -356,24 +341,79 @@ public class BigQueryDirectDataWriterHelperTest {
   }
 
   @Test
-  public void testSingleRowEqualToDefaultCapSucceeds() throws IOException {
+  public void testMultiRowBatchFlushesBeforeExceedingApiMaxProtoDataSize() throws IOException {
+    long apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    ProtoSchema multiColumnSchema = createMultiColumnProtoSchema(10);
     BigQueryDirectDataWriterHelper helper =
         new BigQueryDirectDataWriterHelper(
             writeClientFactory,
             tablePath,
-            SINGLE_INT64_PROTO_SCHEMA,
+            multiColumnSchema,
             TEST_RETRY_SETTINGS,
             Optional.absent(),
             0,
-            false);
+            false,
+            apiMaxRequestBytes);
 
-    // 18,999,968-byte payload + 32-byte overhead = 19,000,000 == default cap.
-    ByteString maxRow = ByteString.copyFrom(new byte[18_999_968]);
-    helper.addRow(maxRow);
+    // Each row has estimated size 10,485,732 (two rows = 20,971,464 <= 20,971,520),
+    // but combining both rows with the multi-column writer schema exceeds 20 MiB ProtoData size.
+    ByteString halfApiMaxRow = ByteString.copyFrom(new byte[10_485_700]);
+    helper.addRow(halfApiMaxRow);
+    helper.addRow(halfApiMaxRow);
     WriteStreamStatistics stats = helper.finalizeStream();
 
-    assertThat(writeService.getBatchRowCounts()).containsExactly(1);
-    assertThat(stats.getRowCount()).isEqualTo(1L);
+    assertThat(writeService.getBatchRowCounts()).containsExactly(1, 1).inOrder();
+    assertThat(writeService.getBatchOffsets()).containsExactly(0L, 1L).inOrder();
+    assertThat(stats.getRowCount()).isEqualTo(2L);
+  }
+
+  @Test
+  public void
+      testSingleRowNearApiMaxWithMultiColumnSchemaThrowsSynchronouslyWithoutFlushingBufferedRows()
+          throws IOException {
+    long apiMaxRequestBytes = StreamWriter.getApiMaxRequestBytes();
+    ProtoSchema multiColumnSchema = createMultiColumnProtoSchema(10);
+    BigQueryDirectDataWriterHelper helper =
+        new BigQueryDirectDataWriterHelper(
+            writeClientFactory,
+            tablePath,
+            multiColumnSchema,
+            TEST_RETRY_SETTINGS,
+            Optional.absent(),
+            0,
+            false,
+            apiMaxRequestBytes);
+    try {
+      helper.addRow(ByteString.copyFrom(new byte[10]));
+      // Estimated size equals apiMaxRequestBytes, but exact ProtoData size exceeds it once the
+      // multi-column writer schema and protobuf framing are included.
+      ByteString nearLimitRow =
+          ByteString.copyFrom(
+              new byte
+                  [(int)
+                      (apiMaxRequestBytes
+                          - BigQueryDirectDataWriterHelper.PER_ROW_OVERHEAD_BYTES)]);
+      long expectedProtoDataSize =
+          AppendRowsRequest.ProtoData.newBuilder()
+              .setWriterSchema(multiColumnSchema)
+              .setRows(ProtoRows.newBuilder().addSerializedRows(nearLimitRow))
+              .build()
+              .getSerializedSize();
+      assertThat(expectedProtoDataSize).isGreaterThan(apiMaxRequestBytes);
+
+      IOException exception = assertThrows(IOException.class, () -> helper.addRow(nearLimitRow));
+
+      assertThat(exception)
+          .hasMessageThat()
+          .isEqualTo(
+              String.format(
+                  "A single row of size %d bytes exceeded the maximum of %d bytes for an"
+                      + " append-rows-request size",
+                  expectedProtoDataSize, apiMaxRequestBytes));
+      assertThat(writeService.getBatchRowCounts()).isEmpty();
+    } finally {
+      helper.abort();
+    }
   }
 
   @Test
@@ -483,6 +523,20 @@ public class BigQueryDirectDataWriterHelperTest {
     assertThat(stats.getBytesWritten()).isEqualTo(244L);
   }
 
+  private static ProtoSchema createMultiColumnProtoSchema(int columnCount) {
+    DescriptorProto.Builder descriptorBuilder = DescriptorProto.newBuilder().setName("WideRow");
+    for (int i = 1; i <= columnCount; i++) {
+      descriptorBuilder.addField(
+          FieldDescriptorProto.newBuilder()
+              .setName("column_name_" + i)
+              .setNumber(i)
+              .setType(FieldDescriptorProto.Type.TYPE_STRING)
+              .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+              .build());
+    }
+    return ProtoSchema.newBuilder().setProtoDescriptor(descriptorBuilder.build()).build();
+  }
+
   private static ByteString createRowForTargetProtoDataSize(long targetProtoDataSizeBytes) {
     // Measure protobuf framing overhead for a large single-row ProtoData message near 20 MiB
     // (both ProtoRows and ProtoData length varints are 4 bytes in the 2 MiB..256 MiB range).
@@ -559,118 +613,29 @@ public class BigQueryDirectDataWriterHelperTest {
     assertThat(stats.getRowCount()).isEqualTo(1L);
   }
 
-  private static final class RecordedBatch {
-    final int rowCount;
-    final long offset;
+  @Test
+  public void testDefaultMaxAppendRowsRequestBytesClampsToOlderClientApiMax() {
+    assertThat(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(10_000_000L))
+        .isEqualTo(9_500_000L);
+    assertThat(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(10_485_760L))
+        .isEqualTo(9_961_472L);
+    assertThat(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(20_000_000L))
+        .isEqualTo(19_000_000L);
+    assertThat(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(20_971_520L))
+        .isEqualTo(19_000_000L);
+    assertThat(BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(50_000_000L))
+        .isEqualTo(19_000_000L);
 
-    RecordedBatch(int rowCount, long offset) {
-      this.rowCount = rowCount;
-      this.offset = offset;
-    }
-  }
-
-  private static final class RecordingBigQueryWriteService
-      extends BigQueryWriteGrpc.BigQueryWriteImplBase {
-    private final String location;
-    private final List<RecordedBatch> batches = Collections.synchronizedList(new ArrayList<>());
-    private final AtomicLong totalRowsReceived = new AtomicLong();
-    private final AtomicInteger createWriteStreamCount = new AtomicInteger();
-    private final AtomicInteger finalizeWriteStreamCount = new AtomicInteger();
-
-    RecordingBigQueryWriteService(String location) {
-      this.location = location;
-    }
-
-    void reset() {
-      batches.clear();
-      totalRowsReceived.set(0);
-      createWriteStreamCount.set(0);
-      finalizeWriteStreamCount.set(0);
-    }
-
-    List<Integer> getBatchRowCounts() {
-      synchronized (batches) {
-        return batches.stream().map(batch -> batch.rowCount).collect(Collectors.toList());
-      }
-    }
-
-    List<Long> getBatchOffsets() {
-      synchronized (batches) {
-        return batches.stream().map(batch -> batch.offset).collect(Collectors.toList());
-      }
-    }
-
-    int getCreateWriteStreamCount() {
-      return createWriteStreamCount.get();
-    }
-
-    int getFinalizeWriteStreamCount() {
-      return finalizeWriteStreamCount.get();
-    }
-
-    @Override
-    public void createWriteStream(
-        CreateWriteStreamRequest request, StreamObserver<WriteStream> responseObserver) {
-      createWriteStreamCount.incrementAndGet();
-      WriteStream stream =
-          WriteStream.newBuilder()
-              .setName(request.getParent() + "/streams/test-stream")
-              .setType(request.getWriteStream().getType())
-              .setLocation(location)
-              .build();
-      responseObserver.onNext(stream);
-      responseObserver.onCompleted();
-    }
-
-    @Override
-    public void getWriteStream(
-        GetWriteStreamRequest request, StreamObserver<WriteStream> responseObserver) {
-      WriteStream stream =
-          WriteStream.newBuilder().setName(request.getName()).setLocation(location).build();
-      responseObserver.onNext(stream);
-      responseObserver.onCompleted();
-    }
-
-    @Override
-    public StreamObserver<AppendRowsRequest> appendRows(
-        StreamObserver<AppendRowsResponse> responseObserver) {
-      return new StreamObserver<AppendRowsRequest>() {
-        @Override
-        public void onNext(AppendRowsRequest request) {
-          int rowCount = request.getProtoRows().getRows().getSerializedRowsCount();
-          long offset = request.hasOffset() ? request.getOffset().getValue() : -1L;
-          batches.add(new RecordedBatch(rowCount, offset));
-          totalRowsReceived.addAndGet(rowCount);
-
-          AppendRowsResponse.AppendResult.Builder resultBuilder =
-              AppendRowsResponse.AppendResult.newBuilder();
-          if (request.hasOffset()) {
-            resultBuilder.setOffset(Int64Value.of(offset));
-          }
-          responseObserver.onNext(
-              AppendRowsResponse.newBuilder().setAppendResult(resultBuilder.build()).build());
-        }
-
-        @Override
-        public void onError(Throwable t) {
-          // Stream closed with error by client; no further responses needed.
-        }
-
-        @Override
-        public void onCompleted() {
-          responseObserver.onCompleted();
-        }
-      };
-    }
-
-    @Override
-    public void finalizeWriteStream(
-        FinalizeWriteStreamRequest request,
-        StreamObserver<FinalizeWriteStreamResponse> responseObserver) {
-      finalizeWriteStreamCount.incrementAndGet();
-      responseObserver.onNext(
-          FinalizeWriteStreamResponse.newBuilder().setRowCount(totalRowsReceived.get()).build());
-      responseObserver.onCompleted();
-    }
+    long clampedDefault =
+        BigQueryDirectDataWriterHelper.defaultMaxAppendRowsRequestBytes(10_000_000L);
+    assertThat(
+            BigQueryDirectDataWriterHelper.validateMaxAppendRowsRequestBytes(
+                clampedDefault, 10_000_000L))
+        .isEqualTo(9_500_000L);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BigQueryDirectDataWriterHelper.validateMaxAppendRowsRequestBytes(
+                BigQueryDirectDataWriterHelper.DEFAULT_MAX_APPEND_ROWS_REQUEST_BYTES, 10_000_000L));
   }
 }

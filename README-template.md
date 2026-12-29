@@ -682,7 +682,8 @@ word-break:break-word
        within the Storage Write API maximum request size (20 MiB). Must be
        greater than <code>0</code> and at most the BigQuery Storage Write API
        maximum request size (20 MiB).
-       <br/>(Optional. Defaults to <code>19000000</code>)
+       <br/>(Optional. Defaults to <code>19000000</code>, or 95% of the client
+       library's maximum request size if smaller)
        <br/><i>Supported only by the <code>DIRECT</code> write method.</i>
    </td>
    <td>Write</td>
