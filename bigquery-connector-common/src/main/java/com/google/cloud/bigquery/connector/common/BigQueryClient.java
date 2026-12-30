@@ -515,7 +515,7 @@ public class BigQueryClient {
             clusteredFields -> {
               Clustering destinationClustering = destinationDefinition.getClustering();
               List<String> destinationClusteredFields =
-                  destinationClustering == null
+                  destinationClustering == null || destinationClustering.getFields() == null
                       ? Collections.emptyList()
                       : destinationClustering.getFields();
               checkLayoutOption(
