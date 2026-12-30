@@ -1811,6 +1811,50 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
                 StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
 
+    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true);
+    assertThat(result.count()).isEqualTo(3);
+    List<Row> rows = result.collectAsList();
+    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
+
+    Row row1 = rows.get(0);
+    Row row2 = rows.get(1);
+    Row row3 = rows.get(2);
+
+    assertThat(row1.getLong(row1.fieldIndex(orderId))).isEqualTo(1);
+    assertThat(row1.getTimestamp(row1.fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-28 1:00:00"));
+
+    assertThat(row2.getLong(row2.fieldIndex(orderId))).isEqualTo(10);
+    assertThat(row2.getTimestamp(row2.fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-28 10:15:00"));
+
+    assertThat(row3.getLong(row3.fieldIndex(orderId))).isEqualTo(20);
+    assertThat(row3.getTimestamp(row3.fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-30 12:00:00"));
+  }
+
+  @Test
+  public void testOverwriteDynamicPartition_partitionTimestampByHourWithLayoutOptions() {
+    String orderId = "order_id";
+    String orderDateTime = "order_date_time";
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (%s INTEGER, %s TIMESTAMP) "
+                + "PARTITION BY timestamp_trunc(order_date_time, HOUR) OPTIONS (require_partition_filter = true) "
+                + "AS SELECT * FROM UNNEST([(1, TIMESTAMP '2023-09-28 1:00:00 UTC'), "
+                + "(2, TIMESTAMP '2023-09-28 10:00:00 UTC'), (3, TIMESTAMP '2023-09-28 10:30:00 UTC')]) ",
+            testDataset, testTable, orderId, orderDateTime));
+
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(10, Timestamp.valueOf("2023-09-28 10:15:00")),
+                RowFactory.create(20, Timestamp.valueOf("2023-09-30 12:00:00"))),
+            structType(
+                StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
+                StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
+
     Dataset<Row> result =
         writeAndLoadDatasetOverwriteDynamicPartition(
             df,
@@ -1841,6 +1885,124 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
     assertThat(row3.getLong(row3.fieldIndex(orderId))).isEqualTo(20);
     assertThat(row3.getTimestamp(row3.fieldIndex(orderDateTime)))
         .isEqualTo(Timestamp.valueOf("2023-09-30 12:00:00"));
+  }
+
+  @Test
+  public void testOverwriteDynamicPartition_createIfNeededRepeatedIndirectWrite() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    String orderId = "order_id";
+    String orderDateTime = "order_date_time";
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    StructType schema =
+        structType(
+            StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
+            StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty()));
+
+    Map<String, String> writeOptions =
+        ImmutableMap.of(
+            "createDisposition",
+            "CREATE_IF_NEEDED",
+            "partitionField",
+            orderDateTime,
+            "partitionType",
+            TimePartitioning.Type.DAY.toString(),
+            "partitionRequireFilter",
+            "true");
+
+    Dataset<Row> firstDf =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(1, Timestamp.valueOf("2023-09-28 01:00:00")),
+                RowFactory.create(2, Timestamp.valueOf("2023-09-29 10:00:00")),
+                RowFactory.create(3, Timestamp.valueOf("2023-09-29 17:00:00"))),
+            schema);
+    DataFrameWriter<Row> firstWriter =
+        firstDf
+            .write()
+            .format("bigquery")
+            .mode(SaveMode.Overwrite)
+            .option("dataset", testDataset.toString())
+            .option("table", testTable)
+            .option("writeMethod", writeMethod.toString())
+            .option(
+                "spark.sql.sources.partitionOverwriteMode",
+                PartitionOverwriteMode.DYNAMIC.toString())
+            .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET);
+    writeOptions.forEach(firstWriter::option);
+    firstWriter.save();
+
+    Dataset<Row> secondDf =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(10, Timestamp.valueOf("2023-09-29 02:00:00")),
+                RowFactory.create(20, Timestamp.valueOf("2023-09-30 12:00:00"))),
+            schema);
+    Dataset<Row> result =
+        writeAndLoadDatasetOverwriteDynamicPartition(secondDf, true, writeOptions);
+
+    assertThat(result.count()).isEqualTo(3);
+    List<Row> rows = result.collectAsList();
+    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
+
+    assertThat(rows.get(0).getLong(rows.get(0).fieldIndex(orderId))).isEqualTo(1);
+    assertThat(rows.get(0).getTimestamp(rows.get(0).fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-28 01:00:00"));
+    assertThat(rows.get(1).getLong(rows.get(1).fieldIndex(orderId))).isEqualTo(10);
+    assertThat(rows.get(1).getTimestamp(rows.get(1).fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-29 02:00:00"));
+    assertThat(rows.get(2).getLong(rows.get(2).fieldIndex(orderId))).isEqualTo(20);
+    assertThat(rows.get(2).getTimestamp(rows.get(2).fieldIndex(orderDateTime)))
+        .isEqualTo(Timestamp.valueOf("2023-09-30 12:00:00"));
+  }
+
+  @Test
+  public void testOverwriteDynamicPartition_mismatchedPartitionTypeFailsAndPreservesRows() {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    String orderId = "order_id";
+    String orderDateTime = "order_date_time";
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (%s INTEGER, %s TIMESTAMP) "
+                + "PARTITION BY DATE(order_date_time) "
+                + "AS SELECT * FROM UNNEST([(1, TIMESTAMP '2023-09-28 1:00:00 UTC'), "
+                + "(2, TIMESTAMP '2023-09-29 10:00:00 UTC'), (3, TIMESTAMP '2023-09-29 17:00:00 UTC')])",
+            testDataset, testTable, orderId, orderDateTime));
+
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(10, Timestamp.valueOf("2023-09-29 02:00:00")),
+                RowFactory.create(20, Timestamp.valueOf("2023-09-30 12:00:00"))),
+            structType(
+                StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
+                StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
+
+    assertThrows(
+        Exception.class,
+        () ->
+            writeAndLoadDatasetOverwriteDynamicPartition(
+                df,
+                false,
+                ImmutableMap.of(
+                    "partitionField",
+                    orderDateTime,
+                    "partitionType",
+                    TimePartitioning.Type.HOUR.toString())));
+
+    Dataset<Row> existing =
+        spark
+            .read()
+            .format("bigquery")
+            .option("dataset", testDataset.toString())
+            .option("table", testTable)
+            .load();
+    List<Row> rows = existing.collectAsList();
+    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
+    assertThat(rows).hasSize(3);
+    assertThat(rows.get(0).getLong(rows.get(0).fieldIndex(orderId))).isEqualTo(1);
+    assertThat(rows.get(1).getLong(rows.get(1).fieldIndex(orderId))).isEqualTo(2);
+    assertThat(rows.get(2).getLong(rows.get(2).fieldIndex(orderId))).isEqualTo(3);
   }
 
   @Test
@@ -2305,6 +2467,57 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
 
   @Test
   public void testOverwriteDynamicPartition_rangePartitioned() {
+    String orderId = "order_id";
+    String orderCount = "order_count";
+    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (%s INTEGER, %s INTEGER) "
+                + "PARTITION BY RANGE_BUCKET(order_id, GENERATE_ARRAY(1, 100, 10)) OPTIONS (require_partition_filter = true)"
+                + "AS SELECT * FROM UNNEST([(1, 1000), "
+                + "(8, 1005), ( 21, 1010), (83, 1020)])",
+            testDataset, testTable, orderId, orderCount));
+
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(4, 2000),
+                RowFactory.create(20, 2050),
+                RowFactory.create(85, 3000),
+                RowFactory.create(90, 3050)),
+            structType(
+                StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
+                StructField.apply(orderCount, DataTypes.IntegerType, true, Metadata.empty())));
+
+    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true);
+    assertThat(result.count()).isEqualTo(5);
+    List<Row> rows = result.collectAsList();
+    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
+
+    Row row1 = rows.get(0);
+    Row row2 = rows.get(1);
+    Row row3 = rows.get(2);
+    Row row4 = rows.get(3);
+    Row row5 = rows.get(4);
+
+    assertThat(row1.getLong(row1.fieldIndex(orderId))).isEqualTo(4);
+    assertThat(row1.getLong(row1.fieldIndex(orderCount))).isEqualTo(2000);
+
+    assertThat(row2.getLong(row2.fieldIndex(orderId))).isEqualTo(20);
+    assertThat(row2.getLong(row2.fieldIndex(orderCount))).isEqualTo(2050);
+
+    assertThat(row3.getLong(row3.fieldIndex(orderId))).isEqualTo(21);
+    assertThat(row3.getLong(row3.fieldIndex(orderCount))).isEqualTo(1010);
+
+    assertThat(row4.getLong(row4.fieldIndex(orderId))).isEqualTo(85);
+    assertThat(row4.getLong(row4.fieldIndex(orderCount))).isEqualTo(3000);
+
+    assertThat(row5.getLong(row5.fieldIndex(orderId))).isEqualTo(90);
+    assertThat(row5.getLong(row5.fieldIndex(orderCount))).isEqualTo(3050);
+  }
+
+  @Test
+  public void testOverwriteDynamicPartition_rangePartitionedWithLayoutOptions() {
     String orderId = "order_id";
     String orderCount = "order_count";
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
