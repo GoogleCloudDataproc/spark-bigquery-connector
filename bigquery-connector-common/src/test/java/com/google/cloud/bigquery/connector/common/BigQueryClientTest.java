@@ -748,8 +748,6 @@ public class BigQueryClientTest {
     assertLayoutMismatch(
         timeDestination, options(null, null, null, 172_800_000L, null), "partitionExpirationMs");
     assertLayoutMismatch(
-        timeDestination, options(null, null, null, null, true), "partitionRequireFilter");
-    assertLayoutMismatch(
         timeDestination,
         options(null, null, null, null, null, "range_key", "cluster_key"),
         "clusteredFields");
@@ -759,6 +757,31 @@ public class BigQueryClientTest {
         "partitionRange");
     assertLayoutMismatch(
         timeDestination, options("range_key", null, range(0, 100, 10), null, null), "partitioning");
+  }
+
+  @Test
+  public void validateDestinationTableLayout_allowsMismatchedPartitionRequireFilter() {
+    TableInfo timeDestination =
+        tableInfo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.DAY)
+                .setField("event_ts")
+                .setRequirePartitionFilter(false)
+                .build(),
+            null,
+            ImmutableList.of());
+    TableInfo rangeDestination =
+        tableInfo(
+            null,
+            RangePartitioning.newBuilder()
+                .setField("range_key")
+                .setRange(range(0, 100, 10))
+                .build(),
+            ImmutableList.of());
+
+    BigQueryClient.validateDestinationTableLayout(
+        timeDestination, options("event_ts", TimePartitioning.Type.DAY, null, null, true));
+    BigQueryClient.validateDestinationTableLayout(
+        rangeDestination, options("range_key", null, range(0, 100, 10), null, true));
   }
 
   @Test

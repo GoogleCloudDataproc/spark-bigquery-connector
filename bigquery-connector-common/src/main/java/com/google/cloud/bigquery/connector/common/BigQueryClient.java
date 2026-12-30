@@ -492,11 +492,17 @@ public class BigQueryClient {
                 destinationRequirePartitionFilter =
                     destinationDefinition.getTimePartitioning().getRequirePartitionFilter();
               }
-              checkLayoutOption(
-                  requirePartitionFilter == Boolean.TRUE.equals(destinationRequirePartitionFilter),
-                  "partitionRequireFilter",
-                  requirePartitionFilter,
-                  Boolean.TRUE.equals(destinationRequirePartitionFilter));
+              boolean existingRequirePartitionFilter =
+                  Boolean.TRUE.equals(destinationRequirePartitionFilter);
+              if (requirePartitionFilter != existingRequirePartitionFilter) {
+                log.warn(
+                    "Requested partitionRequireFilter={} does not match existing destination table "
+                        + "{} (partitionRequireFilter={}); leaving existing table setting "
+                        + "unchanged",
+                    requirePartitionFilter,
+                    fullTableName(destinationTable.getTableId()),
+                    existingRequirePartitionFilter);
+              }
             });
   }
 
