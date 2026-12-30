@@ -363,6 +363,10 @@ public class BigQueryClient {
     return tempTable;
   }
 
+  /**
+   * Validates the destination table's schema and partitioning/clustering layout against the
+   * requested options, then creates an unpartitioned temporary staging table with the given schema.
+   */
   public TableInfo createTempTableAfterValidatingDestination(
       Schema schema, DestinationValidationOptions options) throws IllegalArgumentException {
     TableInfo destinationTable = getTable(options.getTableId());
@@ -370,14 +374,6 @@ public class BigQueryClient {
         destinationTable, schema, options.getEnableModeCheckForSchemaFields());
     validateDestinationTableLayout(destinationTable, options);
     return createTempTable(destinationTable.getTableId(), schema);
-  }
-
-  public TableInfo createTempTableAfterCheckingSchema(
-      TableId destinationTableId, Schema schema, boolean enableModeCheckForSchemaFields)
-      throws IllegalArgumentException {
-    TableInfo destinationTable = getTable(destinationTableId);
-    validateDestinationSchema(destinationTable, schema, enableModeCheckForSchemaFields);
-    return createTempTable(destinationTableId, schema);
   }
 
   private void validateDestinationSchema(
@@ -661,6 +657,10 @@ public class BigQueryClient {
         temporaryTableId, destinationTable, standardDefinition);
   }
 
+  /**
+   * Revalidates the destination table's partitioning and clustering layout against the requested
+   * options, then dynamically overwrites affected destination partitions from the temporary table.
+   */
   public Job overwriteDestinationWithTemporaryDynamicPartitons(
       TableId temporaryTableId, DestinationValidationOptions requestedOptions) {
     TableInfo destinationTable = getTable(requestedOptions.getTableId());
@@ -1303,6 +1303,10 @@ public class BigQueryClient {
         options, sourceUris, formatOptions, writeDisposition, schema, destinationTable, true);
   }
 
+  /**
+   * Loads data from GCS into the destination table, optionally applying destination table layout
+   * options (partitioning and clustering) to the load job configuration.
+   */
   public JobStatistics.LoadStatistics loadDataIntoTable(
       LoadDataOptions options,
       List<String> sourceUris,
