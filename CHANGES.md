@@ -91,6 +91,12 @@
 * PR #1567: `count()` and SQL `COUNT(*)` on a read with `snapshotTimeMillis` now count the table's
   rows as of the snapshot time, like the rows the read returns. Based on PR #1307, thanks
   @tom-s-powell !
+* Issue #1514: Fixed indirect dynamic overwrite for field-partitioned tables when matching layout
+  options are retained after table creation. For regular indirect writes to integer-range
+  partitioned tables, load jobs now emit only `RangePartitioning` (ignoring time-partitioning
+  options with a warning), validate that range-partitioning options are complete, and apply
+  `partitionRequireFilter=true` when creating new range-partitioned tables (logging a warning on
+  mismatch against existing tables).
 
 ## 0.46.1 - 2026-11-04
 

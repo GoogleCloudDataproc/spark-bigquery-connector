@@ -16,28 +16,41 @@
 package com.google.cloud.bigquery.connector.common;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.BigQuery;
+import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.cloud.bigquery.Clustering;
+import com.google.cloud.bigquery.EncryptionConfiguration;
+import com.google.cloud.bigquery.Field;
+import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.Job;
 import com.google.cloud.bigquery.JobInfo;
 import com.google.cloud.bigquery.JobStatus;
+import com.google.cloud.bigquery.LegacySQLTypeName;
+import com.google.cloud.bigquery.LoadJobConfiguration;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.QueryJobConfiguration.Priority;
 import com.google.cloud.bigquery.QueryParameterValue;
+import com.google.cloud.bigquery.RangePartitioning;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardTableDefinition;
 import com.google.cloud.bigquery.Table;
 import com.google.cloud.bigquery.TableId;
 import com.google.cloud.bigquery.TableInfo;
+import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.bigquery.ViewDefinition;
+import com.google.cloud.bigquery.connector.common.BigQueryClient.LoadDataOptions;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -54,6 +67,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class BigQueryClientTest {
 
@@ -537,5 +551,519 @@ public class BigQueryClientTest {
     assertThat(cache.size()).isEqualTo(0);
     assertThat(materialize(client, tenant("a"))).isNotNull();
     assertThat(queryJobs).hasSize(1);
+  }
+
+  private static final TableId TABLE_ID = TableId.of("project", "dataset", "table");
+  private static final TableId TEMP_TABLE_ID = TableId.of("project", "dataset", "temporary");
+  private static final Schema SCHEMA =
+      Schema.of(
+          Field.of("event_ts", LegacySQLTypeName.TIMESTAMP),
+          Field.of("other_ts", LegacySQLTypeName.TIMESTAMP),
+          Field.of("range_key", LegacySQLTypeName.INTEGER),
+          Field.of("cluster_key", LegacySQLTypeName.STRING));
+
+  @Test
+  public void loadDataIntoTable_preCreatesRangePartitionedTableAndIgnoresTimeOptions()
+      throws InterruptedException {
+    BigQuery bigQuery = mockLoadBigQuery();
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(null);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+    LoadDataOptions options =
+        loadDataOptions(
+            "range_key",
+            TimePartitioning.Type.DAY,
+            range(0, 100, 10),
+            86_400_000L,
+            true,
+            "cluster_key");
+    when(options.getKmsKeyName())
+        .thenReturn(Optional.of("projects/p/locations/l/keyRings/r/cryptoKeys/k"));
+
+    client.loadDataIntoTable(
+        options,
+        ImmutableList.of("gs://bucket/data.parquet"),
+        FormatOptions.parquet(),
+        JobInfo.WriteDisposition.WRITE_TRUNCATE,
+        Optional.of(SCHEMA),
+        TABLE_ID,
+        /* applyDestinationTableLayoutOptions= */ true);
+
+    ArgumentCaptor<TableInfo> createdTableCaptor = ArgumentCaptor.forClass(TableInfo.class);
+    verify(bigQuery).create(createdTableCaptor.capture());
+    TableInfo created = createdTableCaptor.getValue();
+    RangePartitioning expectedRange =
+        RangePartitioning.newBuilder().setField("range_key").setRange(range(0, 100, 10)).build();
+    Clustering expectedClustering =
+        Clustering.newBuilder().setFields(ImmutableList.of("cluster_key")).build();
+    assertThat(created.getTableId()).isEqualTo(TABLE_ID);
+    assertThat(created.getRequirePartitionFilter()).isTrue();
+    assertThat(created.getEncryptionConfiguration())
+        .isEqualTo(
+            EncryptionConfiguration.newBuilder()
+                .setKmsKeyName("projects/p/locations/l/keyRings/r/cryptoKeys/k")
+                .build());
+    StandardTableDefinition definition = created.getDefinition();
+    assertThat(definition.getSchema()).isEqualTo(SCHEMA);
+    assertThat(definition.getRangePartitioning()).isEqualTo(expectedRange);
+    assertThat(definition.getClustering()).isEqualTo(expectedClustering);
+
+    LoadJobConfiguration loadConfig = captureLoadJobConfiguration(bigQuery);
+    assertThat(loadConfig.getRangePartitioning()).isEqualTo(expectedRange);
+    assertThat(loadConfig.getClustering()).isEqualTo(expectedClustering);
+    assertThat(loadConfig.getTimePartitioning()).isNull();
+  }
+
+  @Test
+  public void loadDataIntoTable_skipsTablePreCreationWhenTableExistsOrCreateNever()
+      throws InterruptedException {
+    Table existingRangeTable = mock(Table.class);
+    when(existingRangeTable.getDefinition())
+        .thenReturn(
+            StandardTableDefinition.newBuilder()
+                .setSchema(SCHEMA)
+                .setRangePartitioning(
+                    RangePartitioning.newBuilder()
+                        .setField("range_key")
+                        .setRange(range(0, 100, 10))
+                        .build())
+                .build());
+    when(existingRangeTable.getRequirePartitionFilter()).thenReturn(null);
+
+    BigQuery existingBq = mockLoadBigQuery();
+    when(existingBq.getTable(TABLE_ID)).thenReturn(existingRangeTable);
+    LoadDataOptions options = loadDataOptions("range_key", null, range(0, 100, 10), null, true);
+    client(existingBq, Optional.empty(), Optional.empty(), 15)
+        .loadDataIntoTable(
+            options,
+            ImmutableList.of("gs://bucket/data.parquet"),
+            FormatOptions.parquet(),
+            JobInfo.WriteDisposition.WRITE_TRUNCATE,
+            Optional.of(SCHEMA),
+            TABLE_ID,
+            /* applyDestinationTableLayoutOptions= */ true);
+    verify(existingBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(existingBq).getRangePartitioning()).isNotNull();
+
+    BigQuery createNeverBq = mockLoadBigQuery();
+    when(createNeverBq.getTable(TABLE_ID)).thenReturn(null);
+    when(options.getCreateDisposition())
+        .thenReturn(Optional.of(JobInfo.CreateDisposition.CREATE_NEVER));
+    client(createNeverBq, Optional.empty(), Optional.empty(), 15)
+        .loadDataIntoTable(
+            options,
+            ImmutableList.of("gs://bucket/data.parquet"),
+            FormatOptions.parquet(),
+            JobInfo.WriteDisposition.WRITE_TRUNCATE,
+            Optional.of(SCHEMA),
+            TABLE_ID,
+            /* applyDestinationTableLayoutOptions= */ true);
+    verify(createNeverBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(createNeverBq).getRangePartitioning()).isNotNull();
+
+    BigQuery noSchemaBq = mockLoadBigQuery();
+    when(noSchemaBq.getTable(TABLE_ID)).thenReturn(null);
+    loadParquet(
+        noSchemaBq,
+        loadDataOptions("range_key", null, range(0, 100, 10), null, true),
+        Optional.empty(),
+        TABLE_ID,
+        true);
+    verify(noSchemaBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(noSchemaBq).getRangePartitioning()).isNotNull();
+
+    BigQuery filterFalseBq = mockLoadBigQuery();
+    when(filterFalseBq.getTable(TABLE_ID)).thenReturn(null);
+    loadParquet(
+        filterFalseBq,
+        loadDataOptions("range_key", null, range(0, 100, 10), null, false),
+        Optional.of(SCHEMA),
+        TABLE_ID,
+        true);
+    verify(filterFalseBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(filterFalseBq).getRangePartitioning()).isNotNull();
+  }
+
+  @Test
+  public void loadDataIntoTable_handlesPreCreationConflictAndPropagatesOtherErrors()
+      throws InterruptedException {
+    LoadDataOptions options = loadDataOptions("range_key", null, range(0, 100, 10), null, true);
+
+    BigQuery conflictBq = mockLoadBigQuery();
+    when(conflictBq.getTable(TABLE_ID)).thenReturn(null);
+    when(conflictBq.create(any(TableInfo.class)))
+        .thenThrow(new BigQueryException(409, "Already Exists"));
+    loadParquet(conflictBq, options, Optional.of(SCHEMA), TABLE_ID, true);
+    assertThat(captureLoadJobConfiguration(conflictBq).getRangePartitioning()).isNotNull();
+
+    BigQuery forbiddenBq = mockLoadBigQuery();
+    when(forbiddenBq.getTable(TABLE_ID)).thenReturn(null);
+    when(forbiddenBq.create(any(TableInfo.class)))
+        .thenThrow(new BigQueryException(403, "Access Denied"));
+    BigQueryException exception =
+        assertThrows(
+            BigQueryException.class,
+            () -> loadParquet(forbiddenBq, options, Optional.of(SCHEMA), TABLE_ID, true));
+    assertThat(exception.getCode()).isEqualTo(403);
+    verify(forbiddenBq, never()).create(any(JobInfo.class));
+  }
+
+  @Test
+  public void loadDataIntoTable_configuresTimePartitioningAndRejectsUnfieldedRange()
+      throws InterruptedException {
+    BigQuery timeBq = mockLoadBigQuery();
+    loadParquet(
+        timeBq,
+        loadDataOptions("event_ts", TimePartitioning.Type.HOUR, null, 86_400_000L, true),
+        Optional.of(SCHEMA),
+        TABLE_ID,
+        true);
+    verify(timeBq, never()).create(any(TableInfo.class));
+    LoadJobConfiguration timeConfig = captureLoadJobConfiguration(timeBq);
+    assertThat(timeConfig.getTimePartitioning())
+        .isEqualTo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.HOUR)
+                .setField("event_ts")
+                .setExpirationMs(86_400_000L)
+                .setRequirePartitionFilter(true)
+                .build());
+    assertThat(timeConfig.getRangePartitioning()).isNull();
+
+    BigQuery missingFieldBq = mockLoadBigQuery();
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                loadParquet(
+                    missingFieldBq,
+                    loadDataOptions(null, null, range(0, 100, 10), null, null),
+                    Optional.of(SCHEMA),
+                    TABLE_ID,
+                    true));
+    assertThat(exception).hasMessageThat().contains("partitionField");
+    verify(missingFieldBq, never()).create(any(JobInfo.class));
+  }
+
+  @Test
+  public void loadDataIntoTable_omitsLayoutOptionsWhenDisabled() throws InterruptedException {
+    BigQuery bigQuery = mockLoadBigQuery();
+    when(bigQuery.getTable(TEMP_TABLE_ID)).thenReturn(null);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+    LoadDataOptions options =
+        loadDataOptions("range_key", null, range(0, 100, 10), null, true, "cluster_key");
+
+    client.loadDataIntoTable(
+        options,
+        ImmutableList.of("gs://bucket/data.parquet"),
+        FormatOptions.parquet(),
+        JobInfo.WriteDisposition.WRITE_TRUNCATE,
+        Optional.of(SCHEMA),
+        TEMP_TABLE_ID,
+        /* applyDestinationTableLayoutOptions= */ false);
+
+    verify(bigQuery, never()).create(any(TableInfo.class));
+    LoadJobConfiguration loadConfig = captureLoadJobConfiguration(bigQuery);
+    assertThat(loadConfig.getTimePartitioning()).isNull();
+    assertThat(loadConfig.getRangePartitioning()).isNull();
+    assertThat(loadConfig.getClustering()).isNull();
+  }
+
+  @Test
+  public void validateDestinationTableLayout_acceptsCompatibleOptions() {
+    TableInfo dailyTimeTable =
+        tableInfo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.DAY)
+                .setField("event_ts")
+                .setExpirationMs(86_400_000L)
+                .setRequirePartitionFilter(false)
+                .build(),
+            null,
+            ImmutableList.of("cluster_key", "range_key"));
+    TableInfo rangeTable =
+        tableInfo(
+                null,
+                RangePartitioning.newBuilder()
+                    .setField("range_key")
+                    .setRange(range(0, 100, 10))
+                    .build(),
+                ImmutableList.of("cluster_key"))
+            .toBuilder()
+            .setRequirePartitionFilter(true)
+            .build();
+
+    // Omitted options, default DAY partitionType, case-insensitive field names, and warn-only
+    // partitionRequireFilter mismatch.
+    BigQueryClient.validateDestinationTableLayout(dailyTimeTable, emptyOptions());
+    BigQueryClient.validateDestinationTableLayout(
+        dailyTimeTable, options("event_ts", null, null, 86_400_000L, null));
+    BigQueryClient.validateDestinationTableLayout(
+        dailyTimeTable,
+        options(
+            "EVENT_TS", TimePartitioning.Type.DAY, null, null, true, "CLUSTER_KEY", "RANGE_KEY"));
+
+    // Matching range + clustering + requireFilter, warn-only requireFilter mismatch, and ignored
+    // time options when range partitioning is configured.
+    BigQueryClient.validateDestinationTableLayout(
+        rangeTable, options("RANGE_KEY", null, range(0, 100, 10), null, true, "CLUSTER_KEY"));
+    BigQueryClient.validateDestinationTableLayout(
+        rangeTable, options("range_key", null, range(0, 100, 10), null, false));
+    BigQueryClient.validateDestinationTableLayout(
+        rangeTable,
+        options("range_key", TimePartitioning.Type.DAY, range(0, 100, 10), 86_400_000L, null));
+  }
+
+  @Test
+  public void validateDestinationTableLayout_rejectsIncompatibleOptions() {
+    TableInfo timeDestination =
+        tableInfo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.DAY)
+                .setField("event_ts")
+                .setExpirationMs(86_400_000L)
+                .build(),
+            null,
+            ImmutableList.of("cluster_key", "range_key"));
+    TableInfo rangeDestination =
+        tableInfo(
+            null,
+            RangePartitioning.newBuilder()
+                .setField("range_key")
+                .setRange(range(0, 100, 10))
+                .build(),
+            ImmutableList.of());
+    TableInfo ingestionTimeDestination =
+        tableInfo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.DAY).build(),
+            null,
+            ImmutableList.of());
+
+    assertLayoutMismatch(
+        timeDestination,
+        options("event_ts", TimePartitioning.Type.HOUR, null, null, null),
+        "partitionType");
+    assertLayoutMismatch(
+        timeDestination,
+        options(null, TimePartitioning.Type.DAY, null, null, null),
+        "partitionField");
+    assertLayoutMismatch(
+        timeDestination, options(null, null, null, 172_800_000L, null), "partitionExpirationMs");
+    assertLayoutMismatch(
+        timeDestination,
+        options(null, null, null, null, null, "range_key", "cluster_key"),
+        "clusteredFields");
+    assertLayoutMismatch(
+        rangeDestination,
+        options("range_key", null, range(0, 100, 20), null, null),
+        "partitionRange");
+    assertLayoutMismatch(
+        timeDestination, options("range_key", null, range(0, 100, 10), null, null), "partitioning");
+    assertLayoutMismatch(
+        ingestionTimeDestination,
+        emptyOptions(),
+        "does not support ingestion-time partitioned destination table");
+  }
+
+  @Test
+  public void dynamicOverwrite_failsClosedWithoutSubmittingJobForInvalidDestination() {
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(null);
+    IllegalArgumentException missingException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> client.createTempTableAfterValidatingDestination(SCHEMA, emptyOptions()));
+    assertThat(missingException).hasMessageThat().contains("no longer exists");
+    IllegalArgumentException directMissingException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(TEMP_TABLE_ID, TABLE_ID));
+    assertThat(directMissingException).hasMessageThat().contains("no longer exists");
+
+    Table ingestionTimeTable =
+        mockTableWithDefinition(
+            StandardTableDefinition.newBuilder()
+                .setSchema(SCHEMA)
+                .setTimePartitioning(TimePartitioning.newBuilder(TimePartitioning.Type.DAY).build())
+                .build());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(ingestionTimeTable);
+    IllegalArgumentException directIngestionException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(TEMP_TABLE_ID, TABLE_ID));
+    assertThat(directIngestionException)
+        .hasMessageThat()
+        .contains("does not support ingestion-time partitioned destination table");
+
+    Table unpartitionedTable = mockTableWithDefinition(StandardTableDefinition.of(SCHEMA));
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(unpartitionedTable);
+    IllegalArgumentException unpartitionedException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(
+                    TEMP_TABLE_ID, emptyOptions()));
+    assertThat(unpartitionedException).hasMessageThat().contains("is unpartitioned");
+
+    Table dailyTable =
+        mockTableWithDefinition(
+            StandardTableDefinition.newBuilder()
+                .setSchema(SCHEMA)
+                .setTimePartitioning(
+                    TimePartitioning.newBuilder(TimePartitioning.Type.DAY)
+                        .setField("event_ts")
+                        .build())
+                .build());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(dailyTable);
+    IllegalArgumentException mismatchException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(
+                    TEMP_TABLE_ID,
+                    options("event_ts", TimePartitioning.Type.HOUR, null, null, null)));
+    assertThat(mismatchException).hasMessageThat().contains("partitionType");
+
+    verify(bigQuery, never()).create(any(TableInfo.class));
+    verify(bigQuery, never()).create(any(JobInfo.class));
+  }
+
+  @Test
+  public void dynamicOverwrite_directWriteFallsBackForUnpartitionedDestination() {
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    Table unpartitionedTable = mockTableWithDefinition(StandardTableDefinition.of(SCHEMA));
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(unpartitionedTable);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+
+    client.overwriteDestinationWithTemporaryDynamicPartitons(TEMP_TABLE_ID, TABLE_ID);
+
+    assertThat(queryJobs).hasSize(1);
+    assertThat(queryJobs.get(0).getQuery()).contains("WHEN NOT MATCHED BY SOURCE THEN DELETE");
+  }
+
+  private void loadParquet(
+      BigQuery bigQuery,
+      LoadDataOptions options,
+      Optional<Schema> schema,
+      TableId destinationTableId,
+      boolean applyDestinationTableLayoutOptions) {
+    client(bigQuery, Optional.empty(), Optional.empty(), 15)
+        .loadDataIntoTable(
+            options,
+            ImmutableList.of("gs://bucket/data.parquet"),
+            FormatOptions.parquet(),
+            JobInfo.WriteDisposition.WRITE_TRUNCATE,
+            schema,
+            destinationTableId,
+            applyDestinationTableLayoutOptions);
+  }
+
+  private BigQuery mockLoadBigQuery() throws InterruptedException {
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    Job finishedJob = mock(Job.class);
+    when(finishedJob.getStatus()).thenReturn(mock(JobStatus.class));
+    Job createdJob = mock(Job.class);
+    when(createdJob.waitFor(any())).thenReturn(finishedJob);
+    when(bigQuery.create(any(JobInfo.class))).thenReturn(createdJob);
+    return bigQuery;
+  }
+
+  private static LoadJobConfiguration captureLoadJobConfiguration(BigQuery bigQuery) {
+    ArgumentCaptor<JobInfo> jobInfoCaptor = ArgumentCaptor.forClass(JobInfo.class);
+    verify(bigQuery).create(jobInfoCaptor.capture());
+    return jobInfoCaptor.getValue().getConfiguration();
+  }
+
+  private static Table mockTableWithDefinition(StandardTableDefinition definition) {
+    Table table = mock(Table.class);
+    when(table.getTableId()).thenReturn(TABLE_ID);
+    when(table.getDefinition()).thenReturn(definition);
+    return table;
+  }
+
+  private static TableInfo tableInfo(
+      TimePartitioning timePartitioning,
+      RangePartitioning rangePartitioning,
+      ImmutableList<String> clusteredFields) {
+    StandardTableDefinition.Builder definition =
+        StandardTableDefinition.newBuilder().setSchema(SCHEMA);
+    if (timePartitioning != null) {
+      definition.setTimePartitioning(timePartitioning);
+    }
+    if (rangePartitioning != null) {
+      definition.setRangePartitioning(rangePartitioning);
+    }
+    if (!clusteredFields.isEmpty()) {
+      definition.setClustering(Clustering.newBuilder().setFields(clusteredFields).build());
+    }
+    return TableInfo.of(TABLE_ID, definition.build());
+  }
+
+  private static RangePartitioning.Range range(long start, long end, long interval) {
+    return RangePartitioning.Range.newBuilder()
+        .setStart(start)
+        .setEnd(end)
+        .setInterval(interval)
+        .build();
+  }
+
+  private static DestinationValidationOptions emptyOptions() {
+    return options(null, null, null, null, null);
+  }
+
+  private static DestinationValidationOptions options(
+      String partitionField,
+      TimePartitioning.Type partitionType,
+      RangePartitioning.Range partitionRange,
+      Long partitionExpirationMs,
+      Boolean partitionRequireFilter,
+      String... clusteredFields) {
+    return loadDataOptions(
+        partitionField,
+        partitionType,
+        partitionRange,
+        partitionExpirationMs,
+        partitionRequireFilter,
+        clusteredFields);
+  }
+
+  private static TestOptions loadDataOptions(
+      String partitionField,
+      TimePartitioning.Type partitionType,
+      RangePartitioning.Range partitionRange,
+      Long partitionExpirationMs,
+      Boolean partitionRequireFilter,
+      String... clusteredFields) {
+    TestOptions options = mock(TestOptions.class);
+    when(options.getTableId()).thenReturn(TABLE_ID);
+    when(options.getPartitionField()).thenReturn(Optional.ofNullable(partitionField));
+    when(options.getPartitionType()).thenReturn(Optional.ofNullable(partitionType));
+    when(options.getPartitionTypeOrDefault())
+        .thenReturn(partitionType == null ? TimePartitioning.Type.DAY : partitionType);
+    when(options.getPartitionRange()).thenReturn(Optional.ofNullable(partitionRange));
+    when(options.getPartitionExpirationMs())
+        .thenReturn(
+            partitionExpirationMs == null
+                ? OptionalLong.empty()
+                : OptionalLong.of(partitionExpirationMs));
+    when(options.getPartitionRequireFilter())
+        .thenReturn(Optional.ofNullable(partitionRequireFilter));
+    when(options.getClusteredFields())
+        .thenReturn(
+            clusteredFields.length == 0
+                ? Optional.empty()
+                : Optional.of(ImmutableList.copyOf(clusteredFields)));
+    return options;
+  }
+
+  private interface TestOptions extends LoadDataOptions, DestinationValidationOptions {}
+
+  private static void assertLayoutMismatch(
+      TableInfo destination, DestinationValidationOptions options, String expectedMessage) {
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> BigQueryClient.validateDestinationTableLayout(destination, options));
+    assertThat(exception).hasMessageThat().contains(expectedMessage);
   }
 }

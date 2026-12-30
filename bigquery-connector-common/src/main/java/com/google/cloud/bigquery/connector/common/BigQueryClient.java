@@ -71,6 +71,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -362,10 +363,26 @@ public class BigQueryClient {
     return tempTable;
   }
 
-  public TableInfo createTempTableAfterCheckingSchema(
-      TableId destinationTableId, Schema schema, boolean enableModeCheckForSchemaFields)
+  /**
+   * Validates the destination table's schema and partitioning/clustering layout against the
+   * requested options, then creates an unpartitioned temporary staging table with the given schema.
+   */
+  public TableInfo createTempTableAfterValidatingDestination(
+      Schema schema, DestinationValidationOptions options) throws IllegalArgumentException {
+    TableInfo destinationTable = getTable(options.getTableId());
+    Preconditions.checkArgument(
+        destinationTable != null,
+        "Dynamic overwrite destination table %s no longer exists",
+        fullTableName(options.getTableId()));
+    validateDestinationSchema(
+        destinationTable, schema, options.getEnableModeCheckForSchemaFields());
+    validateDestinationTableLayout(destinationTable, options);
+    return createTempTable(destinationTable.getTableId(), schema);
+  }
+
+  private void validateDestinationSchema(
+      TableInfo destinationTable, Schema schema, boolean enableModeCheckForSchemaFields)
       throws IllegalArgumentException {
-    TableInfo destinationTable = getTable(destinationTableId);
     Schema tableSchema = destinationTable.getDefinition().getSchema();
     ComparisonResult schemaWritableResult =
         BigQueryUtil.schemaWritable(
@@ -378,7 +395,188 @@ public class BigQueryClient {
         new BigQueryConnectorException.InvalidSchemaException(
             "Destination table's schema is not compatible with dataframe's schema. "
                 + schemaWritableResult.makeMessage()));
-    return createTempTable(destinationTableId, schema);
+  }
+
+  static StandardTableDefinition validateDestinationTableLayout(
+      TableInfo destinationTable, DestinationValidationOptions requestedOptions) {
+    StandardTableDefinition standardDefinition = getDynamicOverwriteDefinition(destinationTable);
+
+    Optional<String> requestedPartitionField = requestedOptions.getPartitionField();
+    Optional<RangePartitioning.Range> requestedPartitionRange =
+        requestedOptions.getPartitionRange();
+    boolean hasTimeSpecificOptions =
+        requestedOptions.getPartitionType().isPresent()
+            || requestedOptions.getPartitionExpirationMs().isPresent();
+    if (requestedPartitionRange.isPresent()) {
+      if (hasTimeSpecificOptions) {
+        log.warn(
+            "Ignoring time partitioning options (partitionType/partitionExpirationMs) because "
+                + "range partitioning options are configured");
+      }
+      validateRangePartitioning(
+          standardDefinition, requestedPartitionField, requestedPartitionRange.get());
+    } else if (requestedPartitionField.isPresent() || hasTimeSpecificOptions) {
+      validateTimePartitioning(standardDefinition, requestedOptions);
+    }
+
+    validatePartitionRequireFilter(destinationTable, standardDefinition, requestedOptions);
+    validateClustering(standardDefinition, requestedOptions);
+    return standardDefinition;
+  }
+
+  private static void validateRangePartitioning(
+      StandardTableDefinition destinationDefinition,
+      Optional<String> requestedPartitionField,
+      RangePartitioning.Range requestedPartitionRange) {
+    RangePartitioning destinationRangePartitioning = destinationDefinition.getRangePartitioning();
+    checkLayoutOption(destinationRangePartitioning != null, "partitioning", "range", "time");
+    String requestedField = requestedPartitionField.orElse(null);
+    checkLayoutOption(
+        identifiersEqual(requestedField, destinationRangePartitioning.getField()),
+        "partitionField",
+        requestedField,
+        destinationRangePartitioning.getField());
+    checkLayoutOption(
+        Objects.equals(requestedPartitionRange, destinationRangePartitioning.getRange()),
+        "partitionRange",
+        requestedPartitionRange,
+        destinationRangePartitioning.getRange());
+  }
+
+  private static void validateTimePartitioning(
+      StandardTableDefinition destinationDefinition,
+      DestinationValidationOptions requestedOptions) {
+    TimePartitioning destinationTimePartitioning = destinationDefinition.getTimePartitioning();
+    checkLayoutOption(destinationTimePartitioning != null, "partitioning", "time", "range");
+
+    Optional<String> requestedPartitionField = requestedOptions.getPartitionField();
+    if (requestedPartitionField.isPresent() || requestedOptions.getPartitionType().isPresent()) {
+      String requestedField = requestedPartitionField.orElse(null);
+      checkLayoutOption(
+          identifiersEqual(requestedField, destinationTimePartitioning.getField()),
+          "partitionField",
+          requestedField,
+          destinationTimePartitioning.getField());
+
+      TimePartitioning.Type requestedPartitionType = requestedOptions.getPartitionTypeOrDefault();
+      checkLayoutOption(
+          requestedPartitionType == destinationTimePartitioning.getType(),
+          "partitionType",
+          requestedPartitionType,
+          destinationTimePartitioning.getType());
+    }
+
+    requestedOptions
+        .getPartitionExpirationMs()
+        .ifPresent(
+            expirationMs ->
+                checkLayoutOption(
+                    Objects.equals(expirationMs, destinationTimePartitioning.getExpirationMs()),
+                    "partitionExpirationMs",
+                    expirationMs,
+                    destinationTimePartitioning.getExpirationMs()));
+  }
+
+  private static void validatePartitionRequireFilter(
+      TableInfo destinationTable,
+      StandardTableDefinition destinationDefinition,
+      DestinationValidationOptions requestedOptions) {
+    requestedOptions
+        .getPartitionRequireFilter()
+        .ifPresent(
+            requirePartitionFilter -> {
+              Boolean destinationRequirePartitionFilter =
+                  destinationTable.getRequirePartitionFilter();
+              if (destinationRequirePartitionFilter == null
+                  && destinationDefinition.getTimePartitioning() != null) {
+                destinationRequirePartitionFilter =
+                    destinationDefinition.getTimePartitioning().getRequirePartitionFilter();
+              }
+              boolean existingRequirePartitionFilter =
+                  Boolean.TRUE.equals(destinationRequirePartitionFilter);
+              if (requirePartitionFilter != existingRequirePartitionFilter) {
+                log.warn(
+                    "Requested partitionRequireFilter={} does not match existing destination table "
+                        + "{} (partitionRequireFilter={}); leaving existing table setting "
+                        + "unchanged",
+                    requirePartitionFilter,
+                    fullTableName(destinationTable.getTableId()),
+                    existingRequirePartitionFilter);
+              }
+            });
+  }
+
+  private static void validateClustering(
+      StandardTableDefinition destinationDefinition,
+      DestinationValidationOptions requestedOptions) {
+    requestedOptions
+        .getClusteredFields()
+        .ifPresent(
+            clusteredFields -> {
+              Clustering destinationClustering = destinationDefinition.getClustering();
+              List<String> destinationClusteredFields =
+                  destinationClustering == null || destinationClustering.getFields() == null
+                      ? Collections.emptyList()
+                      : destinationClustering.getFields();
+              checkLayoutOption(
+                  identifierListsEqual(clusteredFields, destinationClusteredFields),
+                  "clusteredFields",
+                  clusteredFields,
+                  destinationClusteredFields);
+            });
+  }
+
+  private static boolean identifiersEqual(String first, String second) {
+    return first == null ? second == null : second != null && first.equalsIgnoreCase(second);
+  }
+
+  private static boolean identifierListsEqual(List<String> first, List<String> second) {
+    if (first.size() != second.size()) {
+      return false;
+    }
+    for (int index = 0; index < first.size(); index++) {
+      if (!identifiersEqual(first.get(index), second.get(index))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static StandardTableDefinition getDynamicOverwriteDefinition(TableInfo destinationTable) {
+    TableDefinition destinationDefinition = destinationTable.getDefinition();
+    Preconditions.checkArgument(
+        destinationDefinition instanceof StandardTableDefinition,
+        "Dynamic overwrite requires a standard destination table, but %s is %s",
+        fullTableName(destinationTable.getTableId()),
+        destinationDefinition.getType());
+    StandardTableDefinition standardDefinition = (StandardTableDefinition) destinationDefinition;
+    TimePartitioning timePartitioning = standardDefinition.getTimePartitioning();
+    RangePartitioning rangePartitioning = standardDefinition.getRangePartitioning();
+    Preconditions.checkArgument(
+        timePartitioning == null || rangePartitioning == null,
+        "Dynamic overwrite destination table %s cannot have both time and range partitioning",
+        fullTableName(destinationTable.getTableId()));
+    Preconditions.checkArgument(
+        timePartitioning != null || rangePartitioning != null,
+        "Dynamic overwrite requires a partitioned destination table, but %s is unpartitioned",
+        fullTableName(destinationTable.getTableId()));
+    Preconditions.checkArgument(
+        timePartitioning == null || timePartitioning.getField() != null,
+        "Dynamic overwrite does not support ingestion-time partitioned destination table %s",
+        fullTableName(destinationTable.getTableId()));
+    return standardDefinition;
+  }
+
+  private static void checkLayoutOption(
+      boolean compatible, String option, Object requestedValue, Object destinationValue) {
+    Preconditions.checkArgument(
+        compatible,
+        "Destination table layout is incompatible with dynamic overwrite: requested %s=%s, "
+            + "but the existing destination has %s=%s",
+        option,
+        requestedValue,
+        option,
+        destinationValue);
   }
 
   public TableId createTempTableId(TableId destinationTableId) {
@@ -445,41 +643,66 @@ public class BigQueryClient {
    */
   public Job overwriteDestinationWithTemporaryDynamicPartitons(
       TableId temporaryTableId, TableId destinationTableId) {
-
-    TableDefinition destinationDefinition = getTable(destinationTableId).getDefinition();
-    String sqlQuery = null;
+    TableInfo destinationTable = getTable(destinationTableId);
+    Preconditions.checkArgument(
+        destinationTable != null,
+        "Dynamic overwrite destination table %s no longer exists",
+        fullTableName(destinationTableId));
+    TableDefinition destinationDefinition = destinationTable.getDefinition();
     if (destinationDefinition instanceof StandardTableDefinition) {
-      String destinationTableName = fullTableName(destinationTableId);
-      String temporaryTableName = fullTableName(temporaryTableId);
-      StandardTableDefinition sdt = (StandardTableDefinition) destinationDefinition;
-
-      TimePartitioning timePartitioning = sdt.getTimePartitioning();
-      if (timePartitioning != null) {
-        sqlQuery =
-            getQueryForTimePartitionedTable(
-                destinationTableName, temporaryTableName, sdt, timePartitioning);
-      } else {
-        RangePartitioning rangePartitioning = sdt.getRangePartitioning();
-        if (rangePartitioning != null) {
-          sqlQuery =
-              getQueryForRangePartitionedTable(
-                  destinationTableName, temporaryTableName, sdt, rangePartitioning);
-        }
-      }
-
-      if (sqlQuery != null) {
-        QueryJobConfiguration queryConfig =
-            jobConfigurationFactory
-                .createQueryJobConfigurationBuilder(sqlQuery, Collections.emptyMap())
-                .setUseLegacySql(false)
-                .build();
-
-        return create(JobInfo.newBuilder(queryConfig).build());
+      StandardTableDefinition standardDefinition = (StandardTableDefinition) destinationDefinition;
+      if (standardDefinition.getTimePartitioning() == null
+          && standardDefinition.getRangePartitioning() == null) {
+        return overwriteDestinationWithTemporary(temporaryTableId, destinationTableId);
       }
     }
+    StandardTableDefinition standardDefinition = getDynamicOverwriteDefinition(destinationTable);
+    return overwriteDestinationWithTemporaryDynamicPartitons(
+        temporaryTableId, destinationTable, standardDefinition);
+  }
 
-    // no partitioning default to statndard overwrite
-    return overwriteDestinationWithTemporary(temporaryTableId, destinationTableId);
+  /**
+   * Revalidates the destination table's partitioning and clustering layout against the requested
+   * options, then dynamically overwrites affected destination partitions from the temporary table.
+   */
+  public Job overwriteDestinationWithTemporaryDynamicPartitons(
+      TableId temporaryTableId, DestinationValidationOptions requestedOptions) {
+    TableInfo destinationTable = getTable(requestedOptions.getTableId());
+    Preconditions.checkArgument(
+        destinationTable != null,
+        "Dynamic overwrite destination table %s no longer exists",
+        fullTableName(requestedOptions.getTableId()));
+    StandardTableDefinition destinationDefinition =
+        validateDestinationTableLayout(destinationTable, requestedOptions);
+    return overwriteDestinationWithTemporaryDynamicPartitons(
+        temporaryTableId, destinationTable, destinationDefinition);
+  }
+
+  private Job overwriteDestinationWithTemporaryDynamicPartitons(
+      TableId temporaryTableId,
+      TableInfo destinationTable,
+      StandardTableDefinition destinationDefinition) {
+    String destinationTableName = fullTableName(destinationTable.getTableId());
+    String temporaryTableName = fullTableName(temporaryTableId);
+    String sqlQuery;
+    TimePartitioning timePartitioning = destinationDefinition.getTimePartitioning();
+    if (timePartitioning != null) {
+      sqlQuery =
+          getQueryForTimePartitionedTable(
+              destinationTableName, temporaryTableName, destinationDefinition, timePartitioning);
+    } else {
+      RangePartitioning rangePartitioning = destinationDefinition.getRangePartitioning();
+      sqlQuery =
+          getQueryForRangePartitionedTable(
+              destinationTableName, temporaryTableName, destinationDefinition, rangePartitioning);
+    }
+
+    QueryJobConfiguration queryConfig =
+        jobConfigurationFactory
+            .createQueryJobConfigurationBuilder(sqlQuery, Collections.emptyMap())
+            .setUseLegacySql(false)
+            .build();
+    return create(JobInfo.newBuilder(queryConfig).build());
   }
 
   /**
@@ -1080,6 +1303,25 @@ public class BigQueryClient {
       JobInfo.WriteDisposition writeDisposition,
       Optional<Schema> schema,
       TableId destinationTable) {
+    return loadDataIntoTable(
+        options, sourceUris, formatOptions, writeDisposition, schema, destinationTable, true);
+  }
+
+  /**
+   * Loads data from GCS into the destination table, optionally applying destination table layout
+   * options (partitioning and clustering) to the load job configuration.
+   */
+  public JobStatistics.LoadStatistics loadDataIntoTable(
+      LoadDataOptions options,
+      List<String> sourceUris,
+      FormatOptions formatOptions,
+      JobInfo.WriteDisposition writeDisposition,
+      Optional<Schema> schema,
+      TableId destinationTable,
+      boolean applyDestinationTableLayoutOptions) {
+    prepareRangePartitionRequireFilterBeforeLoad(
+        options, destinationTable, schema, applyDestinationTableLayoutOptions);
+
     LoadJobConfiguration.Builder jobConfiguration =
         jobConfigurationFactory
             .createLoadJobConfigurationBuilder(destinationTable, sourceUris, formatOptions)
@@ -1095,30 +1337,16 @@ public class BigQueryClient {
 
     options.getCreateDisposition().ifPresent(jobConfiguration::setCreateDisposition);
 
-    if (options.getPartitionField().isPresent() || options.getPartitionType().isPresent()) {
-      TimePartitioning.Builder timePartitionBuilder =
-          TimePartitioning.newBuilder(options.getPartitionTypeOrDefault());
-      options.getPartitionExpirationMs().ifPresent(timePartitionBuilder::setExpirationMs);
+    if (applyDestinationTableLayoutOptions) {
+      configureDestinationTablePartitioning(options, jobConfiguration);
       options
-          .getPartitionRequireFilter()
-          .ifPresent(timePartitionBuilder::setRequirePartitionFilter);
-      options.getPartitionField().ifPresent(timePartitionBuilder::setField);
-      jobConfiguration.setTimePartitioning(timePartitionBuilder.build());
+          .getClusteredFields()
+          .ifPresent(
+              clusteredFields -> {
+                Clustering clustering = Clustering.newBuilder().setFields(clusteredFields).build();
+                jobConfiguration.setClustering(clustering);
+              });
     }
-    if (options.getPartitionField().isPresent() && options.getPartitionRange().isPresent()) {
-      RangePartitioning.Builder rangePartitionBuilder = RangePartitioning.newBuilder();
-      options.getPartitionField().ifPresent(rangePartitionBuilder::setField);
-      options.getPartitionRange().ifPresent(rangePartitionBuilder::setRange);
-      jobConfiguration.setRangePartitioning(rangePartitionBuilder.build());
-    }
-
-    options
-        .getClusteredFields()
-        .ifPresent(
-            clusteredFields -> {
-              Clustering clustering = Clustering.newBuilder().setFields(clusteredFields).build();
-              jobConfiguration.setClustering(clustering);
-            });
 
     if (options.isUseAvroLogicalTypes()) {
       jobConfiguration.setUseAvroLogicalTypes(true);
@@ -1189,6 +1417,138 @@ public class BigQueryClient {
               "Failed to load the data into BigQuery, JobId for debug purposes is [%s:%s.%s]",
               jobId.getProject(), jobId.getLocation(), jobId.getJob()));
       throw new BigQueryException(0, "Problem loading data into BigQuery", e);
+    }
+  }
+
+  private void prepareRangePartitionRequireFilterBeforeLoad(
+      LoadDataOptions options,
+      TableId destinationTableId,
+      Optional<Schema> schema,
+      boolean applyDestinationTableLayoutOptions) {
+    if (!applyDestinationTableLayoutOptions
+        || !options.getPartitionRange().isPresent()
+        || !options.getPartitionRequireFilter().isPresent()) {
+      return;
+    }
+
+    boolean requestedRequirePartitionFilter = options.getPartitionRequireFilter().get();
+    TableInfo existingDestinationTable = getTable(destinationTableId);
+    if (existingDestinationTable != null) {
+      TableDefinition destinationDefinition = existingDestinationTable.getDefinition();
+      if (destinationDefinition instanceof StandardTableDefinition
+          && ((StandardTableDefinition) destinationDefinition).getRangePartitioning() != null) {
+        boolean existingRequirePartitionFilter =
+            Boolean.TRUE.equals(existingDestinationTable.getRequirePartitionFilter());
+        if (requestedRequirePartitionFilter != existingRequirePartitionFilter) {
+          log.warn(
+              "Requested partitionRequireFilter={} does not match existing destination table {} "
+                  + "(partitionRequireFilter={}); leaving existing table setting unchanged",
+              requestedRequirePartitionFilter,
+              fullTableName(destinationTableId),
+              existingRequirePartitionFilter);
+        }
+      } else {
+        log.warn(
+            "Existing destination table {} is not range-partitioned; skipping "
+                + "partitionRequireFilter pre-creation",
+            fullTableName(destinationTableId));
+      }
+      return;
+    }
+
+    if (!requestedRequirePartitionFilter) {
+      return;
+    }
+
+    JobInfo.CreateDisposition effectiveCreateDisposition =
+        options.getCreateDisposition().orElse(JobInfo.CreateDisposition.CREATE_IF_NEEDED);
+    if (effectiveCreateDisposition != JobInfo.CreateDisposition.CREATE_IF_NEEDED) {
+      return;
+    }
+
+    if (!schema.isPresent()) {
+      log.warn(
+          "Cannot pre-create range-partitioned table {} with partitionRequireFilter=true because "
+              + "no schema was provided; proceeding with load job",
+          fullTableName(destinationTableId));
+      return;
+    }
+
+    String partitionField =
+        options
+            .getPartitionField()
+            .orElseThrow(
+                () ->
+                    new IllegalArgumentException(
+                        "partitionField must be configured with range partitioning options"));
+    StandardTableDefinition.Builder tableDefinitionBuilder =
+        StandardTableDefinition.newBuilder()
+            .setSchema(schema.get())
+            .setRangePartitioning(
+                RangePartitioning.newBuilder()
+                    .setField(partitionField)
+                    .setRange(options.getPartitionRange().get())
+                    .build());
+    options
+        .getClusteredFields()
+        .ifPresent(
+            clusteredFields ->
+                tableDefinitionBuilder.setClustering(
+                    Clustering.newBuilder().setFields(clusteredFields).build()));
+    TableInfo.Builder tableInfoBuilder =
+        TableInfo.newBuilder(destinationTableId, tableDefinitionBuilder.build())
+            .setRequirePartitionFilter(true);
+    options
+        .getKmsKeyName()
+        .ifPresent(
+            kmsKeyName ->
+                tableInfoBuilder.setEncryptionConfiguration(
+                    EncryptionConfiguration.newBuilder().setKmsKeyName(kmsKeyName).build()));
+    try {
+      bigQuery.create(tableInfoBuilder.build());
+    } catch (BigQueryException e) {
+      if (e.getCode() == 409) {
+        log.warn(
+            "Range-partitioned table {} was created concurrently before load; proceeding with "
+                + "load job",
+            fullTableName(destinationTableId));
+      } else {
+        throw e;
+      }
+    }
+  }
+
+  private static void configureDestinationTablePartitioning(
+      LoadDataOptions options, LoadJobConfiguration.Builder jobConfiguration) {
+    Optional<RangePartitioning.Range> partitionRange = options.getPartitionRange();
+    if (partitionRange.isPresent()) {
+      if (options.getPartitionType().isPresent()
+          || options.getPartitionExpirationMs().isPresent()) {
+        log.warn(
+            "Ignoring time partitioning options (partitionType/partitionExpirationMs) because "
+                + "range partitioning options are configured");
+      }
+      String partitionField =
+          options
+              .getPartitionField()
+              .orElseThrow(
+                  () ->
+                      new IllegalArgumentException(
+                          "partitionField must be configured with range partitioning options"));
+      jobConfiguration.setRangePartitioning(
+          RangePartitioning.newBuilder()
+              .setField(partitionField)
+              .setRange(partitionRange.get())
+              .build());
+    } else if (options.getPartitionField().isPresent() || options.getPartitionType().isPresent()) {
+      TimePartitioning.Builder timePartitionBuilder =
+          TimePartitioning.newBuilder(options.getPartitionTypeOrDefault());
+      options.getPartitionExpirationMs().ifPresent(timePartitionBuilder::setExpirationMs);
+      options
+          .getPartitionRequireFilter()
+          .ifPresent(timePartitionBuilder::setRequirePartitionFilter);
+      options.getPartitionField().ifPresent(timePartitionBuilder::setField);
+      jobConfiguration.setTimePartitioning(timePartitionBuilder.build());
     }
   }
 
