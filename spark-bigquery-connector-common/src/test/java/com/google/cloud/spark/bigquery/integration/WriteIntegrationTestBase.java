@@ -1495,6 +1495,43 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
   }
 
   @Test
+  public void testAllowFieldRelaxation_requiredRecord() throws Exception {
+    assumeThat(writeMethod, equalTo(WriteMethod.INDIRECT));
+    IntegrationTestUtils.runQuery(
+        String.format(
+            "CREATE TABLE `%s.%s` (id INT64, rec STRUCT<name STRING> NOT NULL)",
+            testDataset, testTable));
+    StructType schema =
+        structType(
+            StructField.apply("id", DataTypes.LongType, true, Metadata.empty()),
+            StructField.apply(
+                "rec",
+                structType(StructField.apply("name", DataTypes.StringType, true, Metadata.empty())),
+                true,
+                Metadata.empty()));
+    Dataset<Row> df =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(1L, RowFactory.create("a")), RowFactory.create(2L, null)),
+            schema);
+
+    df.write()
+        .format("bigquery")
+        .mode(SaveMode.Append)
+        .option("dataset", testDataset.toString())
+        .option("table", testTable)
+        .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET)
+        .option("writeMethod", writeMethod.toString())
+        .option("allowFieldRelaxation", "true")
+        .save();
+
+    assertThat(testTableNumberOfRows()).isEqualTo(2);
+    Table table = bq.getTable(TableId.of(testDataset.toString(), testTable));
+    assertThat(table.getDefinition().getSchema().getFields().get("rec").getMode())
+        .isEqualTo(Mode.NULLABLE);
+  }
+
+  @Test
   public void testWriteToCmekManagedTable() throws Exception {
     String destinationTableKmsKeyName =
         Preconditions.checkNotNull(

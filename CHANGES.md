@@ -34,6 +34,9 @@
 * PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
   and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
   `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
+* PR #1579: With `allowFieldRelaxation`, indirect writes now relax `REQUIRED` RECORD columns
+  to `NULLABLE` when the DataFrame column is nullable, while preserving `REPEATED` modes for
+  both RECORD and scalar columns.
 * PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
   columns into Spark `MapType` values (including maps nested in structs and arrays) when
   `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.

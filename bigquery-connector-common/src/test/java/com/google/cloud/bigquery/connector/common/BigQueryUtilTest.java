@@ -1222,6 +1222,75 @@ public class BigQueryUtilTest {
   }
 
   @Test
+  public void testAdjustField_nullableRecord_allowRelaxation() {
+    Field field =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    field = field.toBuilder().setMode(Mode.NULLABLE).build();
+    Field existingField =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    existingField = existingField.toBuilder().setMode(Mode.REQUIRED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, true);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.NULLABLE);
+  }
+
+  @Test
+  public void testAdjustField_nullableRecord_dontAllowRelaxation() {
+    Field field =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    field = field.toBuilder().setMode(Mode.NULLABLE).build();
+    Field existingField =
+        Field.of(
+            "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING));
+    existingField = existingField.toBuilder().setMode(Mode.REQUIRED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, false);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.REQUIRED);
+  }
+
+  @Test
+  public void testAdjustField_repeatedRecord_allowRelaxation() {
+    Field field =
+        Field.newBuilder(
+                "record", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING))
+            .setMode(Mode.NULLABLE)
+            .build();
+    Field existingField = field.toBuilder().setMode(Mode.REPEATED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, true);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.REPEATED);
+  }
+
+  @Test
+  public void testAdjustField_repeatedScalar_allowRelaxation() {
+    Field field = Field.newBuilder("f", LegacySQLTypeName.STRING).setMode(Mode.NULLABLE).build();
+    Field existingField = field.toBuilder().setMode(Mode.REPEATED).build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, true);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.REPEATED);
+  }
+
+  @Test
+  public void testAdjustField_nestedRequiredRecord_allowRelaxation() {
+    Field nested =
+        Field.newBuilder(
+                "nested", LegacySQLTypeName.RECORD, Field.of("subfield", LegacySQLTypeName.STRING))
+            .setMode(Mode.NULLABLE)
+            .build();
+    Field field =
+        Field.newBuilder("outer", LegacySQLTypeName.RECORD, nested).setMode(Mode.REPEATED).build();
+    Field existingField =
+        Field.newBuilder(
+                "outer",
+                LegacySQLTypeName.RECORD,
+                nested.toBuilder().setMode(Mode.REQUIRED).build())
+            .setMode(Mode.REPEATED)
+            .build();
+    Field adjustedField = BigQueryUtil.adjustField(field, existingField, true);
+    assertThat(adjustedField.getMode()).isEqualTo(Mode.REPEATED);
+    assertThat(adjustedField.getSubFields().get("nested").getMode()).isEqualTo(Mode.NULLABLE);
+  }
+
+  @Test
   public void testAdjustField_numeric_to_bigNumeric() {
     Field field = Field.of("f", LegacySQLTypeName.NUMERIC);
     field = field.toBuilder().setMode(Mode.NULLABLE).build();

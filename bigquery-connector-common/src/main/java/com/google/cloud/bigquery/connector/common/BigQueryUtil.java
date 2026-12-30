@@ -1032,7 +1032,7 @@ public class BigQueryUtil {
       return field;
     }
     Mode fieldMode = existingField.getMode() != null ? existingField.getMode() : NULLABLE;
-    if (allowFieldRelaxation && field.getMode() == NULLABLE) {
+    if (allowFieldRelaxation && fieldMode == Mode.REQUIRED && field.getMode() == NULLABLE) {
       fieldMode = NULLABLE;
     }
 
@@ -1053,7 +1053,11 @@ public class BigQueryUtil {
                               existingSubFieldsMap.get(subField.getName()),
                               allowFieldRelaxation))
                   .collect(Collectors.toList()));
-      return existingField.toBuilder().setType(LegacySQLTypeName.RECORD, adjustedSubFields).build();
+      return existingField
+          .toBuilder()
+          .setType(LegacySQLTypeName.RECORD, adjustedSubFields)
+          .setMode(fieldMode)
+          .build();
     }
     // no adjustment
     return existingField.toBuilder().setMode(fieldMode).build();
