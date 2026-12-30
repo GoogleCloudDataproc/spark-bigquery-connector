@@ -28,6 +28,7 @@ import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.BigQuery;
+import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.Clustering;
 import com.google.cloud.bigquery.EncryptionConfiguration;
@@ -658,6 +659,88 @@ public class BigQueryClientTest {
             /* applyDestinationTableLayoutOptions= */ true);
     verify(createNeverBq, never()).create(any(TableInfo.class));
     assertThat(captureLoadJobConfiguration(createNeverBq).getRangePartitioning()).isNotNull();
+
+    BigQuery noSchemaBq = mockLoadBigQuery();
+    when(noSchemaBq.getTable(TABLE_ID)).thenReturn(null);
+    loadParquet(
+        noSchemaBq,
+        loadDataOptions("range_key", null, range(0, 100, 10), null, true),
+        Optional.empty(),
+        TABLE_ID,
+        true);
+    verify(noSchemaBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(noSchemaBq).getRangePartitioning()).isNotNull();
+
+    BigQuery filterFalseBq = mockLoadBigQuery();
+    when(filterFalseBq.getTable(TABLE_ID)).thenReturn(null);
+    loadParquet(
+        filterFalseBq,
+        loadDataOptions("range_key", null, range(0, 100, 10), null, false),
+        Optional.of(SCHEMA),
+        TABLE_ID,
+        true);
+    verify(filterFalseBq, never()).create(any(TableInfo.class));
+    assertThat(captureLoadJobConfiguration(filterFalseBq).getRangePartitioning()).isNotNull();
+  }
+
+  @Test
+  public void loadDataIntoTable_handlesPreCreationConflictAndPropagatesOtherErrors()
+      throws InterruptedException {
+    LoadDataOptions options = loadDataOptions("range_key", null, range(0, 100, 10), null, true);
+
+    BigQuery conflictBq = mockLoadBigQuery();
+    when(conflictBq.getTable(TABLE_ID)).thenReturn(null);
+    when(conflictBq.create(any(TableInfo.class)))
+        .thenThrow(new BigQueryException(409, "Already Exists"));
+    loadParquet(conflictBq, options, Optional.of(SCHEMA), TABLE_ID, true);
+    assertThat(captureLoadJobConfiguration(conflictBq).getRangePartitioning()).isNotNull();
+
+    BigQuery forbiddenBq = mockLoadBigQuery();
+    when(forbiddenBq.getTable(TABLE_ID)).thenReturn(null);
+    when(forbiddenBq.create(any(TableInfo.class)))
+        .thenThrow(new BigQueryException(403, "Access Denied"));
+    BigQueryException exception =
+        assertThrows(
+            BigQueryException.class,
+            () -> loadParquet(forbiddenBq, options, Optional.of(SCHEMA), TABLE_ID, true));
+    assertThat(exception.getCode()).isEqualTo(403);
+    verify(forbiddenBq, never()).create(any(JobInfo.class));
+  }
+
+  @Test
+  public void loadDataIntoTable_configuresTimePartitioningAndRejectsUnfieldedRange()
+      throws InterruptedException {
+    BigQuery timeBq = mockLoadBigQuery();
+    loadParquet(
+        timeBq,
+        loadDataOptions("event_ts", TimePartitioning.Type.HOUR, null, 86_400_000L, true),
+        Optional.of(SCHEMA),
+        TABLE_ID,
+        true);
+    verify(timeBq, never()).create(any(TableInfo.class));
+    LoadJobConfiguration timeConfig = captureLoadJobConfiguration(timeBq);
+    assertThat(timeConfig.getTimePartitioning())
+        .isEqualTo(
+            TimePartitioning.newBuilder(TimePartitioning.Type.HOUR)
+                .setField("event_ts")
+                .setExpirationMs(86_400_000L)
+                .setRequirePartitionFilter(true)
+                .build());
+    assertThat(timeConfig.getRangePartitioning()).isNull();
+
+    BigQuery missingFieldBq = mockLoadBigQuery();
+    IllegalArgumentException exception =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                loadParquet(
+                    missingFieldBq,
+                    loadDataOptions(null, null, range(0, 100, 10), null, null),
+                    Optional.of(SCHEMA),
+                    TABLE_ID,
+                    true));
+    assertThat(exception).hasMessageThat().contains("partitionField");
+    verify(missingFieldBq, never()).create(any(JobInfo.class));
   }
 
   @Test
@@ -789,6 +872,28 @@ public class BigQueryClientTest {
             IllegalArgumentException.class,
             () -> client.createTempTableAfterValidatingDestination(SCHEMA, emptyOptions()));
     assertThat(missingException).hasMessageThat().contains("no longer exists");
+    IllegalArgumentException directMissingException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(TEMP_TABLE_ID, TABLE_ID));
+    assertThat(directMissingException).hasMessageThat().contains("no longer exists");
+
+    Table ingestionTimeTable =
+        mockTableWithDefinition(
+            StandardTableDefinition.newBuilder()
+                .setSchema(SCHEMA)
+                .setTimePartitioning(TimePartitioning.newBuilder(TimePartitioning.Type.DAY).build())
+                .build());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(ingestionTimeTable);
+    IllegalArgumentException directIngestionException =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client.overwriteDestinationWithTemporaryDynamicPartitons(TEMP_TABLE_ID, TABLE_ID));
+    assertThat(directIngestionException)
+        .hasMessageThat()
+        .contains("does not support ingestion-time partitioned destination table");
 
     Table unpartitionedTable = mockTableWithDefinition(StandardTableDefinition.of(SCHEMA));
     when(bigQuery.getTable(TABLE_ID)).thenReturn(unpartitionedTable);
@@ -834,6 +939,23 @@ public class BigQueryClientTest {
 
     assertThat(queryJobs).hasSize(1);
     assertThat(queryJobs.get(0).getQuery()).contains("WHEN NOT MATCHED BY SOURCE THEN DELETE");
+  }
+
+  private void loadParquet(
+      BigQuery bigQuery,
+      LoadDataOptions options,
+      Optional<Schema> schema,
+      TableId destinationTableId,
+      boolean applyDestinationTableLayoutOptions) {
+    client(bigQuery, Optional.empty(), Optional.empty(), 15)
+        .loadDataIntoTable(
+            options,
+            ImmutableList.of("gs://bucket/data.parquet"),
+            FormatOptions.parquet(),
+            JobInfo.WriteDisposition.WRITE_TRUNCATE,
+            schema,
+            destinationTableId,
+            applyDestinationTableLayoutOptions);
   }
 
   private BigQuery mockLoadBigQuery() throws InterruptedException {

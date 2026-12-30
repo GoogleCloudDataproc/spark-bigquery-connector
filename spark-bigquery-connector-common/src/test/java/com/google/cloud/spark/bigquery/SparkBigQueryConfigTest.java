@@ -323,6 +323,16 @@ public class SparkBigQueryConfigTest {
                   + "configured together");
     }
 
+    // Valid: no range options, or all range options together with partitionField.
+    configWithExtraOptions(ImmutableMap.of()).validateRangePartitioningOptions();
+    configWithExtraOptions(
+            ImmutableMap.of(
+                "partitionField", "range_key",
+                "partitionRangeStart", "1",
+                "partitionRangeEnd", "20",
+                "partitionRangeInterval", "2"))
+        .validateRangePartitioningOptions();
+
     SparkBigQueryConfig missingFieldConfig =
         configWithExtraOptions(
             ImmutableMap.of(
