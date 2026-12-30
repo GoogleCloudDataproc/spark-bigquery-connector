@@ -1758,8 +1758,8 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
     return writeAndLoadDatasetOverwriteDynamicPartition(df, isPartitioned, Collections.emptyMap());
   }
 
-  protected Dataset<Row> writeAndLoadDatasetOverwriteDynamicPartition(
-      Dataset<Row> df, boolean isPartitioned, Map<String, String> writeOptions) {
+  protected void writeDatasetOverwriteDynamicPartition(
+      Dataset<Row> df, Map<String, String> writeOptions) {
     DataFrameWriter<Row> writer =
         df.write()
             .format("bigquery")
@@ -1773,6 +1773,11 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
             .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET);
     writeOptions.forEach(writer::option);
     writer.save();
+  }
+
+  protected Dataset<Row> writeAndLoadDatasetOverwriteDynamicPartition(
+      Dataset<Row> df, boolean isPartitioned, Map<String, String> writeOptions) {
+    writeDatasetOverwriteDynamicPartition(df, writeOptions);
 
     if (isPartitioned) {
       IntegrationTestUtils.runQuery(
@@ -1791,50 +1796,22 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
 
   @Test
   public void testOverwriteDynamicPartition_partitionTimestampByHour() {
-    String orderId = "order_id";
-    String orderDateTime = "order_date_time";
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    IntegrationTestUtils.runQuery(
-        String.format(
-            "CREATE TABLE `%s.%s` (%s INTEGER, %s TIMESTAMP) "
-                + "PARTITION BY timestamp_trunc(order_date_time, HOUR) OPTIONS (require_partition_filter = true) "
-                + "AS SELECT * FROM UNNEST([(1, TIMESTAMP '2023-09-28 1:00:00 UTC'), "
-                + "(2, TIMESTAMP '2023-09-28 10:00:00 UTC'), (3, TIMESTAMP '2023-09-28 10:30:00 UTC')]) ",
-            testDataset, testTable, orderId, orderDateTime));
-
-    Dataset<Row> df =
-        spark.createDataFrame(
-            Arrays.asList(
-                RowFactory.create(10, Timestamp.valueOf("2023-09-28 10:15:00")),
-                RowFactory.create(20, Timestamp.valueOf("2023-09-30 12:00:00"))),
-            structType(
-                StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
-                StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
-
-    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true);
-    assertThat(result.count()).isEqualTo(3);
-    List<Row> rows = result.collectAsList();
-    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
-
-    Row row1 = rows.get(0);
-    Row row2 = rows.get(1);
-    Row row3 = rows.get(2);
-
-    assertThat(row1.getLong(row1.fieldIndex(orderId))).isEqualTo(1);
-    assertThat(row1.getTimestamp(row1.fieldIndex(orderDateTime)))
-        .isEqualTo(Timestamp.valueOf("2023-09-28 1:00:00"));
-
-    assertThat(row2.getLong(row2.fieldIndex(orderId))).isEqualTo(10);
-    assertThat(row2.getTimestamp(row2.fieldIndex(orderDateTime)))
-        .isEqualTo(Timestamp.valueOf("2023-09-28 10:15:00"));
-
-    assertThat(row3.getLong(row3.fieldIndex(orderId))).isEqualTo(20);
-    assertThat(row3.getTimestamp(row3.fieldIndex(orderDateTime)))
-        .isEqualTo(Timestamp.valueOf("2023-09-30 12:00:00"));
+    runOverwriteDynamicPartitionTimestampByHour(Collections.emptyMap());
   }
 
   @Test
   public void testOverwriteDynamicPartition_partitionTimestampByHourWithLayoutOptions() {
+    runOverwriteDynamicPartitionTimestampByHour(
+        ImmutableMap.of(
+            "partitionField",
+            "order_date_time",
+            "partitionType",
+            TimePartitioning.Type.HOUR.toString(),
+            "partitionRequireFilter",
+            "true"));
+  }
+
+  private void runOverwriteDynamicPartitionTimestampByHour(Map<String, String> writeOptions) {
     String orderId = "order_id";
     String orderDateTime = "order_date_time";
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
@@ -1855,17 +1832,7 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
                 StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
 
-    Dataset<Row> result =
-        writeAndLoadDatasetOverwriteDynamicPartition(
-            df,
-            true,
-            ImmutableMap.of(
-                "partitionField",
-                orderDateTime,
-                "partitionType",
-                TimePartitioning.Type.HOUR.toString(),
-                "partitionRequireFilter",
-                "true"));
+    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true, writeOptions);
     assertThat(result.count()).isEqualTo(3);
     List<Row> rows = result.collectAsList();
     rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
@@ -1916,20 +1883,7 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 RowFactory.create(2, Timestamp.valueOf("2023-09-29 10:00:00")),
                 RowFactory.create(3, Timestamp.valueOf("2023-09-29 17:00:00"))),
             schema);
-    DataFrameWriter<Row> firstWriter =
-        firstDf
-            .write()
-            .format("bigquery")
-            .mode(SaveMode.Overwrite)
-            .option("dataset", testDataset.toString())
-            .option("table", testTable)
-            .option("writeMethod", writeMethod.toString())
-            .option(
-                "spark.sql.sources.partitionOverwriteMode",
-                PartitionOverwriteMode.DYNAMIC.toString())
-            .option("temporaryGcsBucket", TestConstants.TEMPORARY_GCS_BUCKET);
-    writeOptions.forEach(firstWriter::option);
-    firstWriter.save();
+    writeDatasetOverwriteDynamicPartition(firstDf, writeOptions);
 
     Dataset<Row> secondDf =
         spark.createDataFrame(
@@ -2467,57 +2421,25 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
 
   @Test
   public void testOverwriteDynamicPartition_rangePartitioned() {
-    String orderId = "order_id";
-    String orderCount = "order_count";
-    TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-    IntegrationTestUtils.runQuery(
-        String.format(
-            "CREATE TABLE `%s.%s` (%s INTEGER, %s INTEGER) "
-                + "PARTITION BY RANGE_BUCKET(order_id, GENERATE_ARRAY(1, 100, 10)) OPTIONS (require_partition_filter = true)"
-                + "AS SELECT * FROM UNNEST([(1, 1000), "
-                + "(8, 1005), ( 21, 1010), (83, 1020)])",
-            testDataset, testTable, orderId, orderCount));
-
-    Dataset<Row> df =
-        spark.createDataFrame(
-            Arrays.asList(
-                RowFactory.create(4, 2000),
-                RowFactory.create(20, 2050),
-                RowFactory.create(85, 3000),
-                RowFactory.create(90, 3050)),
-            structType(
-                StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
-                StructField.apply(orderCount, DataTypes.IntegerType, true, Metadata.empty())));
-
-    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true);
-    assertThat(result.count()).isEqualTo(5);
-    List<Row> rows = result.collectAsList();
-    rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));
-
-    Row row1 = rows.get(0);
-    Row row2 = rows.get(1);
-    Row row3 = rows.get(2);
-    Row row4 = rows.get(3);
-    Row row5 = rows.get(4);
-
-    assertThat(row1.getLong(row1.fieldIndex(orderId))).isEqualTo(4);
-    assertThat(row1.getLong(row1.fieldIndex(orderCount))).isEqualTo(2000);
-
-    assertThat(row2.getLong(row2.fieldIndex(orderId))).isEqualTo(20);
-    assertThat(row2.getLong(row2.fieldIndex(orderCount))).isEqualTo(2050);
-
-    assertThat(row3.getLong(row3.fieldIndex(orderId))).isEqualTo(21);
-    assertThat(row3.getLong(row3.fieldIndex(orderCount))).isEqualTo(1010);
-
-    assertThat(row4.getLong(row4.fieldIndex(orderId))).isEqualTo(85);
-    assertThat(row4.getLong(row4.fieldIndex(orderCount))).isEqualTo(3000);
-
-    assertThat(row5.getLong(row5.fieldIndex(orderId))).isEqualTo(90);
-    assertThat(row5.getLong(row5.fieldIndex(orderCount))).isEqualTo(3050);
+    runOverwriteDynamicPartitionRangePartitioned("", Collections.emptyMap());
   }
 
   @Test
   public void testOverwriteDynamicPartition_rangePartitionedWithLayoutOptions() {
+    runOverwriteDynamicPartitionRangePartitioned(
+        "CLUSTER BY order_count ",
+        ImmutableMap.<String, String>builder()
+            .put("partitionField", "order_id")
+            .put("partitionRangeStart", "1")
+            .put("partitionRangeEnd", "100")
+            .put("partitionRangeInterval", "10")
+            .put("partitionRequireFilter", "true")
+            .put("clusteredFields", "order_count")
+            .build());
+  }
+
+  private void runOverwriteDynamicPartitionRangePartitioned(
+      String clusterByClause, Map<String, String> writeOptions) {
     String orderId = "order_id";
     String orderCount = "order_count";
     TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
@@ -2525,10 +2447,10 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
         String.format(
             "CREATE TABLE `%s.%s` (%s INTEGER, %s INTEGER) "
                 + "PARTITION BY RANGE_BUCKET(order_id, GENERATE_ARRAY(1, 100, 10)) "
-                + "CLUSTER BY order_count OPTIONS (require_partition_filter = true) "
+                + "%sOPTIONS (require_partition_filter = true) "
                 + "AS SELECT * FROM UNNEST([(1, 1000), "
                 + "(8, 1005), ( 21, 1010), (83, 1020)])",
-            testDataset, testTable, orderId, orderCount));
+            testDataset, testTable, orderId, orderCount, clusterByClause));
 
     Dataset<Row> df =
         spark.createDataFrame(
@@ -2541,18 +2463,7 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
                 StructField.apply(orderCount, DataTypes.IntegerType, true, Metadata.empty())));
 
-    Dataset<Row> result =
-        writeAndLoadDatasetOverwriteDynamicPartition(
-            df,
-            true,
-            ImmutableMap.<String, String>builder()
-                .put("partitionField", orderId)
-                .put("partitionRangeStart", "1")
-                .put("partitionRangeEnd", "100")
-                .put("partitionRangeInterval", "10")
-                .put("partitionRequireFilter", "true")
-                .put("clusteredFields", orderCount)
-                .build());
+    Dataset<Row> result = writeAndLoadDatasetOverwriteDynamicPartition(df, true, writeOptions);
     assertThat(result.count()).isEqualTo(5);
     List<Row> rows = result.collectAsList();
     rows.sort(Comparator.comparing(row -> row.getLong(row.fieldIndex(orderId))));

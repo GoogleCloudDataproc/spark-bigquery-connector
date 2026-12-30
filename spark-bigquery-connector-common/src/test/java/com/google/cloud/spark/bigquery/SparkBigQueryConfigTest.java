@@ -302,7 +302,7 @@ public class SparkBigQueryConfigTest {
   }
 
   @Test
-  public void testValidateRangePartitioningOptions_incompleteRangePartitioning() {
+  public void testValidateRangePartitioningOptions_rejectsIncompleteOrUnfieldedOptions() {
     ImmutableList<ImmutableMap<String, String>> incompleteRangeOptions =
         ImmutableList.of(
             ImmutableMap.of("partitionRangeStart", "1"),
@@ -313,59 +313,45 @@ public class SparkBigQueryConfigTest {
             ImmutableMap.of("partitionRangeEnd", "20", "partitionRangeInterval", "2"));
 
     for (ImmutableMap<String, String> rangeOptions : incompleteRangeOptions) {
-      Map<String, String> options = new HashMap<>(defaultOptions);
-      options.putAll(rangeOptions);
-
-      SparkBigQueryConfig config =
-          SparkBigQueryConfig.from(
-              options,
-              defaultGlobalOptions,
-              new Configuration(),
-              ImmutableMap.of(),
-              DEFAULT_PARALLELISM,
-              new SQLConf(),
-              SPARK_VERSION,
-              Optional.empty(), /* tableIsMandatory */
-              true);
-
+      SparkBigQueryConfig config = configWithExtraOptions(rangeOptions);
       IllegalArgumentException exception =
           assertThrows(IllegalArgumentException.class, config::validateRangePartitioningOptions);
-
       assertThat(exception)
           .hasMessageThat()
           .contains(
               "partitionRangeStart, partitionRangeEnd, and partitionRangeInterval must be "
                   + "configured together");
     }
-  }
 
-  @Test
-  public void testValidateRangePartitioningOptions_rangePartitioningRequiresField() {
-    Map<String, String> options = new HashMap<>(defaultOptions);
-    options.put("partitionRangeStart", "1");
-    options.put("partitionRangeEnd", "20");
-    options.put("partitionRangeInterval", "2");
-
-    SparkBigQueryConfig config =
-        SparkBigQueryConfig.from(
-            options,
-            defaultGlobalOptions,
-            new Configuration(),
-            ImmutableMap.of(),
-            DEFAULT_PARALLELISM,
-            new SQLConf(),
-            SPARK_VERSION,
-            Optional.empty(), /* tableIsMandatory */
-            true);
-
-    IllegalArgumentException exception =
-        assertThrows(IllegalArgumentException.class, config::validateRangePartitioningOptions);
-
-    assertThat(exception)
+    SparkBigQueryConfig missingFieldConfig =
+        configWithExtraOptions(
+            ImmutableMap.of(
+                "partitionRangeStart", "1",
+                "partitionRangeEnd", "20",
+                "partitionRangeInterval", "2"));
+    IllegalArgumentException missingFieldException =
+        assertThrows(
+            IllegalArgumentException.class, missingFieldConfig::validateRangePartitioningOptions);
+    assertThat(missingFieldException)
         .hasMessageThat()
         .contains(
             "partitionField must be configured together with partitionRangeStart, "
                 + "partitionRangeEnd, and partitionRangeInterval");
+  }
+
+  private SparkBigQueryConfig configWithExtraOptions(Map<String, String> extraOptions) {
+    Map<String, String> options = new HashMap<>(defaultOptions);
+    options.putAll(extraOptions);
+    return SparkBigQueryConfig.from(
+        options,
+        defaultGlobalOptions,
+        new Configuration(),
+        ImmutableMap.of(),
+        DEFAULT_PARALLELISM,
+        new SQLConf(),
+        SPARK_VERSION,
+        Optional.empty(), /* tableIsMandatory */
+        true);
   }
 
   @Test
