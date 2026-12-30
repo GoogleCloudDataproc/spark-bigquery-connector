@@ -101,6 +101,7 @@ public class BigQueryIndirectDataSourceWriterContext implements DataSourceWriter
       throw new IllegalArgumentException(
           "CDC is only supported when writeMethod is DIRECT and writeAtLeastOnce is true.");
     }
+    config.validateRangePartitioningOptions();
   }
 
   @Override

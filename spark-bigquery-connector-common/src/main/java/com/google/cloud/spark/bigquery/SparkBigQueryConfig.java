@@ -585,22 +585,6 @@ public class SparkBigQueryConfig
     config.partitionRangeInterval =
         getOption(options, "partitionRangeInterval").transform(Long::parseLong);
     config.partitionField = getOption(options, "partitionField");
-    boolean hasAnyPartitionRangeOption =
-        config.partitionRangeStart.isPresent()
-            || config.partitionRangeEnd.isPresent()
-            || config.partitionRangeInterval.isPresent();
-    boolean hasAllPartitionRangeOptions =
-        config.partitionRangeStart.isPresent()
-            && config.partitionRangeEnd.isPresent()
-            && config.partitionRangeInterval.isPresent();
-    Preconditions.checkArgument(
-        !hasAnyPartitionRangeOption || hasAllPartitionRangeOptions,
-        "partitionRangeStart, partitionRangeEnd, and partitionRangeInterval must be configured "
-            + "together");
-    Preconditions.checkArgument(
-        !hasAnyPartitionRangeOption || config.partitionField.isPresent(),
-        "partitionField must be configured together with partitionRangeStart, partitionRangeEnd, "
-            + "and partitionRangeInterval");
     if (overrideTableId.isPresent()) {
       config.tableId = overrideTableId.get();
     } else {
@@ -1915,6 +1899,26 @@ public class SparkBigQueryConfig
 
   public Optional<TimePartitioning.Type> getPartitionType() {
     return partitionType.toJavaUtil();
+  }
+
+  /** Validates that integer-range partitioning options are complete for indirect writes. */
+  public void validateRangePartitioningOptions() {
+    boolean hasAnyPartitionRangeOption =
+        partitionRangeStart.isPresent()
+            || partitionRangeEnd.isPresent()
+            || partitionRangeInterval.isPresent();
+    boolean hasAllPartitionRangeOptions =
+        partitionRangeStart.isPresent()
+            && partitionRangeEnd.isPresent()
+            && partitionRangeInterval.isPresent();
+    Preconditions.checkArgument(
+        !hasAnyPartitionRangeOption || hasAllPartitionRangeOptions,
+        "partitionRangeStart, partitionRangeEnd, and partitionRangeInterval must be configured "
+            + "together");
+    Preconditions.checkArgument(
+        !hasAnyPartitionRangeOption || partitionField.isPresent(),
+        "partitionField must be configured together with partitionRangeStart, partitionRangeEnd, "
+            + "and partitionRangeInterval");
   }
 
   public Optional<RangePartitioning.Range> getPartitionRange() {

@@ -113,6 +113,7 @@ public class BigQueryWriteHelper {
   }
 
   public void writeDataFrameToBigQuery() {
+    config.validateRangePartitioningOptions();
     // If the CreateDisposition is CREATE_NEVER, and the table does not exist,
     // there's no point in writing the data to GCS in the first place as it going
     // to file on the BigQuery side.
