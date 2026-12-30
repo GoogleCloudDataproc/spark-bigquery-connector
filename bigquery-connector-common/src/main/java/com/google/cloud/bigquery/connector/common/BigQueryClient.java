@@ -407,12 +407,12 @@ public class BigQueryClient {
     boolean hasTimeSpecificOptions =
         requestedOptions.getPartitionType().isPresent()
             || requestedOptions.getPartitionExpirationMs().isPresent();
-    Preconditions.checkArgument(
-        !requestedPartitionRange.isPresent() || !hasTimeSpecificOptions,
-        "Destination table layout is incompatible with dynamic overwrite: range partitioning "
-            + "options cannot be combined with time partitioning options");
-
     if (requestedPartitionRange.isPresent()) {
+      if (hasTimeSpecificOptions) {
+        log.warn(
+            "Ignoring time partitioning options (partitionType/partitionExpirationMs) because "
+                + "range partitioning options are configured");
+      }
       validateRangePartitioning(
           standardDefinition, requestedPartitionField, requestedPartitionRange.get());
     } else if (requestedPartitionField.isPresent() || hasTimeSpecificOptions) {
@@ -1514,10 +1514,12 @@ public class BigQueryClient {
       LoadDataOptions options, LoadJobConfiguration.Builder jobConfiguration) {
     Optional<RangePartitioning.Range> partitionRange = options.getPartitionRange();
     if (partitionRange.isPresent()) {
-      Preconditions.checkArgument(
-          !options.getPartitionType().isPresent()
-              && !options.getPartitionExpirationMs().isPresent(),
-          "Range partitioning options cannot be combined with time partitioning options");
+      if (options.getPartitionType().isPresent()
+          || options.getPartitionExpirationMs().isPresent()) {
+        log.warn(
+            "Ignoring time partitioning options (partitionType/partitionExpirationMs) because "
+                + "range partitioning options are configured");
+      }
       String partitionField =
           options
               .getPartitionField()

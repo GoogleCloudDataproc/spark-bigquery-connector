@@ -610,6 +610,29 @@ public class BigQueryClientTest {
   }
 
   @Test
+  public void configureDestinationTablePartitioning_ignoresTimeOptionsWithRangePartitioning() {
+    LoadDataOptions options =
+        loadDataOptions(
+            "range_key",
+            TimePartitioning.Type.DAY,
+            TimePartitioning.Type.DAY,
+            range(0, 100, 10),
+            86_400_000L,
+            true);
+    LoadJobConfiguration.Builder builder =
+        LoadJobConfiguration.newBuilder(
+            TABLE_ID, ImmutableList.of("gs://bucket/data.parquet"), FormatOptions.parquet());
+
+    BigQueryClient.configureDestinationTablePartitioning(options, builder);
+
+    LoadJobConfiguration configuration = builder.build();
+    assertThat(configuration.getRangePartitioning()).isNotNull();
+    assertThat(configuration.getRangePartitioning().getField()).isEqualTo("range_key");
+    assertThat(configuration.getRangePartitioning().getRange()).isEqualTo(range(0, 100, 10));
+    assertThat(configuration.getTimePartitioning()).isNull();
+  }
+
+  @Test
   public void rangePartitionRequireFilter_allowsExistingMismatchWithoutCreatingTable() {
     Table destination = mock(Table.class);
     when(destination.getDefinition())
@@ -809,7 +832,7 @@ public class BigQueryClientTest {
   }
 
   @Test
-  public void validateDestinationTableLayout_rejectsMixedTimeAndRangeOptions() {
+  public void validateDestinationTableLayout_ignoresTimeOptionsWhenRangePartitioningConfigured() {
     TableInfo destination =
         tableInfo(
             null,
@@ -819,10 +842,9 @@ public class BigQueryClientTest {
                 .build(),
             ImmutableList.of());
 
-    assertLayoutMismatch(
+    BigQueryClient.validateDestinationTableLayout(
         destination,
-        options("range_key", TimePartitioning.Type.DAY, range(0, 100, 10), null, null),
-        "range partitioning options cannot be combined with time partitioning options");
+        options("range_key", TimePartitioning.Type.DAY, range(0, 100, 10), 86_400_000L, null));
   }
 
   @Test
