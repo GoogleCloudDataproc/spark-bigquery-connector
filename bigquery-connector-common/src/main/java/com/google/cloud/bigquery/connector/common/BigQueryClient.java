@@ -1420,7 +1420,7 @@ public class BigQueryClient {
     }
   }
 
-  void prepareRangePartitionRequireFilterBeforeLoad(
+  private void prepareRangePartitionRequireFilterBeforeLoad(
       LoadDataOptions options,
       TableId destinationTableId,
       Optional<Schema> schema,
@@ -1518,7 +1518,7 @@ public class BigQueryClient {
     }
   }
 
-  static void configureDestinationTablePartitioning(
+  private static void configureDestinationTablePartitioning(
       LoadDataOptions options, LoadJobConfiguration.Builder jobConfiguration) {
     Optional<RangePartitioning.Range> partitionRange = options.getPartitionRange();
     if (partitionRange.isPresent()) {
