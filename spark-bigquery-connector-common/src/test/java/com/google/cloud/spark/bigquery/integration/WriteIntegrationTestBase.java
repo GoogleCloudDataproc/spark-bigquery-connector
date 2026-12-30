@@ -52,6 +52,7 @@ import com.google.cloud.spark.bigquery.integration.model.Link;
 import com.google.cloud.spark.bigquery.integration.model.Person;
 import com.google.cloud.spark.bigquery.integration.model.RangeData;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Streams;
 import com.google.inject.ProvisionException;
@@ -1932,17 +1933,19 @@ abstract class WriteIntegrationTestBase extends SparkBigQueryIntegrationTestBase
                 StructField.apply(orderId, DataTypes.IntegerType, true, Metadata.empty()),
                 StructField.apply(orderDateTime, DataTypes.TimestampType, true, Metadata.empty())));
 
-    assertThrows(
-        Exception.class,
-        () ->
-            writeAndLoadDatasetOverwriteDynamicPartition(
-                df,
-                false,
-                ImmutableMap.of(
-                    "partitionField",
-                    orderDateTime,
-                    "partitionType",
-                    TimePartitioning.Type.HOUR.toString())));
+    Exception exception =
+        assertThrows(
+            Exception.class,
+            () ->
+                writeAndLoadDatasetOverwriteDynamicPartition(
+                    df,
+                    false,
+                    ImmutableMap.of(
+                        "partitionField",
+                        orderDateTime,
+                        "partitionType",
+                        TimePartitioning.Type.HOUR.toString())));
+    assertThat(Throwables.getRootCause(exception)).hasMessageThat().contains("partitionType");
 
     Dataset<Row> existing =
         spark
