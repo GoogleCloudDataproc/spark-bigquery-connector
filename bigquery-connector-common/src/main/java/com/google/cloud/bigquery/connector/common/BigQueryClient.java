@@ -1311,9 +1311,8 @@ public class BigQueryClient {
       Optional<Schema> schema,
       TableId destinationTable,
       boolean applyDestinationTableLayoutOptions) {
-    Optional<Boolean> rangePartitionRequireFilterToApplyAfterLoad =
-        validateRangePartitionRequireFilterBeforeLoad(
-            options, destinationTable, applyDestinationTableLayoutOptions);
+    prepareRangePartitionRequireFilterBeforeLoad(
+        options, destinationTable, schema, applyDestinationTableLayoutOptions);
 
     LoadJobConfiguration.Builder jobConfiguration =
         jobConfigurationFactory
@@ -1376,12 +1375,6 @@ public class BigQueryClient {
                 finishedJob.getStatus().getError().getMessage()),
             finishedJob.getStatus().getError());
       } else {
-        // requirePartitionFilter is a table-level property for range-partitioned tables. The load
-        // API exposes it only through TimePartitioning, which must not accompany RangePartitioning.
-        rangePartitionRequireFilterToApplyAfterLoad.ifPresent(
-            requirePartitionFilter ->
-                applyRangePartitionRequireFilterAfterLoad(
-                    destinationTable, requirePartitionFilter));
         log.info(
             "Done loading to {}. jobId: {}",
             BigQueryUtil.friendlyTableName(options.getTableId()),
@@ -1419,38 +1412,102 @@ public class BigQueryClient {
     }
   }
 
-  Optional<Boolean> validateRangePartitionRequireFilterBeforeLoad(
+  void prepareRangePartitionRequireFilterBeforeLoad(
       LoadDataOptions options,
       TableId destinationTableId,
+      Optional<Schema> schema,
       boolean applyDestinationTableLayoutOptions) {
     if (!applyDestinationTableLayoutOptions
         || !options.getPartitionRange().isPresent()
         || !options.getPartitionRequireFilter().isPresent()) {
-      return Optional.empty();
+      return;
     }
 
     boolean requestedRequirePartitionFilter = options.getPartitionRequireFilter().get();
     TableInfo existingDestinationTable = getTable(destinationTableId);
-    if (existingDestinationTable == null) {
-      return Optional.of(requestedRequirePartitionFilter);
+    if (existingDestinationTable != null) {
+      TableDefinition destinationDefinition = existingDestinationTable.getDefinition();
+      if (destinationDefinition instanceof StandardTableDefinition
+          && ((StandardTableDefinition) destinationDefinition).getRangePartitioning() != null) {
+        boolean existingRequirePartitionFilter =
+            Boolean.TRUE.equals(existingDestinationTable.getRequirePartitionFilter());
+        if (requestedRequirePartitionFilter != existingRequirePartitionFilter) {
+          log.warn(
+              "Requested partitionRequireFilter={} does not match existing destination table {} "
+                  + "(partitionRequireFilter={}); leaving existing table setting unchanged",
+              requestedRequirePartitionFilter,
+              fullTableName(destinationTableId),
+              existingRequirePartitionFilter);
+        }
+      } else {
+        log.warn(
+            "Existing destination table {} is not range-partitioned; skipping "
+                + "partitionRequireFilter pre-creation",
+            fullTableName(destinationTableId));
+      }
+      return;
     }
 
-    TableDefinition destinationDefinition = existingDestinationTable.getDefinition();
-    Preconditions.checkArgument(
-        destinationDefinition instanceof StandardTableDefinition
-            && ((StandardTableDefinition) destinationDefinition).getRangePartitioning() != null,
-        "Cannot set partitionRequireFilter because existing destination table %s is not "
-            + "range-partitioned",
-        fullTableName(destinationTableId));
-    boolean existingRequirePartitionFilter =
-        Boolean.TRUE.equals(existingDestinationTable.getRequirePartitionFilter());
-    Preconditions.checkArgument(
-        requestedRequirePartitionFilter == existingRequirePartitionFilter,
-        "Destination table layout is incompatible: requested partitionRequireFilter=%s, but the "
-            + "existing destination has partitionRequireFilter=%s",
-        requestedRequirePartitionFilter,
-        existingRequirePartitionFilter);
-    return Optional.empty();
+    if (!requestedRequirePartitionFilter) {
+      return;
+    }
+
+    JobInfo.CreateDisposition effectiveCreateDisposition =
+        options.getCreateDisposition().orElse(JobInfo.CreateDisposition.CREATE_IF_NEEDED);
+    if (effectiveCreateDisposition != JobInfo.CreateDisposition.CREATE_IF_NEEDED) {
+      return;
+    }
+
+    if (!schema.isPresent()) {
+      log.warn(
+          "Cannot pre-create range-partitioned table {} with partitionRequireFilter=true because "
+              + "no schema was provided; proceeding with load job",
+          fullTableName(destinationTableId));
+      return;
+    }
+
+    String partitionField =
+        options
+            .getPartitionField()
+            .orElseThrow(
+                () ->
+                    new IllegalArgumentException(
+                        "partitionField must be configured with range partitioning options"));
+    StandardTableDefinition.Builder tableDefinitionBuilder =
+        StandardTableDefinition.newBuilder()
+            .setSchema(schema.get())
+            .setRangePartitioning(
+                RangePartitioning.newBuilder()
+                    .setField(partitionField)
+                    .setRange(options.getPartitionRange().get())
+                    .build());
+    options
+        .getClusteredFields()
+        .ifPresent(
+            clusteredFields ->
+                tableDefinitionBuilder.setClustering(
+                    Clustering.newBuilder().setFields(clusteredFields).build()));
+    TableInfo.Builder tableInfoBuilder =
+        TableInfo.newBuilder(destinationTableId, tableDefinitionBuilder.build())
+            .setRequirePartitionFilter(true);
+    options
+        .getKmsKeyName()
+        .ifPresent(
+            kmsKeyName ->
+                tableInfoBuilder.setEncryptionConfiguration(
+                    EncryptionConfiguration.newBuilder().setKmsKeyName(kmsKeyName).build()));
+    try {
+      bigQuery.create(tableInfoBuilder.build());
+    } catch (BigQueryException e) {
+      if (e.getCode() == 409) {
+        log.warn(
+            "Range-partitioned table {} was created concurrently before load; proceeding with "
+                + "load job",
+            fullTableName(destinationTableId));
+      } else {
+        throw e;
+      }
+    }
   }
 
   static void configureDestinationTablePartitioning(
@@ -1482,29 +1539,6 @@ public class BigQueryClient {
           .ifPresent(timePartitionBuilder::setRequirePartitionFilter);
       options.getPartitionField().ifPresent(timePartitionBuilder::setField);
       jobConfiguration.setTimePartitioning(timePartitionBuilder.build());
-    }
-  }
-
-  private void applyRangePartitionRequireFilterAfterLoad(
-      TableId destinationTableId, boolean requirePartitionFilter) {
-    TableInfo destinationTable = getTable(destinationTableId);
-    String errorMessage =
-        String.format(
-            "Cannot set partitionRequireFilter because destination table %s is not range-partitioned",
-            fullTableName(destinationTableId));
-    if (destinationTable == null) {
-      throw new IllegalStateException(errorMessage);
-    }
-    TableDefinition destinationDefinition = destinationTable.getDefinition();
-    Preconditions.checkState(
-        destinationDefinition instanceof StandardTableDefinition
-            && ((StandardTableDefinition) destinationDefinition).getRangePartitioning() != null,
-        errorMessage);
-
-    if (requirePartitionFilter
-        != Boolean.TRUE.equals(destinationTable.getRequirePartitionFilter())) {
-      update(
-          destinationTable.toBuilder().setRequirePartitionFilter(requirePartitionFilter).build());
     }
   }
 

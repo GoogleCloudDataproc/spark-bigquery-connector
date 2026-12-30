@@ -32,6 +32,7 @@ import com.google.cloud.NoCredentials;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.Clustering;
+import com.google.cloud.bigquery.EncryptionConfiguration;
 import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.FormatOptions;
 import com.google.cloud.bigquery.Job;
@@ -67,6 +68,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 public class BigQueryClientTest {
 
@@ -608,69 +610,91 @@ public class BigQueryClientTest {
   }
 
   @Test
-  public void rangePartitionRequireFilter_rejectsExistingMismatchBeforeLoad() {
-    TableInfo destination =
-        tableInfo(
+  public void rangePartitionRequireFilter_allowsExistingMismatchWithoutCreatingTable() {
+    Table destination = mock(Table.class);
+    when(destination.getDefinition())
+        .thenReturn(
+            StandardTableDefinition.newBuilder()
+                .setSchema(SCHEMA)
+                .setRangePartitioning(
+                    RangePartitioning.newBuilder()
+                        .setField("range_key")
+                        .setRange(range(0, 100, 10))
+                        .build())
+                .build());
+    when(destination.getRequirePartitionFilter()).thenReturn(null);
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(destination);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+    LoadDataOptions options =
+        loadDataOptions(
+            "range_key", null, TimePartitioning.Type.DAY, range(0, 100, 10), null, true);
+
+    client.prepareRangePartitionRequireFilterBeforeLoad(
+        options, TABLE_ID, Optional.of(SCHEMA), true);
+
+    verify(bigQuery).getTable(TABLE_ID);
+    verify(bigQuery, never()).create(any(TableInfo.class));
+  }
+
+  @Test
+  public void rangePartitionRequireFilter_doesNotCreateWhenCreateDispositionIsNever() {
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(null);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+    LoadDataOptions options =
+        loadDataOptions(
+            "range_key", null, TimePartitioning.Type.DAY, range(0, 100, 10), null, true);
+    when(options.getCreateDisposition())
+        .thenReturn(Optional.of(JobInfo.CreateDisposition.CREATE_NEVER));
+
+    client.prepareRangePartitionRequireFilterBeforeLoad(
+        options, TABLE_ID, Optional.of(SCHEMA), true);
+
+    verify(bigQuery).getTable(TABLE_ID);
+    verify(bigQuery, never()).create(any(TableInfo.class));
+  }
+
+  @Test
+  public void rangePartitionRequireFilter_preCreatesRangePartitionedTableBeforeLoad() {
+    BigQuery bigQuery = mockBigQuery("project", Optional.empty());
+    when(bigQuery.getTable(TABLE_ID)).thenReturn(null);
+    BigQueryClient client = client(bigQuery, Optional.empty(), Optional.empty(), 15);
+    LoadDataOptions options =
+        loadDataOptions(
+            "range_key",
             null,
+            TimePartitioning.Type.DAY,
+            range(0, 100, 10),
+            null,
+            true,
+            "cluster_key");
+    when(options.getKmsKeyName())
+        .thenReturn(Optional.of("projects/p/locations/l/keyRings/r/cryptoKeys/k"));
+
+    client.prepareRangePartitionRequireFilterBeforeLoad(
+        options, TABLE_ID, Optional.of(SCHEMA), true);
+
+    ArgumentCaptor<TableInfo> tableInfoCaptor = ArgumentCaptor.forClass(TableInfo.class);
+    verify(bigQuery).create(tableInfoCaptor.capture());
+    TableInfo created = tableInfoCaptor.getValue();
+    assertThat(created.getTableId()).isEqualTo(TABLE_ID);
+    assertThat(created.getRequirePartitionFilter()).isTrue();
+    assertThat(created.getEncryptionConfiguration())
+        .isEqualTo(
+            EncryptionConfiguration.newBuilder()
+                .setKmsKeyName("projects/p/locations/l/keyRings/r/cryptoKeys/k")
+                .build());
+    StandardTableDefinition definition = created.getDefinition();
+    assertThat(definition.getSchema()).isEqualTo(SCHEMA);
+    assertThat(definition.getRangePartitioning())
+        .isEqualTo(
             RangePartitioning.newBuilder()
                 .setField("range_key")
                 .setRange(range(0, 100, 10))
-                .build(),
-            ImmutableList.of());
-    LoadDataOptions options =
-        loadDataOptions(
-            "range_key", null, TimePartitioning.Type.DAY, range(0, 100, 10), null, true);
-    BigQueryClient client = mock(BigQueryClient.class, CALLS_REAL_METHODS);
-    doReturn(destination).when(client).getTable(TABLE_ID);
-
-    IllegalArgumentException exception =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> client.validateRangePartitionRequireFilterBeforeLoad(options, TABLE_ID, true));
-
-    assertThat(exception).hasMessageThat().contains("partitionRequireFilter=true");
-    verify(client).getTable(TABLE_ID);
-  }
-
-  @Test
-  public void rangePartitionRequireFilter_doesNotUpdateExistingMatchingTableAfterLoad() {
-    TableInfo destination =
-        tableInfo(
-                null,
-                RangePartitioning.newBuilder()
-                    .setField("range_key")
-                    .setRange(range(0, 100, 10))
-                    .build(),
-                ImmutableList.of())
-            .toBuilder()
-            .setRequirePartitionFilter(true)
-            .build();
-    LoadDataOptions options =
-        loadDataOptions(
-            "range_key", null, TimePartitioning.Type.DAY, range(0, 100, 10), null, true);
-    BigQueryClient client = mock(BigQueryClient.class, CALLS_REAL_METHODS);
-    doReturn(destination).when(client).getTable(TABLE_ID);
-
-    Optional<Boolean> valueToApplyAfterLoad =
-        client.validateRangePartitionRequireFilterBeforeLoad(options, TABLE_ID, true);
-
-    assertThat(valueToApplyAfterLoad).isEmpty();
-    verify(client).getTable(TABLE_ID);
-  }
-
-  @Test
-  public void rangePartitionRequireFilter_updatesTableCreatedByLoad() {
-    LoadDataOptions options =
-        loadDataOptions(
-            "range_key", null, TimePartitioning.Type.DAY, range(0, 100, 10), null, true);
-    BigQueryClient client = mock(BigQueryClient.class, CALLS_REAL_METHODS);
-    doReturn(null).when(client).getTable(TABLE_ID);
-
-    Optional<Boolean> valueToApplyAfterLoad =
-        client.validateRangePartitionRequireFilterBeforeLoad(options, TABLE_ID, true);
-
-    assertThat(valueToApplyAfterLoad).hasValue(true);
-    verify(client).getTable(TABLE_ID);
+                .build());
+    assertThat(definition.getClustering())
+        .isEqualTo(Clustering.newBuilder().setFields(ImmutableList.of("cluster_key")).build());
   }
 
   @Test
