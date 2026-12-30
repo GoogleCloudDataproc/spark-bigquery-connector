@@ -370,6 +370,10 @@ public class BigQueryClient {
   public TableInfo createTempTableAfterValidatingDestination(
       Schema schema, DestinationValidationOptions options) throws IllegalArgumentException {
     TableInfo destinationTable = getTable(options.getTableId());
+    Preconditions.checkArgument(
+        destinationTable != null,
+        "Dynamic overwrite destination table %s no longer exists",
+        fullTableName(options.getTableId()));
     validateDestinationSchema(
         destinationTable, schema, options.getEnableModeCheckForSchemaFields());
     validateDestinationTableLayout(destinationTable, options);
