@@ -2,11 +2,75 @@
 
 ## Next
 
+* PR #1612: Prevent raw `filter` options from being interpolated into BigQuery SQL `SELECT COUNT(*)`
+  queries on empty-projection (`count()`) scans across DSv1 and DSv2 (`CWE-89`) by routing empty
+  projections with `filter` (or `optimizedEmptyProjection=false`) through the BigQuery Storage Read
+  API using a single minimal non-policy-tagged column. Note that `.option("filter", ...).count()`
+  now uses Storage Read API IAM permissions (`bigquery.readsessions.create` /
+  `bigquery.tables.getData` instead of `bigquery.jobs.create`), reads one column instead of running
+  a query job, and requires Fine-Grained Reader on all columns if every column is
+  policy-tagged; prefer DataFrame `.where()` / `.filter()` predicates on regular columns to keep the
+  `SELECT COUNT(*)` path. Also honor `optimizedEmptyProjection=false` in DSv2, preserve table-level
+  options (such as `viewsEnabled=false`) across `Spark31BigQueryTable.newScanBuilder()` while
+  blocking scan-level `viewsEnabled` escalation, and escape backticks, backslashes, and control
+  characters in `SparkFilterUtils.quote()`.
+* PR #1597: Harden `BigQueryUtil.createVerifiedInstance()` against pre-validation reflective class
+  initialization and constructor execution (`CWE-470`) by deferring class initialization
+  (`initialize = false`), checking `isAssignableFrom` and public/concrete constructors before
+  instantiation, preferring the connector class loader over the thread context class loader, and
+  fixing the inheritance error message format string. Also add opt-in static `SparkConf`
+  multi-tenant hardening options (`spark.datasource.bigquery.restrictCredentialOptionsToStaticConf`
+  and `spark.datasource.bigquery.gcpAccessTokenProviderAllowlist`).
+* PR #1598: Enforce the `gs://` scheme for `temporaryGcsBucket` and `persistentGcsBucket`,
+  give `persistentGcsBucket` precedence over `temporaryGcsBucket` (and the
+  `fs.gs.system.bucket` default), and skip intermediate GCS data cleanup whenever
+  `persistentGcsBucket` is configured.
+* PR #1568: View materialization queries now place the `FOR SYSTEM_TIME AS OF` clause before
+  `WHERE`, so reading a view with both `snapshotTimeMillis` and a pushed-down filter succeeds.
+* PR #1581: `gcpImpersonationServiceAccountForUser.<user>` and
+  `gcpImpersonationServiceAccountForGroup.<group>` now match camelCase keys set through Spark
+  configuration (`spark.datasource.bigquery.*`), and the README documents the `.` separator and the
+  cooperative multi-tenancy scope of connector impersonation.
 * PR #1580: Pushed-down Spark string filters now escape backslashes, newlines, carriage returns,
   and NUL bytes for GoogleSQL string literals, and `StringStartsWith`, `StringEndsWith`, and
   `StringContains` filters escape `LIKE` metacharacters (`\`, `%`, `_`).
-* PR #1579: With `allowFieldRelaxation`, an indirect write now relaxes a `REQUIRED` RECORD column
-  to `NULLABLE` when the DataFrame column is nullable, as it already does for other column types.
+* PR #1579: With `allowFieldRelaxation`, indirect writes now relax `REQUIRED` RECORD columns
+  to `NULLABLE` when the DataFrame column is nullable, while preserving `REPEATED` modes for
+  both RECORD and scalar columns.
+* PR #1569: Reads with `readDataFormat=AVRO` now convert BigQuery map-shaped `REPEATED` `RECORD`
+  columns into Spark `MapType` values (including maps nested in structs and arrays) when
+  `allowMapTypeConversion` is true, matching `readDataFormat=ARROW`.
+* PR #1570: Reads with `readDataFormat=AVRO` now decode `NUMERIC` and `BIGNUMERIC` values
+  (including arrays, precision-only declarations such as `NUMERIC(10)`, and unparameterized
+  `BIGNUMERIC`) with the column's BigQuery scale and rescale them to the column's Spark decimal
+  type, matching `readDataFormat=ARROW`.
+* PR #1611: Resolve per-query, table, and catalog credential source options
+  (`gcpAccessTokenProvider`, `gcpAccessTokenProviderConfig`, `gcpAccessToken`, `credentials`,
+  `credentialsFile`) atomically so higher-precedence global Spark or Hadoop keyfile credentials no
+  longer override lower-precedence per-query credentials (while preserving backwards compatibility
+  when `gcpAccessTokenProviderConfig` alone overrides a globally configured
+  `gcpAccessTokenProvider`). Also add the opt-in `useExplicitCredentialsOnly`
+  per-query/table/catalog option to require explicit credentials (failing closed without ADC
+  fallback) and isolate BigQuery client authentication from global `spark.datasource.bigquery.*`
+  credentials, `credentialsScopes`, `gcpImpersonationServiceAccount*`, and Hadoop keyfile settings.
+* PR #1599: Validate BigQuery Storage Read API stream names before fetching VM identity tokens for
+  the `x-bigquerystorage-api-token` header, restrict token generation to Compute Engine
+  credentials, and omit the header when the Storage Read client targets a non-Google endpoint.
+* PR #1600: Scope shared JVM caches for materialized queries and views, read sessions,
+  `BigQueryCatalog` clients and lookups, and BigQuery Storage clients to caller credentials and
+  settings. Reads with a custom `gcpAccessTokenProvider` do not use these caches.
+* PR #1602: Preserve gRPC proxy configuration when `bqFlowControlWindowBytes` is also set by
+  composing channel configurators in `BigQueryClientFactory`.
+* PR #1603: Validate `ReadRowsResponse` uncompressed sizes and switch LZ4 decompression to
+  `LZ4SafeDecompressor`. Bound `ArrowBinaryIterator` off-heap allocation to 500 MiB.
+* PR #1604: Redact sensitive catalog options (such as credentials, access tokens, and proxy
+  passwords) before logging them in `BigQueryCatalog.initialize()`.
+* PR #1605: Reject blank `gcpImpersonationServiceAccount*` options instead of falling back to
+  default credentials, and add `spark.datasource.bigquery.restrictImpersonationOptionsToStaticConf`
+  to restrict impersonation settings to static `SparkConf`.
+* PR #1606: Add `spark.datasource.bigquery.restrictEndpointAndProxyOptionsToStaticConf` to restrict
+  endpoint and proxy options (`bigQuery*Endpoint`, `proxy*`, `fs.gs.proxy.*`) to static `SparkConf`
+  and Hadoop configuration. When enabled, `bigQueryHttpEndpoint` must also use `https://`.
 
 ## 0.46.2 - 2026-11-20
 

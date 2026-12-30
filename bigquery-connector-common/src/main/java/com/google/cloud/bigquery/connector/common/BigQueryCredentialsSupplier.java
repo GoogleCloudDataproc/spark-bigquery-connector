@@ -17,7 +17,6 @@ package com.google.cloud.bigquery.connector.common;
 
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.createVerifiedInstance;
 import static com.google.cloud.bigquery.connector.common.BigQueryUtil.verifySerialization;
-import static com.google.common.base.Strings.isNullOrEmpty;
 
 import com.google.api.client.util.Base64;
 import com.google.auth.Credentials;
@@ -25,7 +24,9 @@ import com.google.auth.http.HttpTransportFactory;
 import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -43,6 +44,8 @@ import org.slf4j.LoggerFactory;
 
 public class BigQueryCredentialsSupplier {
   private final Credentials credentials;
+  private final Optional<String> impersonatedServiceAccount;
+  private final Supplier<Optional<BigQueryCallerIdentity>> callerIdentity;
   public static final String CLOUD_PLATFORM_SCOPE =
       "https://www.googleapis.com/auth/cloud-platform";
 
@@ -63,26 +66,70 @@ public class BigQueryCredentialsSupplier {
       Optional<URI> proxyUri,
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
+    this(
+        accessTokenProviderFQCN,
+        accessTokenProviderConfig,
+        accessToken,
+        credentialsKey,
+        credentialsFile,
+        loggedInUserName,
+        loggedInUserGroups,
+        impersonationServiceAccountsForUsers,
+        impersonationServiceAccountsForGroups,
+        impersonationServiceAccount,
+        credentialsScopes,
+        proxyUri,
+        proxyUsername,
+        proxyPassword,
+        Optional.empty());
+  }
+
+  public BigQueryCredentialsSupplier(
+      Optional<String> accessTokenProviderFQCN,
+      Optional<String> accessTokenProviderConfig,
+      Optional<String> accessToken,
+      Optional<String> credentialsKey,
+      Optional<String> credentialsFile,
+      String loggedInUserName,
+      Set<String> loggedInUserGroups,
+      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
+      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
+      Optional<String> impersonationServiceAccount,
+      Optional<ImmutableList<String>> credentialsScopes,
+      Optional<URI> proxyUri,
+      Optional<String> proxyUsername,
+      Optional<String> proxyPassword,
+      Optional<Set<String>> allowedAccessTokenProviders) {
     GoogleCredentials credentials;
+    Optional<Set<String>> effectiveAllowlist =
+        allowedAccessTokenProviders.map(ImmutableSet::copyOf);
     Optional<String> effectiveAccessTokenProviderFQCN =
-        accessTokenProviderFQCN.isPresent()
-            ? accessTokenProviderFQCN
-            : (accessTokenProviderConfig.isPresent()
-                ? Optional.of(FileCredentialsAccessTokenProvider.class.getName())
-                : Optional.empty());
+        resolveEffectiveAccessTokenProviderFQCN(accessTokenProviderFQCN, accessTokenProviderConfig);
     if (effectiveAccessTokenProviderFQCN.isPresent()) {
+      String providerFQCN = effectiveAccessTokenProviderFQCN.get();
       AccessTokenProvider accessTokenProvider =
-          accessTokenProviderConfig
+          effectiveAllowlist
               .map(
-                  config ->
-                      createVerifiedInstance(
-                          effectiveAccessTokenProviderFQCN.get(),
-                          AccessTokenProvider.class,
-                          config))
+                  allowlist ->
+                      accessTokenProviderConfig
+                          .map(
+                              config ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, allowlist, config))
+                          .orElseGet(
+                              () ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, allowlist)))
               .orElseGet(
                   () ->
-                      createVerifiedInstance(
-                          effectiveAccessTokenProviderFQCN.get(), AccessTokenProvider.class));
+                      accessTokenProviderConfig
+                          .map(
+                              config ->
+                                  createVerifiedInstance(
+                                      providerFQCN, AccessTokenProvider.class, config))
+                          .orElseGet(
+                              () ->
+                                  createVerifiedInstance(providerFQCN, AccessTokenProvider.class)));
       credentials = new AccessTokenProviderCredentials(verifySerialization(accessTokenProvider));
     } else if (accessToken.isPresent()) {
       credentials = createCredentialsFromAccessToken(accessToken.get());
@@ -95,19 +142,87 @@ public class BigQueryCredentialsSupplier {
     } else {
       credentials = createDefaultCredentials();
     }
-    Optional<GoogleCredentials> impersonatedCredentials =
-        createCredentialsFromImpersonation(
+    this.impersonatedServiceAccount =
+        resolveServiceAccountToImpersonate(
             loggedInUserName,
             loggedInUserGroups,
             impersonationServiceAccountsForUsers,
             impersonationServiceAccountsForGroups,
-            impersonationServiceAccount,
+            impersonationServiceAccount);
+    Optional<GoogleCredentials> impersonatedCredentials =
+        createCredentialsFromImpersonation(
+            this.impersonatedServiceAccount,
             (GoogleCredentials) credentials,
             proxyUri,
             proxyUsername,
             proxyPassword);
     credentials = impersonatedCredentials.orElse(credentials);
     this.credentials = credentialsScopes.map(credentials::createScoped).orElse(credentials);
+    // Derived now so that no inline secret has to be kept. The universe domain and the quota
+    // project come from the credentials, and are only resolved when the identity is first needed.
+    Optional<BigQueryCallerIdentity> identityFromOptions =
+        BigQueryCallerIdentity.create(
+            accessTokenProviderFQCN,
+            accessTokenProviderConfig,
+            accessToken,
+            credentialsKey,
+            credentialsFile,
+            this.impersonatedServiceAccount,
+            credentialsScopes,
+            Optional.empty(),
+            Optional.empty());
+    this.callerIdentity =
+        Suppliers.memoize(
+            () ->
+                identityFromOptions.map(
+                    identity ->
+                        identity.withCredentialsMetadata(
+                            Optional.ofNullable(getUniverseDomain()), getQuotaProjectId())));
+  }
+
+  /**
+   * Returns the class name of the {@link AccessTokenProvider} to use: the configured one, or {@link
+   * FileCredentialsAccessTokenProvider} if only its configuration is set.
+   */
+  static Optional<String> resolveEffectiveAccessTokenProviderFQCN(
+      Optional<String> accessTokenProviderFQCN, Optional<String> accessTokenProviderConfig) {
+    return accessTokenProviderFQCN.isPresent()
+        ? accessTokenProviderFQCN
+        : (accessTokenProviderConfig.isPresent()
+            ? Optional.of(FileCredentialsAccessTokenProvider.class.getName())
+            : Optional.empty());
+  }
+
+  /**
+   * Returns the service account to impersonate: the one mapped to the user, else the one mapped to
+   * one of the user's groups, else the global one. Empty or blank values are rejected.
+   */
+  static Optional<String> resolveServiceAccountToImpersonate(
+      String loggedInUserName,
+      Set<String> loggedInUserGroups,
+      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
+      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
+      Optional<String> impersonationServiceAccount) {
+    validateImpersonationServiceAccounts(
+        impersonationServiceAccountsForUsers,
+        impersonationServiceAccountsForGroups,
+        impersonationServiceAccount);
+    return Stream.of(
+            () ->
+                getServiceAccountToImpersonateByKeys(
+                    impersonationServiceAccountsForUsers,
+                    Optional.ofNullable(loggedInUserName)
+                        .map(ImmutableList::of)
+                        .orElseGet(ImmutableList::of)),
+            () ->
+                getServiceAccountToImpersonateByKeys(
+                    impersonationServiceAccountsForGroups,
+                    Optional.ofNullable(loggedInUserGroups).orElse(new HashSet<>())),
+            (Supplier<Optional<String>>) () -> impersonationServiceAccount)
+        .map(Supplier::get)
+        .filter(Optional::isPresent)
+        .map(Optional::get)
+        .findFirst();
   }
 
   private static GoogleCredentials createCredentialsFromAccessToken(String accessToken) {
@@ -115,35 +230,11 @@ public class BigQueryCredentialsSupplier {
   }
 
   private static Optional<GoogleCredentials> createCredentialsFromImpersonation(
-      String loggedInUserName,
-      Set<String> loggedInUserGroups,
-      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
-      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
-      Optional<String> impersonationServiceAccount,
+      Optional<String> serviceAccountToImpersonate,
       GoogleCredentials sourceCredentials,
       Optional<URI> proxyUri,
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
-
-    Optional<String> serviceAccountToImpersonate =
-        Stream.of(
-                () ->
-                    getServiceAccountToImpersonateByKeys(
-                        impersonationServiceAccountsForUsers,
-                        Optional.ofNullable(loggedInUserName)
-                            .map(ImmutableList::of)
-                            .orElseGet(ImmutableList::of)),
-                () ->
-                    getServiceAccountToImpersonateByKeys(
-                        impersonationServiceAccountsForGroups,
-                        Optional.ofNullable(loggedInUserGroups).orElse(new HashSet<>())),
-                (Supplier<Optional<String>>) () -> impersonationServiceAccount)
-            .map(Supplier::get)
-            .filter(Optional::isPresent)
-            .map(Optional::get)
-            .filter(sa -> !isNullOrEmpty(sa))
-            .findFirst();
-
     HttpTransportFactory httpTransportFactory =
         BigQueryProxyTransporterBuilder.createHttpTransportFactory(
             proxyUri, proxyUsername, proxyPassword);
@@ -151,10 +242,44 @@ public class BigQueryCredentialsSupplier {
         sa ->
             ImpersonatedCredentials.newBuilder()
                 .setSourceCredentials(sourceCredentials)
-                .setTargetPrincipal(serviceAccountToImpersonate.get())
+                .setTargetPrincipal(sa)
                 .setScopes(ImmutableList.of(CLOUD_PLATFORM_SCOPE))
                 .setHttpTransportFactory(httpTransportFactory)
                 .build());
+  }
+
+  private static void validateImpersonationServiceAccounts(
+      Optional<Map<String, String>> impersonationServiceAccountsForUsers,
+      Optional<Map<String, String>> impersonationServiceAccountsForGroups,
+      Optional<String> impersonationServiceAccount) {
+    if (impersonationServiceAccount.isPresent()
+        && impersonationServiceAccount.get().trim().isEmpty()) {
+      throw new IllegalArgumentException(
+          "Impersonation service account must not be empty or blank.");
+    }
+    validateImpersonationMapping(impersonationServiceAccountsForUsers, "user");
+    validateImpersonationMapping(impersonationServiceAccountsForGroups, "group");
+  }
+
+  private static void validateImpersonationMapping(
+      Optional<Map<String, String>> mapping, String targetType) {
+    if (!mapping.isPresent()) {
+      return;
+    }
+    for (Map.Entry<String, String> entry : mapping.get().entrySet()) {
+      String key = entry.getKey();
+      String value = entry.getValue();
+      if (key == null || key.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format("Impersonation %s name must be non-empty.", targetType));
+      }
+      if (value == null || value.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format(
+                "Impersonation service account for %s '%s' must not be empty or blank.",
+                targetType, key));
+      }
+    }
   }
 
   private static Optional<String> getServiceAccountToImpersonateByKeys(
@@ -192,14 +317,14 @@ public class BigQueryCredentialsSupplier {
       Optional<URI> proxyUri,
       Optional<String> proxyUsername,
       Optional<String> proxyPassword) {
-    try {
+    try (FileInputStream fis = new FileInputStream(file)) {
       if (proxyUri.isPresent()) {
         HttpTransportFactory httpTransportFactory =
             BigQueryProxyTransporterBuilder.createHttpTransportFactory(
                 proxyUri, proxyUsername, proxyPassword);
-        return GoogleCredentials.fromStream(new FileInputStream(file), httpTransportFactory);
+        return GoogleCredentials.fromStream(fis, httpTransportFactory);
       } else {
-        return GoogleCredentials.fromStream(new FileInputStream(file));
+        return GoogleCredentials.fromStream(fis);
       }
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to create Credentials from file", e);
@@ -216,6 +341,27 @@ public class BigQueryCredentialsSupplier {
 
   public Credentials getCredentials() {
     return credentials;
+  }
+
+  /**
+   * Returns the identity of the principal these credentials authenticate as, used to scope shared
+   * caches. Empty if it cannot be determined (for example with a custom {@link
+   * AccessTokenProvider}), in which case shared caches must not be used.
+   */
+  public Optional<BigQueryCallerIdentity> getCallerIdentity() {
+    return callerIdentity.get();
+  }
+
+  /** Returns the service account that the credentials impersonate, if any. */
+  Optional<String> getImpersonatedServiceAccount() {
+    return impersonatedServiceAccount;
+  }
+
+  private Optional<String> getQuotaProjectId() {
+    Credentials resolvedCredentials = getCredentials();
+    return resolvedCredentials instanceof GoogleCredentials
+        ? Optional.ofNullable(((GoogleCredentials) resolvedCredentials).getQuotaProjectId())
+        : Optional.empty();
   }
 
   public String getUniverseDomain() {
